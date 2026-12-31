@@ -1,4 +1,4 @@
-use super::VideoDecoderConfig;
+use super::{dequeue_frame_from_queue, DecodedFrame, QueuedFrame, VideoDecoderConfig};
 use alvr_common::{
     anyhow::{anyhow, bail, Context, Result},
     error, info,
@@ -23,7 +23,7 @@ use std::{
     ptr,
     sync::{Arc, Weak},
     thread::{self, JoinHandle},
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 mod hisi;
@@ -139,18 +139,14 @@ fn annex_b_nal_types(data: &[u8]) -> Vec<u8> {
     nal_types
 }
 
-struct QueuedImage {
-    timestamp: Duration,
-    image: Image,
-    in_use: bool,
-}
-unsafe impl Send for QueuedImage {}
+type QueuedImage = QueuedFrame<FakeThreadSafe<Image>>;
 
 // Access the image queue synchronously.
 pub struct VideoDecoderSource {
     running: Arc<RelaxedAtomic>,
     dequeue_thread: Option<JoinHandle<()>>,
     image_queue: Arc<Mutex<VecDeque<QueuedImage>>>,
+    frame_available_notifier: Arc<Condvar>,
     config: VideoDecoderConfig,
     buffering_running_average: f32,
     retained_frame: Option<QueuedImage>,
@@ -160,70 +156,44 @@ pub struct VideoDecoderSource {
 unsafe impl Send for VideoDecoderSource {}
 
 impl VideoDecoderSource {
+    fn dequeue_frame_inner(&mut self, deadline: Option<Instant>) -> Option<DecodedFrame> {
+        dequeue_frame_from_queue(
+            &self.image_queue,
+            &self.frame_available_notifier,
+            &self.running,
+            &self.config,
+            &mut self.buffering_running_average,
+            &mut self.retained_frame,
+            &mut self.logged_retained_frame_reuse,
+            deadline,
+            |image| image.hardware_buffer().unwrap().as_ptr().cast(),
+        )
+        .map(|(timestamp, buffer_ptr, is_reused)| DecodedFrame {
+            timestamp,
+            buffer_ptr,
+            is_reused,
+        })
+    }
+
     // The application MUST finish using the returned buffer before calling this function again
     pub fn dequeue_frame(&mut self) -> Option<(Duration, *mut c_void)> {
-        let mut image_queue_lock = self.image_queue.lock();
+        self.dequeue_frame_inner(None)
+            .map(|frame| (frame.timestamp, frame.buffer_ptr))
+    }
 
-        if self.config.retain_last_frame {
-            self.buffering_running_average = self.buffering_running_average
-                * self.config.buffering_history_weight
-                + image_queue_lock.len() as f32 * (1. - self.config.buffering_history_weight);
-
-            if let Some(mut newest_frame) = image_queue_lock.pop_back() {
-                newest_frame.in_use = true;
-                image_queue_lock.clear();
-                self.retained_frame = Some(newest_frame);
-            } else if self.retained_frame.is_some() && !self.logged_retained_frame_reuse {
-                warn!("[HVR-DIAG] Reusing the last decoded frame during decoder underflow");
-                self.logged_retained_frame_reuse = true;
-            }
-
-            return self.retained_frame.as_mut().map(|frame| {
-                (
-                    frame.timestamp,
-                    frame.image.hardware_buffer().unwrap().as_ptr().cast(),
-                )
-            });
-        }
-
-        if let Some(queued_image) = image_queue_lock.front() {
-            if queued_image.in_use {
-                // image is released and ready to be reused by the decoder
-                image_queue_lock.pop_front();
-            }
-        }
-
-        // use running average to give more weight to recent samples
-        self.buffering_running_average = self.buffering_running_average
-            * self.config.buffering_history_weight
-            + image_queue_lock.len() as f32 * (1. - self.config.buffering_history_weight);
-        if self.buffering_running_average > self.config.max_buffering_frames as f32 {
-            image_queue_lock.pop_front();
-        }
-
-        if let Some(queued_image) = image_queue_lock.front_mut() {
-            queued_image.in_use = true;
-
-            Some((
-                queued_image.timestamp,
-                queued_image
-                    .image
-                    .hardware_buffer()
-                    .unwrap()
-                    .as_ptr()
-                    .cast(),
-            ))
-        } else {
-            // TODO: add back when implementing proper phase sync
-            //warn!("Video frame queue underflow!");
-            None
-        }
+    // The application MUST finish using the returned buffer before calling this function again
+    pub fn dequeue_frame_until(&mut self, deadline: Instant) -> Option<DecodedFrame> {
+        self.dequeue_frame_inner(Some(deadline))
     }
 }
 
 impl Drop for VideoDecoderSource {
     fn drop(&mut self) {
-        self.running.set(false);
+        {
+            let _lock = self.image_queue.lock();
+            self.running.set(false);
+        }
+        self.frame_available_notifier.notify_all();
 
         // Destruction of decoder, buffered images and ImageReader
         self.dequeue_thread.take().map(|t| t.join());
@@ -314,6 +284,7 @@ fn decoder_lifecycle(
     decoder_sink: Arc<Mutex<Option<SharedMediaCodec>>>,
     decoder_ready_notifier: Arc<Condvar>,
     image_queue: Arc<Mutex<VecDeque<QueuedImage>>>,
+    frame_available_notifier: Arc<Condvar>,
     image_reader: &mut ImageReader,
 ) -> Result<()> {
     // 2x: keep the target buffering in the middle of the max amount of queuable frames
@@ -332,6 +303,7 @@ fn decoder_lifecycle(
 
     image_reader.set_image_listener(Box::new({
         let image_queue = Arc::clone(&image_queue);
+        let frame_available_notifier = Arc::clone(&frame_available_notifier);
         let immediate_render_timestamps = Arc::clone(&immediate_render_timestamps);
         let logged_first_image = Arc::new(RelaxedAtomic::new(false));
         let logged_missing_timestamp = Arc::new(RelaxedAtomic::new(false));
@@ -402,9 +374,10 @@ fn decoder_lifecycle(
 
                     image_queue_lock.push_back(QueuedImage {
                         timestamp,
-                        image,
+                        image: FakeThreadSafe(image),
                         in_use: false,
                     });
+                    frame_available_notifier.notify_one();
                 }
                 Ok(e) => {
                     error!("ImageReader error: {e:?}");
@@ -592,6 +565,7 @@ pub fn video_decoder_split(
     let decoder_sink = Arc::new(Mutex::new(None::<SharedMediaCodec>));
     let decoder_ready_notifier = Arc::new(Condvar::new());
     let image_queue = Arc::new(Mutex::new(VecDeque::<QueuedImage>::new()));
+    let frame_available_notifier = Arc::new(Condvar::new());
 
     let dequeue_thread = thread::spawn({
         let config = config.clone();
@@ -599,6 +573,7 @@ pub fn video_decoder_split(
         let decoder_sink = Arc::clone(&decoder_sink);
         let decoder_ready_notifier = Arc::clone(&decoder_ready_notifier);
         let image_queue = Arc::clone(&image_queue);
+        let frame_available_notifier = Arc::clone(&frame_available_notifier);
         move || {
             info!(
                 "[HVR-DIAG] Creating adaptive decoder ImageReader: 1x1, max_images={}",
@@ -624,16 +599,22 @@ pub fn video_decoder_split(
                 config,
                 csd_0,
                 Arc::downgrade(&frame_result_callback),
-                running,
+                Arc::clone(&running),
                 decoder_sink,
                 decoder_ready_notifier,
                 Arc::clone(&image_queue),
+                Arc::clone(&frame_available_notifier),
                 &mut image_reader,
             ) {
                 frame_result_callback(Err(e));
             }
 
-            image_queue.lock().clear();
+            {
+                let mut image_queue_lock = image_queue.lock();
+                running.set(false);
+                image_queue_lock.clear();
+            }
+            frame_available_notifier.notify_all();
             error!("FIXME: Leaking Imagereader!");
             Box::leak(Box::new(image_reader));
         }
@@ -660,6 +641,7 @@ pub fn video_decoder_split(
         running,
         dequeue_thread: Some(dequeue_thread),
         image_queue,
+        frame_available_notifier,
         config,
         buffering_running_average: 0.0,
         retained_frame: None,

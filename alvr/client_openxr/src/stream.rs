@@ -448,26 +448,24 @@ impl StreamContext {
             + Duration::from_secs_f32(
                 frame_interval.as_secs_f32() * DECODER_MAX_TIMEOUT_MULTIPLIER,
             );
-        let mut frame_result = None;
-        if let Some((_, source)) = &mut self.decoder {
-            while frame_result.is_none() && Instant::now() < frame_poll_deadline {
-                frame_result = source.get_frame();
-                if frame_result.is_none() {
-                    thread::sleep(Duration::from_micros(500));
-                }
-            }
-        }
+        let frame_result = self
+            .decoder
+            .as_mut()
+            .and_then(|(_, source)| source.get_frame_until(frame_poll_deadline));
 
-        let (timestamp, view_params, buffer_ptr) =
-            if let Some((timestamp, buffer_ptr)) = frame_result {
-                let view_params = self.core_context.report_compositor_start(timestamp);
-
-                self.last_good_view_params = view_params;
-
-                (timestamp, view_params, buffer_ptr)
+        let (timestamp, view_params, buffer_ptr) = if let Some(frame) = frame_result {
+            let view_params = if frame.is_reused {
+                self.last_good_view_params
             } else {
-                (vsync_time, self.last_good_view_params, ptr::null_mut())
+                let view_params = self.core_context.report_compositor_start(frame.timestamp);
+                self.last_good_view_params = view_params;
+                view_params
             };
+
+            (frame.timestamp, view_params, frame.buffer_ptr)
+        } else {
+            (vsync_time, self.last_good_view_params, ptr::null_mut())
+        };
 
         let (flags, maybe_views) = self
             .xr_session
