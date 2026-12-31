@@ -1,7 +1,7 @@
 mod c_api;
 mod extra_extensions;
 mod graphics;
-#[cfg(target_os = "android")]
+#[cfg(any(target_os = "android", test))]
 mod huawei_activity;
 mod huawei_input;
 #[cfg(target_os = "android")]
@@ -382,6 +382,12 @@ fn entry_point_with_window(_huawei_native_window: Option<*mut c_void>) {
     let mut last_lobby_message = String::new();
 
     'session_loop: loop {
+        #[cfg(target_os = "android")]
+        if platform.is_huawei() && HUAWEI_EXIT_REQUESTED.load(Ordering::Acquire) {
+            info!("[HVR-DIAG] Huawei Activity requested OpenXR shutdown before session creation");
+            break 'session_loop;
+        }
+
         let xr_system = huawei_xr_system.unwrap_or_else(|| {
             xr_instance
                 .system(xr::FormFactor::HEAD_MOUNTED_DISPLAY)
@@ -684,17 +690,16 @@ fn entry_point_with_window(_huawei_native_window: Option<*mut c_void>) {
                         let interaction_context_lock = interaction_context.read();
                         let hand_interaction = &interaction_context_lock.hands_interaction[idx];
 
-                        hand_interaction
-                            .vibration_action
-                            .apply_feedback(
-                                &xr_session,
-                                hand_interaction.subaction_path,
-                                &xr::HapticVibration::new()
-                                    .amplitude(amplitude.clamp(0.0, 1.0))
-                                    .frequency(frequency.max(0.0))
-                                    .duration(xr::Duration::from_nanos(duration.as_nanos() as _)),
-                            )
-                            .unwrap();
+                        if let Err(e) = hand_interaction.vibration_action.apply_feedback(
+                            &xr_session,
+                            hand_interaction.subaction_path,
+                            &xr::HapticVibration::new()
+                                .amplitude(amplitude.clamp(0.0, 1.0))
+                                .frequency(frequency.max(0.0))
+                                .duration(xr::Duration::from_nanos(duration.as_nanos() as _)),
+                        ) {
+                            error!("Failed to apply haptic feedback: {e}");
+                        }
                     }
                     ClientCoreEvent::DecoderConfig { codec, config_nal } => {
                         if let Some(stream) = &mut stream_context {
@@ -718,10 +723,21 @@ fn entry_point_with_window(_huawei_native_window: Option<*mut c_void>) {
             let frame_state = match xr_frame_waiter.wait() {
                 Ok(state) => state,
                 Err(e) => {
-                    error!("{e}");
-                    panic!();
+                    error!("OpenXR frame wait failed: {e}");
+                    #[cfg(target_os = "android")]
+                    if platform.is_huawei() && HUAWEI_EXIT_REQUESTED.load(Ordering::Acquire) {
+                        info!("[HVR-DIAG] Huawei Activity requested OpenXR shutdown during frame wait");
+                        break 'session_loop;
+                    }
+                    break 'render_loop;
                 }
             };
+
+            #[cfg(target_os = "android")]
+            if platform.is_huawei() && HUAWEI_EXIT_REQUESTED.load(Ordering::Acquire) {
+                info!("[HVR-DIAG] Huawei Activity requested OpenXR shutdown after frame wait");
+                break 'session_loop;
+            }
             let frame_interval =
                 Duration::from_nanos(frame_state.predicted_display_period.as_nanos() as _);
             let vsync_time =
@@ -803,6 +819,14 @@ fn xr_runtime_now(xr_instance: &xr::Instance) -> Option<xr::Time> {
 fn spawn_rendering_thread(
     huawei_window: Option<ndk::native_window::NativeWindow>,
 ) -> thread::JoinHandle<()> {
+    spawn_rendering_thread_with_signal(huawei_window, None)
+}
+
+#[cfg(target_os = "android")]
+fn spawn_rendering_thread_with_signal(
+    huawei_window: Option<ndk::native_window::NativeWindow>,
+    done_tx: Option<std::sync::mpsc::Sender<()>>,
+) -> thread::JoinHandle<()> {
     if huawei_window.is_some() {
         HUAWEI_EXIT_REQUESTED.store(false, Ordering::Release);
     }
@@ -833,6 +857,9 @@ fn spawn_rendering_thread(
                 entry_point();
             }
             info!("[HVR-DIAG] OpenXR entry point returned");
+            if let Some(done_tx) = done_tx {
+                let _ = done_tx.send(());
+            }
         })
         .unwrap()
 }
