@@ -15,14 +15,19 @@ mod bindings {
 use bindings::*;
 
 use alvr_common::{
-    error, once_cell::sync::Lazy, parking_lot::RwLock, settings_schema::Switch, warn, BUTTON_INFO,
-    HAND_LEFT_ID, HAND_RIGHT_ID, HAND_TRACKER_LEFT_ID, HAND_TRACKER_RIGHT_ID, HEAD_ID,
+    error,
+    once_cell::sync::Lazy,
+    parking_lot::{Mutex, RwLock},
+    settings_schema::Switch,
+    warn, BUTTON_INFO, HAND_LEFT_ID, HAND_RIGHT_ID, HAND_TRACKER_LEFT_ID, HAND_TRACKER_RIGHT_ID,
+    HEAD_ID,
 };
 use alvr_filesystem as afs;
 use alvr_packets::{ButtonValue, Haptics};
 use alvr_server_core::{HandType, ServerCoreContext, ServerCoreEvent};
 use alvr_session::{CodecType, ControllersConfig};
 use std::{
+    collections::VecDeque,
     ffi::{c_char, c_void, CString, OsStr},
     ptr,
     sync::{mpsc, Once},
@@ -30,8 +35,13 @@ use std::{
     time::{Duration, Instant},
 };
 
+const FOVEATION_CENTER_HISTORY_CAPACITY: usize = 360;
+type FoveationCenterEntry = (Duration, [[f32; 2]; 2]);
+
 static SERVER_CORE_CONTEXT: Lazy<RwLock<Option<ServerCoreContext>>> =
     Lazy::new(|| RwLock::new(None));
+static FOVEATION_CENTER_QUEUE: Lazy<Mutex<VecDeque<FoveationCenterEntry>>> =
+    Lazy::new(|| Mutex::new(VecDeque::new()));
 
 fn event_loop(events_receiver: mpsc::Receiver<ServerCoreEvent>) {
     thread::spawn(move || {
@@ -52,6 +62,7 @@ fn event_loop(events_receiver: mpsc::Receiver<ServerCoreEvent>) {
                     props::set_openvr_prop(None, device_id, prop)
                 }
                 ServerCoreEvent::ClientConnected => unsafe {
+                    FOVEATION_CENTER_QUEUE.lock().clear();
                     if InitializeStreaming() {
                         RequestDriverResync();
                     } else {
@@ -61,7 +72,10 @@ fn event_loop(events_receiver: mpsc::Receiver<ServerCoreEvent>) {
                     }
                 },
 
-                ServerCoreEvent::ClientDisconnected => unsafe { DeinitializeStreaming() },
+                ServerCoreEvent::ClientDisconnected => unsafe {
+                    DeinitializeStreaming();
+                    FOVEATION_CENTER_QUEUE.lock().clear();
+                },
                 ServerCoreEvent::Battery(info) => unsafe {
                     SetBattery(info.device_id, info.gauge_value, info.is_plugged)
                 },
@@ -334,10 +348,39 @@ extern "C" fn set_video_config_nals(buffer_ptr: *const u8, len: i32, codec: i32)
     }
 }
 
+extern "C" fn report_encoder_foveation_centers(
+    timestamp_ns: u64,
+    left_x: f32,
+    left_y: f32,
+    right_x: f32,
+    right_y: f32,
+) {
+    let mut queue = FOVEATION_CENTER_QUEUE.lock();
+    queue.push_back((
+        Duration::from_nanos(timestamp_ns),
+        [[left_x, left_y], [right_x, right_y]],
+    ));
+    while queue.len() > FOVEATION_CENTER_HISTORY_CAPACITY {
+        queue.pop_front();
+    }
+}
+
 extern "C" fn send_video(timestamp_ns: u64, buffer_ptr: *mut u8, len: i32, is_idr: bool) {
     if let Some(context) = &*SERVER_CORE_CONTEXT.read() {
+        let timestamp = Duration::from_nanos(timestamp_ns);
         let buffer = unsafe { std::slice::from_raw_parts(buffer_ptr, len as usize) };
-        context.send_video_nal(Duration::from_nanos(timestamp_ns), buffer.to_vec(), is_idr);
+
+        // Keep entries until eviction: an encoder may output multiple NALs for one frame.
+        let foveation_center_shifts =
+            FOVEATION_CENTER_QUEUE
+                .lock()
+                .iter()
+                .rev()
+                .find_map(|(frame_timestamp, centers)| {
+                    (*frame_timestamp == timestamp).then_some(*centers)
+                });
+
+        context.send_video_nal(timestamp, buffer.to_vec(), is_idr, foveation_center_shifts);
     }
 }
 
@@ -480,6 +523,7 @@ pub unsafe extern "C" fn HmdDriverFactory(
             SetVideoConfigNals = Some(set_video_config_nals);
             VideoSend = Some(send_video);
             GetDynamicEncoderParams = Some(get_dynamic_encoder_params);
+            ReportEncoderFoveationCenters = Some(report_encoder_foveation_centers);
             ReportComposed = Some(report_composed);
             ReportPresent = Some(report_present);
             WaitForVSync = Some(wait_for_vsync);

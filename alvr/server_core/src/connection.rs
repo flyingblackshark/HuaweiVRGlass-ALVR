@@ -141,6 +141,19 @@ pub fn contruct_openvr_config(session: &SessionConfig) -> OpenvrConfig {
     } else {
         false
     };
+    let foveated_encoding = if enable_foveated_encoding {
+        alvr_common::align_foveated_encoding_params(
+            UVec2::new(
+                old_config.eye_resolution_width,
+                old_config.eye_resolution_height,
+            ),
+            [foveation_center_size_x, foveation_center_size_y],
+            [foveation_center_shift_x, foveation_center_shift_y],
+            [foveation_edge_ratio_x, foveation_edge_ratio_y],
+        )
+    } else {
+        Default::default()
+    };
 
     let mut brightness = 0.0;
     let mut contrast = 0.0;
@@ -199,6 +212,7 @@ pub fn contruct_openvr_config(session: &SessionConfig) -> OpenvrConfig {
         foveation_center_shift_y,
         foveation_edge_ratio_x,
         foveation_edge_ratio_y,
+        foveated_encoding,
         enable_color_correction,
         brightness,
         contrast,
@@ -634,7 +648,7 @@ fn connection_pipeline(
         warn!("Chosen refresh rate not supported. Using {fps}Hz");
     }
 
-    let enable_foveated_encoding =
+    let foveated_encoding =
         if let Switch::Enabled(config) = &initial_settings.video.foveated_encoding {
             let enable = streaming_caps.supports_foveated_encoding || config.force_enable;
 
@@ -642,10 +656,18 @@ fn connection_pipeline(
                 warn!("Foveated encoding is not supported by the client.");
             }
 
-            enable
+            enable.then(|| {
+                alvr_common::align_foveated_encoding_params(
+                    stream_view_resolution,
+                    [config.center_size_x, config.center_size_y],
+                    [config.center_shift_x, config.center_shift_y],
+                    [config.edge_ratio_x, config.edge_ratio_y],
+                )
+            })
         } else {
-            false
+            None
         };
+    let enable_foveated_encoding = foveated_encoding.is_some();
 
     let encoder_profile = if initial_settings.video.encoder_config.h264_profile == H264Profile::High
     {
@@ -775,6 +797,7 @@ fn connection_pipeline(
             refresh_rate_hint: fps,
             game_audio_sample_rate,
             enable_foveated_encoding,
+            foveated_encoding,
             use_multimodal_protocol: streaming_caps.multimodal_protocol,
             use_full_range,
             encoding_gamma,
@@ -795,6 +818,7 @@ fn connection_pipeline(
     new_openvr_config.target_eye_resolution_height = target_view_resolution.y;
     new_openvr_config.refresh_rate = fps as _;
     new_openvr_config.enable_foveated_encoding = enable_foveated_encoding;
+    new_openvr_config.foveated_encoding = foveated_encoding.unwrap_or_default();
     new_openvr_config.h264_profile = encoder_profile as _;
     new_openvr_config.use_10bit_encoder = enable_10_bits_encoding;
     new_openvr_config.use_full_range_encoding = use_full_range;
@@ -1101,6 +1125,7 @@ fn connection_pipeline(
     });
 
     let control_sender = Arc::new(Mutex::new(control_sender));
+    *ctx.control_sender.lock() = Some(Arc::clone(&control_sender));
 
     let real_time_update_thread = thread::spawn({
         let control_sender = Arc::clone(&control_sender);
@@ -1444,6 +1469,8 @@ fn connection_pipeline(
     // This requests shutdown from threads
     *ctx.video_channel_sender.lock() = None;
     *ctx.haptics_sender.lock() = None;
+    *ctx.control_sender.lock() = None;
+    *ctx.decoder_config.lock() = None;
 
     *ctx.video_recording_file.lock() = None;
 

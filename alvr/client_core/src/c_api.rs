@@ -19,9 +19,7 @@ use alvr_graphics::{
     StreamRenderer, StreamViewParams,
 };
 use alvr_packets::{ButtonEntry, ButtonValue, FaceData};
-use alvr_session::{
-    CodecType, FoveatedEncodingConfig, MediacodecPropType, MediacodecProperty, UpscalingConfig,
-};
+use alvr_session::{CodecType, MediacodecPropType, MediacodecProperty, UpscalingConfig};
 use std::{
     cell::RefCell,
     ffi::{c_char, c_void, CStr, CString},
@@ -786,14 +784,19 @@ pub unsafe extern "C" fn alvr_start_stream_opengl(config: AlvrStreamConfig) {
     let view_resolution = UVec2::new(config.view_resolution_width, config.view_resolution_height);
     let swapchain_textures =
         convert_swapchain_array(config.swapchain_textures, config.swapchain_length);
-    let foveated_encoding = config.enable_foveation.then_some(FoveatedEncodingConfig {
-        force_enable: true,
-        center_size_x: config.foveation_center_size_x,
-        center_size_y: config.foveation_center_size_y,
-        center_shift_x: config.foveation_center_shift_x,
-        center_shift_y: config.foveation_center_shift_y,
-        edge_ratio_x: config.foveation_edge_ratio_x,
-        edge_ratio_y: config.foveation_edge_ratio_y,
+    let foveated_encoding = config.enable_foveation.then(|| {
+        alvr_common::align_foveated_encoding_params(
+            view_resolution,
+            [
+                config.foveation_center_size_x,
+                config.foveation_center_size_y,
+            ],
+            [
+                config.foveation_center_shift_x,
+                config.foveation_center_shift_y,
+            ],
+            [config.foveation_edge_ratio_x, config.foveation_edge_ratio_y],
+        )
     });
     let upscaling = config.enable_upscaling.then_some(UpscalingConfig {
         edge_direction: config.upscaling_edge_direction,
@@ -892,6 +895,7 @@ pub unsafe extern "C" fn alvr_render_stream_opengl(
                         },
                     },
                 ],
+                None,
                 None,
             );
         }

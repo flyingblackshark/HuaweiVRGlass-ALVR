@@ -379,6 +379,18 @@ impl ClientCoreContext {
         *self.connection_context.state.write() = ConnectionState::Disconnecting;
     }
 
+    pub fn get_frame_foveation_center_shifts(&self, timestamp: Duration) -> Option<[Vec2; 2]> {
+        self.connection_context
+            .video_frame_foveation_queue
+            .lock()
+            .iter()
+            .rev()
+            .find_map(|(ts, centers)| {
+                (*ts == timestamp).then(|| centers.map(|c| c.map(Vec2::from_array)))
+            })
+            .flatten()
+    }
+
     pub fn report_compositor_start(&self, timestamp: Duration) -> [ViewParams; 2] {
         dbg_client_core!("report_compositor_start");
 

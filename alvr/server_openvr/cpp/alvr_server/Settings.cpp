@@ -1,6 +1,8 @@
 #include "Settings.h"
 #include "Logger.h"
 #include "bindings.h"
+#include <algorithm>
+#include <cmath>
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
@@ -53,6 +55,79 @@ void Settings::Load() {
         m_foveationCenterShiftY = (float)config.get("foveation_center_shift_y").get<double>();
         m_foveationEdgeRatioX = (float)config.get("foveation_edge_ratio_x").get<double>();
         m_foveationEdgeRatioY = (float)config.get("foveation_edge_ratio_y").get<double>();
+
+        m_foveatedEncoding = {};
+        if (config.contains("foveated_encoding")
+            && config.get("foveated_encoding").is<picojson::object>()) {
+            const auto& fe = config.get("foveated_encoding");
+            const auto& encodedRes = fe.get("encoded_view_resolution").get<picojson::array>();
+            const auto& viewRatio = fe.get("view_ratio").get<picojson::array>();
+            const auto& centerSize = fe.get("center_size").get<picojson::array>();
+            const auto& centerShifts = fe.get("center_shifts").get<picojson::array>();
+            const auto& edgeRatio = fe.get("edge_ratio").get<picojson::array>();
+
+            m_foveatedEncoding.encodedViewResolution[0]
+                = (unsigned int)encodedRes[0].get<int64_t>();
+            m_foveatedEncoding.encodedViewResolution[1]
+                = (unsigned int)encodedRes[1].get<int64_t>();
+            m_foveatedEncoding.viewRatio[0] = (float)viewRatio[0].get<double>();
+            m_foveatedEncoding.viewRatio[1] = (float)viewRatio[1].get<double>();
+            m_foveatedEncoding.centerSize[0] = (float)centerSize[0].get<double>();
+            m_foveatedEncoding.centerSize[1] = (float)centerSize[1].get<double>();
+            for (int eye = 0; eye < 2; ++eye) {
+                const auto& shift = centerShifts[eye].get<picojson::array>();
+                m_foveatedEncoding.centerShifts[eye][0] = (float)shift[0].get<double>();
+                m_foveatedEncoding.centerShifts[eye][1] = (float)shift[1].get<double>();
+            }
+            m_foveatedEncoding.edgeRatio[0] = (float)edgeRatio[0].get<double>();
+            m_foveatedEncoding.edgeRatio[1] = (float)edgeRatio[1].get<double>();
+        }
+        if (m_enableFoveatedEncoding
+            && (m_foveatedEncoding.encodedViewResolution[0] == 0
+                || m_foveatedEncoding.encodedViewResolution[1] == 0)) {
+            float targetEyeWidth = (float)(m_renderWidth / 2);
+            float targetEyeHeight = (float)m_renderHeight;
+            float edgeRatioX = std::max(m_foveationEdgeRatioX, 1.0f);
+            float edgeRatioY = std::max(m_foveationEdgeRatioY, 1.0f);
+            float edgeSizeX = targetEyeWidth - m_foveationCenterSizeX * targetEyeWidth;
+            float edgeSizeY = targetEyeHeight - m_foveationCenterSizeY * targetEyeHeight;
+            float centerSizeXAligned = 1.0f
+                - std::ceil(edgeSizeX / (edgeRatioX * 2.0f)) * (edgeRatioX * 2.0f) / targetEyeWidth;
+            float centerSizeYAligned = 1.0f
+                - std::ceil(edgeSizeY / (edgeRatioY * 2.0f)) * (edgeRatioY * 2.0f)
+                    / targetEyeHeight;
+            float edgeSizeXAligned = targetEyeWidth - centerSizeXAligned * targetEyeWidth;
+            float edgeSizeYAligned = targetEyeHeight - centerSizeYAligned * targetEyeHeight;
+            float centerShiftXAligned = edgeSizeXAligned > 0.0f
+                ? std::ceil(m_foveationCenterShiftX * edgeSizeXAligned / (edgeRatioX * 2.0f))
+                    * (edgeRatioX * 2.0f) / edgeSizeXAligned
+                : 0.0f;
+            float centerShiftYAligned = edgeSizeYAligned > 0.0f
+                ? std::ceil(m_foveationCenterShiftY * edgeSizeYAligned / (edgeRatioY * 2.0f))
+                    * (edgeRatioY * 2.0f) / edgeSizeYAligned
+                : 0.0f;
+            float foveationScaleX = centerSizeXAligned + (1.0f - centerSizeXAligned) / edgeRatioX;
+            float foveationScaleY = centerSizeYAligned + (1.0f - centerSizeYAligned) / edgeRatioY;
+            float optimizedEyeWidth = foveationScaleX * targetEyeWidth;
+            float optimizedEyeHeight = foveationScaleY * targetEyeHeight;
+            unsigned int optimizedEyeWidthAligned
+                = (unsigned int)std::ceil(optimizedEyeWidth / 32.0f) * 32;
+            unsigned int optimizedEyeHeightAligned
+                = (unsigned int)std::ceil(optimizedEyeHeight / 32.0f) * 32;
+
+            m_foveatedEncoding.encodedViewResolution[0] = optimizedEyeWidthAligned;
+            m_foveatedEncoding.encodedViewResolution[1] = optimizedEyeHeightAligned;
+            m_foveatedEncoding.viewRatio[0] = optimizedEyeWidth / (float)optimizedEyeWidthAligned;
+            m_foveatedEncoding.viewRatio[1] = optimizedEyeHeight / (float)optimizedEyeHeightAligned;
+            m_foveatedEncoding.centerSize[0] = centerSizeXAligned;
+            m_foveatedEncoding.centerSize[1] = centerSizeYAligned;
+            m_foveatedEncoding.centerShifts[0][0] = centerShiftXAligned;
+            m_foveatedEncoding.centerShifts[0][1] = centerShiftYAligned;
+            m_foveatedEncoding.centerShifts[1][0] = centerShiftXAligned;
+            m_foveatedEncoding.centerShifts[1][1] = centerShiftYAligned;
+            m_foveatedEncoding.edgeRatio[0] = edgeRatioX;
+            m_foveatedEncoding.edgeRatio[1] = edgeRatioY;
+        }
 
         m_enableColorCorrection = config.get("enable_color_correction").get<bool>();
         m_brightness = (float)config.get("brightness").get<double>();

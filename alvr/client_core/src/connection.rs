@@ -62,8 +62,10 @@ const HANDSHAKE_ACTION_TIMEOUT: Duration = Duration::from_secs(2);
 const STREAMING_RECV_TIMEOUT: Duration = Duration::from_millis(500);
 
 const MAX_UNREAD_PACKETS: usize = 10; // Applies per stream
+const VIDEO_FRAME_FOVEATION_QUEUE_CAPACITY: usize = 128;
 
 pub type DecoderCallback = dyn FnMut(Duration, &[u8]) -> bool + Send;
+pub type VideoFrameFoveationEntry = (Duration, Option<[[f32; 2]; 2]>);
 
 #[derive(Default)]
 pub struct ConnectionContext {
@@ -74,6 +76,7 @@ pub struct ConnectionContext {
     pub statistics_sender: Mutex<Option<StreamSender<ClientStatistics>>>,
     pub statistics_manager: Mutex<Option<StatisticsManager>>,
     pub decoder_callback: Mutex<Option<Box<DecoderCallback>>>,
+    pub video_frame_foveation_queue: Mutex<VecDeque<VideoFrameFoveationEntry>>,
     pub head_pose_queue: RwLock<VecDeque<(Duration, Pose)>>,
     pub last_good_head_pose: RwLock<Pose>,
     pub view_params: RwLock<[ViewParams; 2]>,
@@ -312,6 +315,8 @@ fn connection_pipeline(
         stream_socket.subscribe_to_stream::<Haptics>(HAPTICS, MAX_UNREAD_PACKETS);
     let statistics_sender = stream_socket.request_stream(STATISTICS);
 
+    ctx.video_frame_foveation_queue.lock().clear();
+
     let video_receive_thread = thread::spawn({
         let ctx = Arc::clone(&ctx);
         move || {
@@ -364,6 +369,22 @@ fn connection_pipeline(
                 }
 
                 if !stream_corrupted || !settings.connection.avoid_video_glitching {
+                    {
+                        let mut queue = ctx.video_frame_foveation_queue.lock();
+                        if let Some((_, centers)) = queue
+                            .iter_mut()
+                            .rev()
+                            .find(|(ts, _)| *ts == header.timestamp)
+                        {
+                            *centers = header.foveation_center_shifts;
+                        } else {
+                            queue.push_back((header.timestamp, header.foveation_center_shifts));
+                            while queue.len() > VIDEO_FRAME_FOVEATION_QUEUE_CAPACITY {
+                                queue.pop_front();
+                            }
+                        }
+                    }
+
                     let submitted = ctx
                         .decoder_callback
                         .lock()
@@ -614,6 +635,7 @@ fn connection_pipeline(
     *ctx.control_sender.lock() = None;
     *ctx.tracking_sender.lock() = None;
     *ctx.statistics_sender.lock() = None;
+    ctx.video_frame_foveation_queue.lock().clear();
     *LOG_CHANNEL_SENDER.lock() = None;
 
     event_queue

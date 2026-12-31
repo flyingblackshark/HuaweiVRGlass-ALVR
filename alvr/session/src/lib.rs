@@ -6,7 +6,7 @@ pub use settings_schema;
 use alvr_common::{
     anyhow::{bail, Result},
     semver::Version,
-    ConnectionState, ToAny, ALVR_VERSION,
+    ConnectionState, FoveatedEncodingParams, ToAny, ALVR_VERSION,
 };
 use serde::{Deserialize, Serialize};
 use serde_json as json;
@@ -71,6 +71,8 @@ pub struct OpenvrConfig {
     pub foveation_center_shift_y: f32,
     pub foveation_edge_ratio_x: f32,
     pub foveation_edge_ratio_y: f32,
+    #[serde(default)]
+    pub foveated_encoding: FoveatedEncodingParams,
     pub enable_color_correction: bool,
     pub brightness: f32,
     pub contrast: f32,

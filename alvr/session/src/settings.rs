@@ -197,7 +197,7 @@ Does not work with the "Reduce color banding" option, requires enabling "Use pre
 pub struct SoftwareEncodingConfig {
     #[schema(strings(
         display_name = "Force software encoding",
-        help = "Forces the encoder to use CPU instead of GPU"
+        help = "Forces the encoder to use CPU H.264 encoding (requires GPL build) instead of GPU hardware encoders. Useful on Intel GPUs (VPL) if generic HEVC decoding on Huawei VR Glass is unstable."
     ))]
     #[schema(flag = "steamvr-restart")]
     pub force_software_encoding: bool,

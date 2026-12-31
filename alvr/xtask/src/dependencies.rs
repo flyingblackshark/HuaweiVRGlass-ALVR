@@ -60,18 +60,50 @@ Cflags: -I${{includedir}}
 pub fn prepare_ffmpeg_windows(deps_path: &Path) {
     command::download_and_extract_zip(
         &format!(
-            "https://github.com/BtbN/FFmpeg-Builds/releases/download/latest/{}",
-            "ffmpeg-n7.1-latest-win64-gpl-shared-7.1.zip"
+            "https://github.com/FFmpeg-Builds/FFmpeg-Builds/releases/download/latest/{}",
+            "ffmpeg-n8.1-latest-win64-gpl-shared-8.1.zip"
         ),
         deps_path,
     )
     .unwrap();
 
     fs::rename(
-        deps_path.join("ffmpeg-n7.1-latest-win64-gpl-shared-7.1"),
+        deps_path.join("ffmpeg-n8.1-latest-win64-gpl-shared-8.1"),
         deps_path.join("ffmpeg"),
     )
     .unwrap();
+}
+
+fn prepare_libvpl_windows(deps_path: &Path) {
+    let sh = Shell::new().unwrap();
+
+    const VERSION: &str = "2.15.0";
+
+    command::download_and_extract_zip(
+        &format!("https://github.com/intel/libvpl/archive/refs/tags/v{VERSION}.zip"),
+        deps_path,
+    )
+    .unwrap();
+
+    let final_path = deps_path.join("libvpl");
+
+    fs::rename(deps_path.join(format!("libvpl-{VERSION}")), &final_path).unwrap();
+
+    let install_prefix = final_path.join("alvr_build");
+    let _push_guard = sh.push_dir(final_path);
+
+    cmd!(
+        sh,
+        "cmake -B build -DUSE_MSVC_STATIC_RUNTIME=ON -DCMAKE_INSTALL_PREFIX={install_prefix}"
+    )
+    .run()
+    .unwrap();
+    cmd!(sh, "cmake --build build --config Release")
+        .run()
+        .unwrap();
+    cmd!(sh, "cmake --install build --config Release")
+        .run()
+        .unwrap();
 }
 
 pub fn prepare_windows_deps(skip_admin_priv: bool) {
@@ -84,13 +116,21 @@ pub fn prepare_windows_deps(skip_admin_priv: bool) {
     if !skip_admin_priv {
         choco_install(
             &sh,
-            &["zip", "unzip", "llvm", "vulkan-sdk", "pkgconfiglite"],
+            &[
+                "zip",
+                "unzip",
+                "llvm",
+                "vulkan-sdk",
+                "pkgconfiglite",
+                "cmake",
+            ],
         )
         .unwrap();
     }
 
     prepare_x264_windows(&deps_path);
     prepare_ffmpeg_windows(&deps_path);
+    prepare_libvpl_windows(&deps_path);
 }
 
 pub fn prepare_linux_deps(enable_nvenc: bool) {

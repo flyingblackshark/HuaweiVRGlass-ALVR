@@ -2,7 +2,7 @@ use alvr_common::{
     anyhow::Result,
     glam::{UVec2, Vec2},
     semver::Version,
-    ConnectionState, DeviceMotion, Fov, LogEntry, LogSeverity, Pose, ToAny,
+    ConnectionState, DeviceMotion, Fov, FoveatedEncodingParams, LogEntry, LogSeverity, Pose, ToAny,
 };
 use alvr_session::{
     ClientsidePostProcessingConfig, CodecType, PassthroughMode, SessionConfig, Settings,
@@ -128,6 +128,8 @@ pub struct NegotiatedStreamingConfig {
     pub refresh_rate_hint: f32,
     pub game_audio_sample_rate: u32,
     pub enable_foveated_encoding: bool,
+    #[serde(default)]
+    pub foveated_encoding: Option<FoveatedEncodingParams>,
     // This is needed to detect when to use SteamVR hand trackers. This does NOT imply if multimodal
     // input is supported
     pub use_multimodal_protocol: bool,
@@ -174,6 +176,21 @@ pub fn decode_stream_config(packet: &StreamConfigPacket) -> Result<StreamConfig>
     let enable_foveated_encoding =
         json::from_value(negotiated_json["enable_foveated_encoding"].clone())
             .unwrap_or_else(|_| settings.video.foveated_encoding.enabled());
+    let foveated_encoding = json::from_value(negotiated_json["foveated_encoding"].clone())
+        .unwrap_or_else(|_| {
+            enable_foveated_encoding
+                .then(|| {
+                    settings.video.foveated_encoding.as_option().map(|config| {
+                        alvr_common::align_foveated_encoding_params(
+                            view_resolution,
+                            [config.center_size_x, config.center_size_y],
+                            [config.center_shift_x, config.center_shift_y],
+                            [config.edge_ratio_x, config.edge_ratio_y],
+                        )
+                    })
+                })
+                .flatten()
+        });
     let use_multimodal_protocol =
         json::from_value(negotiated_json["use_multimodal_protocol"].clone()).unwrap_or(false);
     let use_full_range = json::from_value(negotiated_json["use_full_range"].clone())
@@ -190,6 +207,7 @@ pub fn decode_stream_config(packet: &StreamConfigPacket) -> Result<StreamConfig>
             refresh_rate_hint,
             game_audio_sample_rate,
             enable_foveated_encoding,
+            foveated_encoding,
             use_multimodal_protocol,
             use_full_range,
             encoding_gamma,
@@ -199,7 +217,7 @@ pub fn decode_stream_config(packet: &StreamConfigPacket) -> Result<StreamConfig>
     })
 }
 
-#[derive(Serialize, Deserialize, Clone)]
+#[derive(Serialize, Deserialize, Clone, PartialEq, Eq)]
 pub struct DecoderInitializationConfig {
     pub codec: CodecType,
     pub config_buffer: Vec<u8>, // e.g. SPS + PPS NALs
@@ -284,6 +302,8 @@ pub struct FaceData {
 #[derive(Serialize, Deserialize)]
 pub struct VideoPacketHeader {
     pub timestamp: Duration,
+    /// Centers used to encode this frame, already aligned. Absent when FFR is disabled.
+    pub foveation_center_shifts: Option<[[f32; 2]; 2]>,
     pub is_idr: bool,
 }
 

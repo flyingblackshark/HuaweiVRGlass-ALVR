@@ -11,18 +11,17 @@ use alvr_common::{
     error,
     glam::{UVec2, Vec2},
     parking_lot::RwLock,
-    Pose, RelaxedAtomic, ViewParams, HAND_LEFT_ID, HAND_RIGHT_ID, HEAD_ID,
+    FoveatedEncodingParams, Pose, RelaxedAtomic, ViewParams, HAND_LEFT_ID, HAND_RIGHT_ID, HEAD_ID,
 };
 #[cfg(target_os = "android")]
 use alvr_graphics::HuaweiStreamRenderer;
 use alvr_graphics::{
-    compute_target_view_resolution, foveated_encoding_shader_constants, GraphicsContext,
-    StreamRenderer, StreamViewParams,
+    compute_target_view_resolution, GraphicsContext, StreamRenderer, StreamViewParams,
 };
 use alvr_packets::{FaceData, RealTimeConfig, StreamConfig};
 use alvr_session::{
     ClientsideFoveationConfig, ClientsideFoveationMode, ClientsidePostProcessingConfig, CodecType,
-    FoveatedEncodingConfig, MediacodecProperty, PassthroughMode, UpscalingConfig,
+    MediacodecProperty, PassthroughMode, UpscalingConfig,
 };
 use alvr_system_info::Platform;
 use openxr as xr;
@@ -44,7 +43,7 @@ pub struct ParsedStreamConfig {
     pub encoding_gamma: f32,
     pub enable_hdr: bool,
     pub passthrough: Option<PassthroughMode>,
-    pub foveated_encoding_config: Option<FoveatedEncodingConfig>,
+    pub foveated_encoding_config: Option<FoveatedEncodingParams>,
     pub clientside_foveation_config: Option<ClientsideFoveationConfig>,
     pub clientside_post_processing: Option<ClientsidePostProcessingConfig>,
     pub upscaling: Option<UpscalingConfig>,
@@ -64,11 +63,7 @@ impl ParsedStreamConfig {
             encoding_gamma: config.negotiated_config.encoding_gamma,
             enable_hdr: config.negotiated_config.enable_hdr,
             passthrough: config.settings.video.passthrough.as_option().cloned(),
-            foveated_encoding_config: config
-                .negotiated_config
-                .enable_foveated_encoding
-                .then(|| config.settings.video.foveated_encoding.as_option().cloned())
-                .flatten(),
+            foveated_encoding_config: config.negotiated_config.foveated_encoding,
             clientside_foveation_config: config
                 .settings
                 .video
@@ -99,6 +94,7 @@ pub struct StreamContext {
     view_reference_space: Arc<xr::Space>,
     swapchains: [xr::Swapchain<xr::OpenGlEs>; 2],
     last_good_view_params: [ViewParams; 2],
+    last_good_foveation_center_shifts: Option<[Vec2; 2]>,
     input_thread: Option<JoinHandle<()>>,
     input_thread_running: Arc<RelaxedAtomic>,
     render_thread_input_state: Option<StreamInputState>,
@@ -282,6 +278,7 @@ impl StreamContext {
             view_reference_space,
             swapchains,
             last_good_view_params: [ViewParams::default(); 2],
+            last_good_foveation_center_shifts: None,
             input_thread: None,
             input_thread_running,
             render_thread_input_state: platform.is_huawei().then(StreamInputState::default),
@@ -363,10 +360,7 @@ impl StreamContext {
             let encoded_view_resolution = self
                 .config
                 .foveated_encoding_config
-                .clone()
-                .map(|config| {
-                    foveated_encoding_shader_constants(self.config.view_resolution, config).0
-                })
+                .map(|config| UVec2::from_array(config.encoded_view_resolution))
                 .unwrap_or(self.config.view_resolution);
 
             (
@@ -458,15 +452,24 @@ impl StreamContext {
             }
         }
 
-        let (timestamp, view_params, buffer_ptr) =
+        let (timestamp, view_params, foveation_center_shifts, buffer_ptr) =
             if let Some((timestamp, buffer_ptr)) = frame_result {
                 let view_params = self.core_context.report_compositor_start(timestamp);
+                let foveation_center_shifts = self
+                    .core_context
+                    .get_frame_foveation_center_shifts(timestamp);
 
                 self.last_good_view_params = view_params;
+                self.last_good_foveation_center_shifts = foveation_center_shifts;
 
-                (timestamp, view_params, buffer_ptr)
+                (timestamp, view_params, foveation_center_shifts, buffer_ptr)
             } else {
-                (vsync_time, self.last_good_view_params, ptr::null_mut())
+                (
+                    vsync_time,
+                    self.last_good_view_params,
+                    self.last_good_foveation_center_shifts,
+                    ptr::null_mut(),
+                )
             };
 
         let (flags, maybe_views) = self
@@ -541,6 +544,7 @@ impl StreamContext {
                             },
                         ],
                         self.config.passthrough.as_ref(),
+                        foveation_center_shifts,
                     )
                 };
 

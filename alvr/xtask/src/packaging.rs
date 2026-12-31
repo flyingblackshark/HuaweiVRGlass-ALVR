@@ -37,6 +37,13 @@ pub fn include_licenses(root_path: &Path, gpl: bool) {
         )
         .ok();
     }
+    if cfg!(windows) {
+        sh.copy_file(
+            afs::deps_dir().join("windows/libvpl/alvr_build/share/vpl/licensing/license.txt"),
+            licenses_dir.join("libvpl.txt"),
+        )
+        .unwrap();
+    }
 
     // Gather licenses with cargo about
     cmd!(sh, "cargo install cargo-about --version 0.6.4")

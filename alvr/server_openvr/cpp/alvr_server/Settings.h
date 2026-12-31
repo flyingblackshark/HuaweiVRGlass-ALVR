@@ -1,6 +1,7 @@
 #pragma once
 
 #include "ALVR-common/packet_types.h"
+#include "bindings.h"
 #include <string>
 
 class Settings {
@@ -31,6 +32,7 @@ public:
     float m_foveationCenterShiftY;
     float m_foveationEdgeRatioX;
     float m_foveationEdgeRatioY;
+    FfiFoveatedEncodingParams m_foveatedEncoding;
 
     bool m_enableColorCorrection;
     float m_brightness;

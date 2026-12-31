@@ -84,6 +84,14 @@ struct FfiDynamicEncoderParams {
     float framerate;
 };
 
+struct FfiFoveatedEncodingParams {
+    unsigned int encodedViewResolution[2];
+    float viewRatio[2];
+    float centerSize[2];
+    float centerShifts[2][2];
+    float edgeRatio[2];
+};
+
 extern "C" const unsigned char* FRAME_RENDER_VS_CSO_PTR;
 extern "C" unsigned int FRAME_RENDER_VS_CSO_LEN;
 extern "C" const unsigned char* FRAME_RENDER_PS_CSO_PTR;
@@ -128,6 +136,9 @@ extern "C" unsigned long long (*PathStringToHash)(const char* path);
 extern "C" void (*ReportPresent)(unsigned long long timestamp_ns, unsigned long long offset_ns);
 extern "C" void (*ReportComposed)(unsigned long long timestamp_ns, unsigned long long offset_ns);
 extern "C" FfiDynamicEncoderParams (*GetDynamicEncoderParams)();
+extern "C" void (*ReportEncoderFoveationCenters)(
+    unsigned long long targetTimestampNs, float leftX, float leftY, float rightX, float rightY
+);
 extern "C" unsigned long long (*GetSerialNumber)(unsigned long long deviceID, char* outString);
 extern "C" void (*SetOpenvrProps)(void* instancePtr, unsigned long long deviceID);
 extern "C" void (*RegisterButtons)(void* instancePtr, unsigned long long deviceID);

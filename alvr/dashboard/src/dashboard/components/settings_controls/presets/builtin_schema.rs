@@ -114,7 +114,7 @@ pub fn codec_preset_schema() -> PresetSchemaNode {
         name: "codec_preset".into(),
         strings: [(
             "help".into(),
-            "AV1 is only supported on newer gpus (AMD RX 7xxx+ , NVIDIA RTX 30xx+, Intel ARC)!"
+            "AV1 is only supported on newer gpus (AMD RX 7xxx+ , NVIDIA RTX 30xx+, Intel ARC)!\nH264 encoding is currently NOT supported on Intel GPUs (VPL) on Windows and will fall back to HEVC (enable Force software encoding in GPL builds for software H264)."
                 .into(),
         )]
         .into_iter()
