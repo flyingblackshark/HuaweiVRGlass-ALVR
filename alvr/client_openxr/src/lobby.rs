@@ -251,6 +251,7 @@ impl Lobby {
             future_time,
             &self.interaction_ctx.read().hands_interaction[0],
             &mut Pose::default(),
+            &mut crate::huawei_input::HuaweiVelocityEstimator::default(),
             &mut Pose::default(),
         );
         let right_hand_data = interaction::get_hand_data(
@@ -261,6 +262,7 @@ impl Lobby {
             future_time,
             &self.interaction_ctx.read().hands_interaction[1],
             &mut Pose::default(),
+            &mut crate::huawei_input::HuaweiVelocityEstimator::default(),
             &mut Pose::default(),
         );
 

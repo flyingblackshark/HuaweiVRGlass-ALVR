@@ -1,5 +1,6 @@
 use crate::{
     graphics::{self, ProjectionLayerAlphaConfig, ProjectionLayerBuilder},
+    huawei_input::{self, HuaweiVelocityEstimator},
     interaction::{self, InteractionContext, InteractionSourcesConfig},
 };
 use alvr_client_core::{
@@ -114,6 +115,9 @@ pub struct StreamContext {
 #[derive(Default)]
 struct StreamInputState {
     last_controller_poses: [Pose; 2],
+    controller_velocity_estimators: [HuaweiVelocityEstimator; 2],
+    head_velocity_estimator: HuaweiVelocityEstimator,
+    last_poll_timestamp: Option<Duration>,
     last_palm_poses: [Pose; 2],
     last_view_params: [ViewParams; 2],
     view_config_sent: bool,
@@ -428,9 +432,16 @@ impl StreamContext {
         frame_interval: Duration,
         vsync_time: Duration,
     ) -> (ProjectionLayerBuilder, Duration) {
+        let render_start = Instant::now();
         let xr_vsync_time = xr::Time::from_nanos(vsync_time.as_nanos() as _);
 
         if let Some(state) = &mut self.render_thread_input_state {
+            let poll_time = huawei_input::estimate_render_poll_timestamp(
+                crate::xr_runtime_now(self.xr_session.instance()).map(crate::from_xr_time),
+                vsync_time,
+                frame_interval,
+                &mut state.last_poll_timestamp,
+            );
             poll_stream_inputs(
                 &self.core_context,
                 &self.xr_session,
@@ -438,7 +449,7 @@ impl StreamContext {
                 &self.stage_reference_space,
                 &self.view_reference_space,
                 self.platform,
-                Some(vsync_time),
+                Some(poll_time),
                 state,
             )
             .ok();
@@ -576,12 +587,13 @@ impl StreamContext {
         }
 
         if !buffer_ptr.is_null() {
-            if let Some(xr_now) = crate::xr_runtime_now(self.xr_session.instance()) {
-                self.core_context.report_submit(
-                    timestamp,
-                    vsync_time.saturating_sub(Duration::from_nanos(xr_now.as_nanos() as u64)),
-                );
-            }
+            let vsync_queue =
+                if let Some(xr_now) = crate::xr_runtime_now(self.xr_session.instance()) {
+                    vsync_time.saturating_sub(Duration::from_nanos(xr_now.as_nanos() as u64))
+                } else {
+                    huawei_input::estimate_vsync_queue(frame_interval, render_start.elapsed())
+                };
+            self.core_context.report_submit(timestamp, vsync_queue);
         }
 
         let rect = xr::Rect2Di {
@@ -689,6 +701,7 @@ fn poll_stream_inputs(
         target_time,
         &state.last_view_params,
         !state.view_config_sent,
+        &mut state.head_velocity_estimator,
     ) else {
         return Ok(());
     };
@@ -721,6 +734,7 @@ fn poll_stream_inputs(
         target_time,
         &int_ctx.hands_interaction[0],
         &mut state.last_controller_poses[0],
+        &mut state.controller_velocity_estimators[0],
         &mut state.last_palm_poses[0],
     );
     let (right_hand_motion, right_hand_skeleton) = crate::interaction::get_hand_data(
@@ -731,6 +745,7 @@ fn poll_stream_inputs(
         target_time,
         &int_ctx.hands_interaction[1],
         &mut state.last_controller_poses[1],
+        &mut state.controller_velocity_estimators[1],
         &mut state.last_palm_poses[1],
     );
 

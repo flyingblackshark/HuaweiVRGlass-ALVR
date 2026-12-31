@@ -58,6 +58,10 @@ fn get_controller_offset(platform: Platform, is_right_hand: bool) -> Pose {
             position: Vec3::new(0.0, 0.0, -0.02),
             orientation: Quat::IDENTITY,
         },
+        Platform::HuaweiVrGlass => Pose {
+            position: Vec3::new(-0.005, -0.02, 0.04),
+            orientation: Quat::from_rotation_x(-35.0 * DEG_TO_RAD),
+        },
         _ => Pose::default(),
     };
 
@@ -851,6 +855,7 @@ pub fn get_reference_space(
         .unwrap()
 }
 
+#[expect(clippy::too_many_arguments)]
 pub fn get_head_data(
     xr_session: &xr::Session<xr::OpenGlEs>,
     platform: Platform,
@@ -860,52 +865,84 @@ pub fn get_head_data(
     future_time: Duration,
     last_view_params: &[ViewParams; 2],
     force_view_params_update: bool,
+    head_velocity_estimator: &mut huawei_input::HuaweiVelocityEstimator,
 ) -> Option<(DeviceMotion, Option<[ViewParams; 2]>)> {
     let xr_time = crate::to_xr_time(time);
 
-    let (head_location, head_velocity) = view_reference_space
-        .relate(stage_reference_space, xr_time)
-        .ok()?;
+    let Ok((head_location, head_velocity)) =
+        view_reference_space.relate(stage_reference_space, xr_time)
+    else {
+        if platform.is_huawei() {
+            head_velocity_estimator.reset();
+        }
+        return None;
+    };
 
     if !head_location
         .location_flags
         .contains(xr::SpaceLocationFlags::ORIENTATION_VALID)
     {
+        if platform.is_huawei() {
+            head_velocity_estimator.reset();
+        }
         return None;
     }
 
-    let (view_flags, views) = xr_session
-        .locate_views(
-            xr::ViewConfigurationType::PRIMARY_STEREO,
-            xr_time,
-            stage_reference_space,
-        )
-        .ok()?;
+    let head_pose = crate::from_xr_pose(head_location.pose);
+    if platform.is_huawei() && !huawei_input::is_valid_pose(head_pose) {
+        head_velocity_estimator.reset();
+        return None;
+    }
+
+    let Ok((view_flags, views)) = xr_session.locate_views(
+        xr::ViewConfigurationType::PRIMARY_STEREO,
+        xr_time,
+        stage_reference_space,
+    ) else {
+        if platform.is_huawei() {
+            head_velocity_estimator.reset();
+        }
+        return None;
+    };
 
     if !view_flags.contains(xr::ViewStateFlags::POSITION_VALID)
         || !view_flags.contains(xr::ViewStateFlags::ORIENTATION_VALID)
     {
+        if platform.is_huawei() {
+            head_velocity_estimator.reset();
+        }
         return None;
     }
 
+    let runtime_linear_velocity = head_velocity
+        .velocity_flags
+        .contains(xr::SpaceVelocityFlags::LINEAR_VALID)
+        .then(|| crate::from_xr_vec3(head_velocity.linear_velocity));
+    let runtime_angular_velocity = head_velocity
+        .velocity_flags
+        .contains(xr::SpaceVelocityFlags::ANGULAR_VALID)
+        .then(|| crate::from_xr_vec3(head_velocity.angular_velocity));
+
+    let (linear_velocity, angular_velocity) = if platform.is_huawei() {
+        let (fallback_linear, fallback_angular) =
+            head_velocity_estimator.update_head(time, head_pose);
+        huawei_input::sanitize_huawei_head_velocity(
+            runtime_linear_velocity,
+            runtime_angular_velocity,
+            fallback_linear,
+            fallback_angular,
+        )
+    } else {
+        (
+            runtime_linear_velocity.unwrap_or(Vec3::ZERO),
+            runtime_angular_velocity.unwrap_or(Vec3::ZERO),
+        )
+    };
+
     let mut motion = DeviceMotion {
-        pose: crate::from_xr_pose(head_location.pose),
-        linear_velocity: if head_velocity
-            .velocity_flags
-            .contains(xr::SpaceVelocityFlags::LINEAR_VALID)
-        {
-            crate::from_xr_vec3(head_velocity.linear_velocity)
-        } else {
-            Vec3::ZERO
-        },
-        angular_velocity: if head_velocity
-            .velocity_flags
-            .contains(xr::SpaceVelocityFlags::ANGULAR_VALID)
-        {
-            crate::from_xr_vec3(head_velocity.angular_velocity)
-        } else {
-            Vec3::ZERO
-        },
+        pose: head_pose,
+        linear_velocity,
+        angular_velocity,
     };
 
     // Some headsets use wrong frame of reference for linear and angular velocities.
@@ -1000,6 +1037,7 @@ pub fn get_hand_data(
     future_time: Duration,
     hand_source: &HandInteraction,
     last_controller_pose: &mut Pose,
+    controller_velocity_estimator: &mut huawei_input::HuaweiVelocityEstimator,
     last_palm_pose: &mut Pose,
 ) -> (Option<DeviceMotion>, Option<[Pose; 26]>) {
     let xr_time = crate::to_xr_time(time);
@@ -1011,8 +1049,8 @@ pub fn get_hand_data(
     {
         // Huawei's legacy OpenXR runtime corrupts the optional XrSpaceVelocity payload: values can
         // contain controller positions or enormous but finite numbers. Query only XrSpaceLocation,
-        // matching Huawei's official sample, and report zero velocity rather than letting SteamVR
-        // reject an otherwise valid controller pose.
+        // matching Huawei's official sample, and estimate bounded controller velocities from
+        // consecutive valid poses.
         let location_and_velocity = if platform.is_huawei() {
             hand_source
                 .grip_space
@@ -1033,46 +1071,60 @@ pub fn get_hand_data(
                 .location_flags
                 .contains(xr::SpaceLocationFlags::POSITION_VALID);
 
+            let mut finite_orientation = false;
             if orientation_valid {
                 let orientation = crate::from_xr_quat(location.pose.orientation);
                 if orientation.is_finite() {
                     last_controller_pose.orientation = orientation;
+                    finite_orientation = true;
                 }
             }
 
+            let mut finite_position = false;
             if position_valid {
                 let position = crate::from_xr_vec3(location.pose.position);
                 if position.is_finite() {
                     last_controller_pose.position = position;
+                    finite_position = true;
                 }
             }
 
             let pose = *last_controller_pose * hand_source.pose_offset;
 
-            let mut linear_velocity = velocity
-                .as_ref()
-                .filter(|velocity| {
-                    velocity
-                        .velocity_flags
-                        .contains(xr::SpaceVelocityFlags::LINEAR_VALID)
-                })
-                .map(|velocity| crate::from_xr_vec3(velocity.linear_velocity))
-                .unwrap_or(Vec3::ZERO);
-            let mut angular_velocity = velocity
-                .as_ref()
-                .filter(|velocity| {
-                    velocity
-                        .velocity_flags
-                        .contains(xr::SpaceVelocityFlags::ANGULAR_VALID)
-                })
-                .map(|velocity| crate::from_xr_vec3(velocity.angular_velocity))
-                .unwrap_or(Vec3::ZERO);
-            if !linear_velocity.is_finite() {
-                linear_velocity = Vec3::ZERO;
-            }
-            if !angular_velocity.is_finite() {
-                angular_velocity = Vec3::ZERO;
-            }
+            let (mut linear_velocity, mut angular_velocity) = if platform.is_huawei() {
+                if finite_orientation && finite_position {
+                    controller_velocity_estimator.update(time, pose)
+                } else {
+                    controller_velocity_estimator.reset();
+                    (Vec3::ZERO, Vec3::ZERO)
+                }
+            } else {
+                let mut linear_velocity = velocity
+                    .as_ref()
+                    .filter(|velocity| {
+                        velocity
+                            .velocity_flags
+                            .contains(xr::SpaceVelocityFlags::LINEAR_VALID)
+                    })
+                    .map(|velocity| crate::from_xr_vec3(velocity.linear_velocity))
+                    .unwrap_or(Vec3::ZERO);
+                let mut angular_velocity = velocity
+                    .as_ref()
+                    .filter(|velocity| {
+                        velocity
+                            .velocity_flags
+                            .contains(xr::SpaceVelocityFlags::ANGULAR_VALID)
+                    })
+                    .map(|velocity| crate::from_xr_vec3(velocity.angular_velocity))
+                    .unwrap_or(Vec3::ZERO);
+                if !linear_velocity.is_finite() {
+                    linear_velocity = Vec3::ZERO;
+                }
+                if !angular_velocity.is_finite() {
+                    angular_velocity = Vec3::ZERO;
+                }
+                (linear_velocity, angular_velocity)
+            };
 
             // Some headsets use wrong frame of reference for linear and angular velocities.
             if platform.is_pico() || platform.is_vive() {
@@ -1111,9 +1163,15 @@ pub fn get_hand_data(
                 angular_velocity,
             })
         } else {
+            if platform.is_huawei() {
+                controller_velocity_estimator.reset();
+            }
             None
         }
     } else {
+        if platform.is_huawei() {
+            controller_velocity_estimator.reset();
+        }
         None
     };
 
@@ -1699,4 +1757,34 @@ pub fn get_bd_body_tracking_points(
     }
 
     Vec::new()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn huawei_controller_offset_is_non_identity_and_yz_mirrored() {
+        let left = get_controller_offset(Platform::HuaweiVrGlass, false);
+        let right = get_controller_offset(Platform::HuaweiVrGlass, true);
+
+        assert_ne!(left.position, Vec3::ZERO);
+        assert_ne!(left.orientation, Quat::IDENTITY);
+        assert!(left.position.is_finite());
+        assert!(left.orientation.is_finite());
+
+        assert_eq!(
+            right.position,
+            Vec3::new(-left.position.x, left.position.y, left.position.z)
+        );
+        assert_eq!(
+            right.orientation,
+            Quat::from_xyzw(
+                -left.orientation.x,
+                left.orientation.y,
+                left.orientation.z,
+                -left.orientation.w,
+            )
+        );
+    }
 }
