@@ -117,9 +117,6 @@ impl HuaweiFramebufferRenderer {
         let gl = &self.context.gl_context;
 
         unsafe {
-            let framebuffer = gl.get_parameter_i32(gl::FRAMEBUFFER_BINDING);
-            let framebuffer_status = gl.check_framebuffer_status(gl::FRAMEBUFFER);
-
             gl.disable(gl::SCISSOR_TEST);
             gl.viewport(
                 0,
@@ -145,9 +142,11 @@ impl HuaweiFramebufferRenderer {
             gl.draw_arrays(gl::TRIANGLE_STRIP, 0, 4);
             gl.flush();
 
-            let gl_error = gl.get_error();
             let eye_bit = 1_u8 << eye;
             if self.logged_eyes.get() & eye_bit == 0 {
+                let framebuffer = gl.get_parameter_i32(gl::FRAMEBUFFER_BINDING);
+                let framebuffer_status = gl.check_framebuffer_status(gl::FRAMEBUFFER);
+                let gl_error = gl.get_error();
                 info!(
                     "[HVR-DIAG] Huawei direct framebuffer render: eye={eye}, fbo={framebuffer}, status=0x{framebuffer_status:X}, gl_error=0x{gl_error:X}"
                 );
@@ -243,10 +242,16 @@ impl HuaweiStreamRenderer {
         }
 
         let gl = &self.context.gl_context;
-        let framebuffer = gl.get_parameter_i32(gl::FRAMEBUFFER_BINDING);
-        let framebuffer_status = gl.check_framebuffer_status(gl::FRAMEBUFFER);
+        let need_gl_ready_log = self.gl_ready_eyes.get() & eye_bit == 0;
+        let need_render_log = self.logged_eyes.get() & eye_bit == 0;
+        let fb_diag = (need_gl_ready_log || need_render_log).then(|| {
+            (
+                gl.get_parameter_i32(gl::FRAMEBUFFER_BINDING),
+                gl.check_framebuffer_status(gl::FRAMEBUFFER),
+            )
+        });
 
-        if self.gl_ready_eyes.get() & eye_bit == 0 {
+        if let (true, Some((framebuffer, framebuffer_status))) = (need_gl_ready_log, fb_diag) {
             info!(
                 "[HVR-DIAG] Huawei direct stream GL state ready: eye={eye}, fbo={framebuffer}, status=0x{framebuffer_status:X}"
             );
@@ -306,8 +311,8 @@ impl HuaweiStreamRenderer {
             }
         }
 
-        let gl_error = gl.get_error();
-        if self.logged_eyes.get() & eye_bit == 0 {
+        if let (true, Some((framebuffer, framebuffer_status))) = (need_render_log, fb_diag) {
+            let gl_error = gl.get_error();
             info!(
                 "[HVR-DIAG] Huawei direct stream render: eye={eye}, decoded={}, fbo={framebuffer}, status=0x{framebuffer_status:X}, gl_error=0x{gl_error:X}",
                 !hardware_buffer.is_null()

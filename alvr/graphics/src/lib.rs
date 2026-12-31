@@ -748,32 +748,20 @@ impl GraphicsContext {
         buffer: *const c_void,
         texture: gl::Texture,
     ) -> Option<ImportedHardwareBuffer> {
-        const EGL_NATIVE_BUFFER_ANDROID: u32 = 0x3140;
-
-        if buffer.is_null() {
-            return None;
-        }
-
-        let client_buffer = (self.get_native_client_buffer)(buffer);
-        check_error(&self.gl_context, "get_native_client_buffer");
-
-        let image = (self.create_image)(
+        let gl = &self.gl_context;
+        import_egl_image_from_ahardwarebuffer(
+            self.get_native_client_buffer,
+            self.create_image,
             self.egl_display.as_ptr(),
-            egl::NO_CONTEXT,
-            EGL_NATIVE_BUFFER_ANDROID,
-            client_buffer,
-            ptr::null(),
-        );
-        check_error(&self.gl_context, "create_image");
+            buffer,
+            |image| {
+                ck!(gl.bind_texture(GL_TEXTURE_EXTERNAL_OES, Some(texture)));
 
-        self.gl_context
-            .bind_texture(GL_TEXTURE_EXTERNAL_OES, Some(texture));
-        check_error(&self.gl_context, "bind texture OES");
-
-        (self.image_target_texture_2d)(GL_TEXTURE_EXTERNAL_OES, image);
-        check_error(&self.gl_context, "image_target_texture_2d");
-
-        Some(ImportedHardwareBuffer { image })
+                (self.image_target_texture_2d)(GL_TEXTURE_EXTERNAL_OES, image);
+                #[cfg(debug_assertions)]
+                check_error(gl, "image_target_texture_2d");
+            },
+        )
     }
 
     /// # Safety
@@ -783,8 +771,11 @@ impl GraphicsContext {
         &self,
         imported_buffer: ImportedHardwareBuffer,
     ) {
-        (self.destroy_image)(self.egl_display.as_ptr(), imported_buffer.image);
-        check_error(&self.gl_context, "destroy_image");
+        destroy_egl_image(
+            self.destroy_image,
+            self.egl_display.as_ptr(),
+            imported_buffer,
+        );
     }
 
     /// # Safety
@@ -807,5 +798,197 @@ impl GraphicsContext {
 impl Default for GraphicsContext {
     fn default() -> Self {
         Self::new_gl()
+    }
+}
+
+unsafe fn import_egl_image_from_ahardwarebuffer(
+    get_native_client_buffer: GetNativeClientBufferFn,
+    create_image: CreateImageFn,
+    egl_display: egl::EGLDisplay,
+    buffer: *const c_void,
+    bind_and_target: impl FnOnce(egl::EGLImage),
+) -> Option<ImportedHardwareBuffer> {
+    const EGL_NATIVE_BUFFER_ANDROID: u32 = 0x3140;
+
+    if buffer.is_null() {
+        return None;
+    }
+
+    let client_buffer = get_native_client_buffer(buffer);
+    if client_buffer.is_null() {
+        alvr_common::warn!("eglGetNativeClientBufferANDROID returned null");
+        return None;
+    }
+
+    let image = create_image(
+        egl_display,
+        egl::NO_CONTEXT,
+        EGL_NATIVE_BUFFER_ANDROID,
+        client_buffer,
+        ptr::null(),
+    );
+    if image.is_null() {
+        alvr_common::warn!("eglCreateImageKHR returned null");
+        return None;
+    }
+
+    bind_and_target(image);
+
+    Some(ImportedHardwareBuffer { image })
+}
+
+unsafe fn destroy_egl_image(
+    destroy_image: DestroyImageFn,
+    egl_display: egl::EGLDisplay,
+    imported_buffer: ImportedHardwareBuffer,
+) {
+    if destroy_image(egl_display, imported_buffer.image) == egl::FALSE {
+        alvr_common::warn!("eglDestroyImageKHR failed");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    unsafe extern "C" fn mock_get_native_client_buffer_null(
+        _buffer: *const c_void,
+    ) -> egl::EGLClientBuffer {
+        ptr::null_mut()
+    }
+
+    unsafe extern "C" fn mock_get_native_client_buffer_ok(
+        _buffer: *const c_void,
+    ) -> egl::EGLClientBuffer {
+        0x1000 as egl::EGLClientBuffer
+    }
+
+    unsafe extern "C" fn mock_create_image_unexpected(
+        _display: egl::EGLDisplay,
+        _ctx: egl::EGLContext,
+        _target: egl::Enum,
+        _buffer: egl::EGLClientBuffer,
+        _attrib_list: *const egl::Int,
+    ) -> egl::EGLImage {
+        panic!("create_image should not be called when client_buffer is null");
+    }
+
+    unsafe extern "C" fn mock_create_image_null(
+        _display: egl::EGLDisplay,
+        _ctx: egl::EGLContext,
+        _target: egl::Enum,
+        _buffer: egl::EGLClientBuffer,
+        _attrib_list: *const egl::Int,
+    ) -> egl::EGLImage {
+        ptr::null_mut()
+    }
+
+    unsafe extern "C" fn mock_create_image_ok(
+        _display: egl::EGLDisplay,
+        _ctx: egl::EGLContext,
+        _target: egl::Enum,
+        _buffer: egl::EGLClientBuffer,
+        _attrib_list: *const egl::Int,
+    ) -> egl::EGLImage {
+        0x2000 as egl::EGLImage
+    }
+
+    unsafe extern "C" fn mock_destroy_image_false(
+        _display: egl::EGLDisplay,
+        _image: egl::EGLImage,
+    ) -> egl::Boolean {
+        egl::FALSE
+    }
+
+    unsafe extern "C" fn mock_destroy_image_true(
+        _display: egl::EGLDisplay,
+        _image: egl::EGLImage,
+    ) -> egl::Boolean {
+        egl::TRUE
+    }
+
+    #[test]
+    fn import_returns_none_when_buffer_is_null() {
+        let mut bound = false;
+        let result = unsafe {
+            import_egl_image_from_ahardwarebuffer(
+                mock_get_native_client_buffer_ok,
+                mock_create_image_unexpected,
+                0x1 as egl::EGLDisplay,
+                ptr::null(),
+                |_| bound = true,
+            )
+        };
+        assert!(result.is_none());
+        assert!(!bound);
+    }
+
+    #[test]
+    fn import_returns_none_without_binding_when_client_buffer_is_null() {
+        let mut bound = false;
+        let result = unsafe {
+            import_egl_image_from_ahardwarebuffer(
+                mock_get_native_client_buffer_null,
+                mock_create_image_unexpected,
+                0x1 as egl::EGLDisplay,
+                0x1234 as *const c_void,
+                |_| bound = true,
+            )
+        };
+        assert!(result.is_none());
+        assert!(!bound);
+    }
+
+    #[test]
+    fn import_returns_none_without_binding_when_image_is_null() {
+        let mut bound = false;
+        let result = unsafe {
+            import_egl_image_from_ahardwarebuffer(
+                mock_get_native_client_buffer_ok,
+                mock_create_image_null,
+                0x1 as egl::EGLDisplay,
+                0x1234 as *const c_void,
+                |_| bound = true,
+            )
+        };
+        assert!(result.is_none());
+        assert!(!bound);
+    }
+
+    #[test]
+    fn import_binds_and_returns_image_on_success() {
+        let mut bound_image = ptr::null_mut();
+        let result = unsafe {
+            import_egl_image_from_ahardwarebuffer(
+                mock_get_native_client_buffer_ok,
+                mock_create_image_ok,
+                0x1 as egl::EGLDisplay,
+                0x1234 as *const c_void,
+                |image| bound_image = image,
+            )
+        };
+        let imported = result.expect("expected valid ImportedHardwareBuffer");
+        assert_eq!(bound_image, 0x2000 as egl::EGLImage);
+        assert_eq!(imported.image, 0x2000 as egl::EGLImage);
+    }
+
+    #[test]
+    fn destroy_handles_true_and_false_returns() {
+        unsafe {
+            destroy_egl_image(
+                mock_destroy_image_true,
+                0x1 as egl::EGLDisplay,
+                ImportedHardwareBuffer {
+                    image: 0x2000 as egl::EGLImage,
+                },
+            );
+            destroy_egl_image(
+                mock_destroy_image_false,
+                0x1 as egl::EGLDisplay,
+                ImportedHardwareBuffer {
+                    image: 0x2000 as egl::EGLImage,
+                },
+            );
+        }
     }
 }
