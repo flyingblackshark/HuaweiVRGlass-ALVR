@@ -54,6 +54,7 @@ const STREAM_STARTING_MESSAGE: &str = "串流即将开始\n请稍候…";
 const SERVER_RESTART_MESSAGE: &str = "电脑串流端正在重启\n请稍候…";
 const SERVER_DISCONNECTED_MESSAGE: &str = "电脑串流端已断开连接。";
 const CONNECTION_TIMEOUT_MESSAGE: &str = "连接超时。";
+const VIDEO_PARSE_ERROR_MESSAGE: &str = "视频数据包解析失败。\n请检查电脑端与头显端版本是否兼容。";
 
 const DISCOVERY_RETRY_PAUSE: Duration = Duration::from_millis(500);
 const RETRY_CONNECT_MIN_INTERVAL: Duration = Duration::from_secs(1);
@@ -62,6 +63,27 @@ const HANDSHAKE_ACTION_TIMEOUT: Duration = Duration::from_secs(2);
 const STREAMING_RECV_TIMEOUT: Duration = Duration::from_millis(500);
 
 const MAX_UNREAD_PACKETS: usize = 10; // Applies per stream
+const MAX_CONSECUTIVE_VIDEO_PARSE_ERRORS: usize = 5;
+
+#[derive(Default)]
+struct VideoParseErrorTracker {
+    consecutive_errors: usize,
+}
+
+impl VideoParseErrorTracker {
+    fn record_success(&mut self) {
+        self.consecutive_errors = 0;
+    }
+
+    fn record_error(&mut self) -> bool {
+        self.consecutive_errors += 1;
+        self.consecutive_errors >= MAX_CONSECUTIVE_VIDEO_PARSE_ERRORS
+    }
+
+    fn consecutive_errors(&self) -> usize {
+        self.consecutive_errors
+    }
+}
 
 pub type DecoderCallback = dyn FnMut(Duration, &[u8]) -> bool + Send;
 
@@ -314,25 +336,39 @@ fn connection_pipeline(
 
     let video_receive_thread = thread::spawn({
         let ctx = Arc::clone(&ctx);
+        let event_queue = Arc::clone(&event_queue);
+        let disconnect_notif = Arc::clone(&disconnect_notif);
         move || {
             let mut stream_corrupted = true;
             let mut logged_video_packet_count = 0_u8;
-            let mut logged_video_parse_error = false;
+            let mut parse_error_tracker = VideoParseErrorTracker::default();
             while is_streaming(&ctx) {
                 let data = match video_receiver.recv(STREAMING_RECV_TIMEOUT) {
                     Ok(data) => data,
                     Err(ConnectionError::TryAgain(_)) => continue,
                     Err(ConnectionError::Other(e)) => {
                         error!("Video receiver stopped: {e}");
+                        set_hud_message(&event_queue, SERVER_DISCONNECTED_MESSAGE);
+                        disconnect_notif.notify_one();
                         return;
                     }
                 };
                 let (header, nal) = match data.get() {
-                    Ok(packet) => packet,
+                    Ok(packet) => {
+                        parse_error_tracker.record_success();
+                        packet
+                    }
                     Err(e) => {
-                        if !logged_video_parse_error {
-                            error!("[HVR-DIAG] Failed to parse a reconstructed video packet: {e}");
-                            logged_video_parse_error = true;
+                        let should_disconnect = parse_error_tracker.record_error();
+                        error!(
+                            "[HVR-DIAG] Failed to parse a reconstructed video packet ({}/{}): {e}",
+                            parse_error_tracker.consecutive_errors(),
+                            MAX_CONSECUTIVE_VIDEO_PARSE_ERRORS
+                        );
+                        if should_disconnect {
+                            set_hud_message(&event_queue, VIDEO_PARSE_ERROR_MESSAGE);
+                            disconnect_notif.notify_one();
+                            return;
                         }
                         continue;
                     }
@@ -636,4 +672,44 @@ fn connection_pipeline(
     dbg_connection!("connection_pipeline: End");
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn consecutive_video_parse_errors_trigger_disconnect_at_threshold() {
+        let mut tracker = VideoParseErrorTracker::default();
+
+        for i in 1..MAX_CONSECUTIVE_VIDEO_PARSE_ERRORS {
+            assert!(
+                !tracker.record_error(),
+                "error #{i} should not trigger disconnect before threshold"
+            );
+            assert_eq!(tracker.consecutive_errors(), i);
+        }
+
+        assert!(tracker.record_error());
+        assert_eq!(
+            tracker.consecutive_errors(),
+            MAX_CONSECUTIVE_VIDEO_PARSE_ERRORS
+        );
+    }
+
+    #[test]
+    fn isolated_video_parse_errors_reset_on_successful_decode() {
+        let mut tracker = VideoParseErrorTracker::default();
+
+        for _ in 0..3 {
+            for _ in 1..MAX_CONSECUTIVE_VIDEO_PARSE_ERRORS {
+                assert!(!tracker.record_error());
+            }
+            tracker.record_success();
+            assert_eq!(tracker.consecutive_errors(), 0);
+        }
+
+        assert!(!tracker.record_error());
+        assert_eq!(tracker.consecutive_errors(), 1);
+    }
 }

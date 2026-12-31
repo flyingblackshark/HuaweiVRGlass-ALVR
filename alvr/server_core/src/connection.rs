@@ -558,10 +558,12 @@ fn connection_pipeline(
 
         if client_protocol_id != alvr_common::protocol_id_u64() {
             warn!(
-                "Client protocol differs; HUAWEI edition will try the connection. Expected protocol ID: {}, found: {}",
+                "Trusted client is incompatible! Expected protocol ID: {}, found: {}",
                 alvr_common::protocol_id_u64(),
                 client_protocol_id,
             );
+
+            return Ok(());
         }
 
         streaming_capabilities

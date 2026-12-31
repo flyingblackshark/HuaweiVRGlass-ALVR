@@ -39,8 +39,56 @@ pub fn protocol_id_u64() -> u64 {
 }
 
 // deprecated
-pub fn is_version_compatible(_other_version: &Version) -> bool {
-    // HUAWEI VR Glass edition: do not reject peers based only on their version string.
-    // Actual wire-format errors are still reported by the serializer/deserializer.
-    true
+pub fn is_version_compatible(other_version: &Version) -> bool {
+    let protocol_string = if other_version.pre.is_empty() {
+        other_version.major.to_string()
+    } else {
+        format!("{}-{}", other_version.major, other_version.pre)
+    };
+
+    protocol_id_u64() == hash_string(&protocol_string)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn matching_v20_minor_and_patch_versions_are_compatible() {
+        assert_eq!(ALVR_VERSION.major, 20);
+        assert!(ALVR_VERSION.pre.is_empty());
+
+        for version in ["20.0.0", "20.14.0", "20.14.1", "20.99.5"] {
+            let parsed = Version::parse(version).unwrap();
+            assert!(
+                is_version_compatible(&parsed),
+                "expected {version} to be compatible with {}",
+                *ALVR_VERSION
+            );
+        }
+    }
+
+    #[test]
+    fn mismatched_major_versions_are_incompatible() {
+        for version in ["19.14.1", "21.0.0", "22.1.0"] {
+            let parsed = Version::parse(version).unwrap();
+            assert!(
+                !is_version_compatible(&parsed),
+                "expected {version} to be incompatible with {}",
+                *ALVR_VERSION
+            );
+        }
+    }
+
+    #[test]
+    fn prerelease_tags_are_incompatible_with_stable_version() {
+        for version in ["20.14.1-dev01", "20.14.1-rc1", "21.0.0-dev17"] {
+            let parsed = Version::parse(version).unwrap();
+            assert!(
+                !is_version_compatible(&parsed),
+                "expected {version} to be incompatible with {}",
+                *ALVR_VERSION
+            );
+        }
+    }
 }
