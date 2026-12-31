@@ -11,6 +11,7 @@ mod logging_backend;
 mod sockets;
 mod statistics;
 mod storage;
+mod thermal;
 
 #[cfg(target_os = "android")]
 mod audio;
@@ -405,6 +406,25 @@ impl ClientCoreContext {
                 fov: view_params[1].fov,
             },
         ]
+    }
+
+    pub fn report_openxr_perf_settings(
+        &self,
+        domain: &str,
+        sub_domain: &str,
+        from_level: alvr_system_info::ThermalStatus,
+        to_level: alvr_system_info::ThermalStatus,
+    ) {
+        dbg_client_core!("report_openxr_perf_settings");
+
+        if let Some(alert) = self
+            .connection_context
+            .thermal_monitor
+            .lock()
+            .record_openxr_perf_settings(domain, sub_domain, from_level, to_level)
+        {
+            thermal::emit_thermal_alert(&self.connection_context.control_sender, alert);
+        }
     }
 
     pub fn report_submit(&self, timestamp: Duration, vsync_queue: Duration) {

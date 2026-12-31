@@ -209,3 +209,264 @@ pub enum ClientFlavor {
     Github,
     Custom(String),
 }
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum ThermalStatus {
+    None = 0,
+    Light = 1,
+    Moderate = 2,
+    Severe = 3,
+    Critical = 4,
+    Emergency = 5,
+    Shutdown = 6,
+}
+
+impl ThermalStatus {
+    pub const fn from_android_status(status: i32) -> Option<Self> {
+        match status {
+            0 => Some(Self::None),
+            1 => Some(Self::Light),
+            2 => Some(Self::Moderate),
+            3 => Some(Self::Severe),
+            4 => Some(Self::Critical),
+            5 => Some(Self::Emergency),
+            6 => Some(Self::Shutdown),
+            _ => None,
+        }
+    }
+
+    pub const fn is_elevated(self) -> bool {
+        (self as u8) >= (Self::Moderate as u8)
+    }
+}
+
+impl Display for ThermalStatus {
+    fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
+        let name = match self {
+            Self::None => "NONE",
+            Self::Light => "LIGHT",
+            Self::Moderate => "MODERATE",
+            Self::Severe => "SEVERE",
+            Self::Critical => "CRITICAL",
+            Self::Emergency => "EMERGENCY",
+            Self::Shutdown => "SHUTDOWN",
+        };
+        write!(f, "{name}")
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AndroidThreadPriority {
+    Display,
+    UrgentDisplay,
+}
+
+impl AndroidThreadPriority {
+    // Standard nice values defined in android.os.Process.
+    pub const fn as_nice(self) -> i32 {
+        match self {
+            Self::Display => -4,       // THREAD_PRIORITY_DISPLAY
+            Self::UrgentDisplay => -8, // THREAD_PRIORITY_URGENT_DISPLAY
+        }
+    }
+}
+
+#[cfg(any(target_os = "android", test))]
+pub(crate) mod wifi_lock {
+    pub trait WifiLockOps {
+        type Lock;
+        type Error;
+
+        fn create_lock(&mut self) -> Result<Self::Lock, Self::Error>;
+        fn is_held(&mut self, lock: &Self::Lock) -> Result<bool, Self::Error>;
+        fn acquire(&mut self, lock: &Self::Lock) -> Result<(), Self::Error>;
+        fn release(&mut self, lock: &Self::Lock) -> Result<(), Self::Error>;
+    }
+
+    #[derive(Debug, PartialEq, Eq)]
+    pub enum WifiLockOutcome {
+        Acquired,
+        Released,
+        NoOp,
+        Mismatch { expected: bool, actual: bool },
+    }
+
+    pub struct WifiLockSlot<L> {
+        lock: Option<L>,
+    }
+
+    impl<L> Default for WifiLockSlot<L> {
+        fn default() -> Self {
+            Self { lock: None }
+        }
+    }
+
+    impl<L> WifiLockSlot<L> {
+        pub fn set<O>(&mut self, enabled: bool, ops: &mut O) -> Result<WifiLockOutcome, O::Error>
+        where
+            O: WifiLockOps<Lock = L>,
+        {
+            if enabled {
+                if self.lock.is_none() {
+                    self.lock = Some(ops.create_lock()?);
+                }
+                let lock = self.lock.as_ref().expect("wifi lock just initialized");
+                if ops.is_held(lock)? {
+                    return Ok(WifiLockOutcome::NoOp);
+                }
+                ops.acquire(lock)?;
+                let held = ops.is_held(lock)?;
+                if held {
+                    Ok(WifiLockOutcome::Acquired)
+                } else {
+                    Ok(WifiLockOutcome::Mismatch {
+                        expected: true,
+                        actual: false,
+                    })
+                }
+            } else {
+                let Some(lock) = self.lock.as_ref() else {
+                    return Ok(WifiLockOutcome::NoOp);
+                };
+                if !ops.is_held(lock)? {
+                    return Ok(WifiLockOutcome::NoOp);
+                }
+                ops.release(lock)?;
+                let held = ops.is_held(lock)?;
+                if !held {
+                    Ok(WifiLockOutcome::Released)
+                } else {
+                    Ok(WifiLockOutcome::Mismatch {
+                        expected: false,
+                        actual: true,
+                    })
+                }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        wifi_lock::{WifiLockOps, WifiLockOutcome, WifiLockSlot},
+        AndroidThreadPriority, ThermalStatus,
+    };
+
+    struct FakeWifiLockOps {
+        created_count: usize,
+        locks_held: Vec<bool>,
+        acquire_calls: Vec<usize>,
+        release_calls: Vec<usize>,
+    }
+
+    impl FakeWifiLockOps {
+        fn new() -> Self {
+            Self {
+                created_count: 0,
+                locks_held: Vec::new(),
+                acquire_calls: Vec::new(),
+                release_calls: Vec::new(),
+            }
+        }
+    }
+
+    impl WifiLockOps for FakeWifiLockOps {
+        type Lock = usize;
+        type Error = &'static str;
+
+        fn create_lock(&mut self) -> Result<Self::Lock, Self::Error> {
+            let id = self.created_count;
+            self.created_count += 1;
+            self.locks_held.push(false);
+            Ok(id)
+        }
+
+        fn is_held(&mut self, lock: &Self::Lock) -> Result<bool, Self::Error> {
+            Ok(self.locks_held[*lock])
+        }
+
+        fn acquire(&mut self, lock: &Self::Lock) -> Result<(), Self::Error> {
+            self.acquire_calls.push(*lock);
+            self.locks_held[*lock] = true;
+            Ok(())
+        }
+
+        fn release(&mut self, lock: &Self::Lock) -> Result<(), Self::Error> {
+            self.release_calls.push(*lock);
+            self.locks_held[*lock] = false;
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn wifi_lock_acquires_and_releases_same_instance() {
+        let mut slot = WifiLockSlot::default();
+        let mut ops = FakeWifiLockOps::new();
+
+        assert_eq!(slot.set(true, &mut ops), Ok(WifiLockOutcome::Acquired));
+        assert_eq!(ops.created_count, 1);
+        assert_eq!(ops.locks_held, vec![true]);
+
+        assert_eq!(slot.set(false, &mut ops), Ok(WifiLockOutcome::Released));
+        assert_eq!(ops.created_count, 1);
+        assert_eq!(ops.acquire_calls, vec![0]);
+        assert_eq!(ops.release_calls, vec![0]);
+        assert_eq!(ops.locks_held, vec![false]);
+    }
+
+    #[test]
+    fn wifi_lock_repeated_calls_are_idempotent() {
+        let mut slot = WifiLockSlot::default();
+        let mut ops = FakeWifiLockOps::new();
+
+        assert_eq!(slot.set(false, &mut ops), Ok(WifiLockOutcome::NoOp));
+        assert_eq!(ops.created_count, 0);
+
+        assert_eq!(slot.set(true, &mut ops), Ok(WifiLockOutcome::Acquired));
+        assert_eq!(slot.set(true, &mut ops), Ok(WifiLockOutcome::NoOp));
+        assert_eq!(ops.created_count, 1);
+        assert_eq!(ops.acquire_calls, vec![0]);
+
+        assert_eq!(slot.set(false, &mut ops), Ok(WifiLockOutcome::Released));
+        assert_eq!(slot.set(false, &mut ops), Ok(WifiLockOutcome::NoOp));
+        assert_eq!(ops.created_count, 1);
+        assert_eq!(ops.release_calls, vec![0]);
+
+        // Re-acquiring after release reuses the retained lock instance.
+        assert_eq!(slot.set(true, &mut ops), Ok(WifiLockOutcome::Acquired));
+        assert_eq!(ops.created_count, 1);
+        assert_eq!(ops.acquire_calls, vec![0, 0]);
+        assert_eq!(ops.locks_held, vec![true]);
+    }
+
+    #[test]
+    fn thermal_status_mapping_and_ordering() {
+        assert_eq!(
+            ThermalStatus::from_android_status(0),
+            Some(ThermalStatus::None)
+        );
+        assert_eq!(
+            ThermalStatus::from_android_status(2),
+            Some(ThermalStatus::Moderate)
+        );
+        assert_eq!(
+            ThermalStatus::from_android_status(6),
+            Some(ThermalStatus::Shutdown)
+        );
+        assert_eq!(ThermalStatus::from_android_status(-1), None);
+        assert_eq!(ThermalStatus::from_android_status(7), None);
+
+        assert!(!ThermalStatus::None.is_elevated());
+        assert!(!ThermalStatus::Light.is_elevated());
+        assert!(ThermalStatus::Moderate.is_elevated());
+        assert!(ThermalStatus::Severe.is_elevated());
+        assert!(ThermalStatus::Shutdown > ThermalStatus::Moderate);
+    }
+
+    #[test]
+    fn android_thread_priority_nice_values() {
+        assert_eq!(AndroidThreadPriority::Display.as_nice(), -4);
+        assert_eq!(AndroidThreadPriority::UrgentDisplay.as_nice(), -8);
+    }
+}

@@ -3,6 +3,7 @@ package com.lht.huaweivr.alvr;
 import android.app.Activity;
 import android.content.pm.ActivityInfo;
 import android.os.Bundle;
+import android.os.PowerManager;
 import android.util.Log;
 import android.view.Surface;
 import android.view.SurfaceHolder;
@@ -40,7 +41,20 @@ public final class HuaweiVrActivity extends Activity implements SurfaceHolder.Ca
         getWindow().setFlags(
                 WindowManager.LayoutParams.FLAG_FULLSCREEN,
                 WindowManager.LayoutParams.FLAG_FULLSCREEN);
+        getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
         setRequestedOrientation(ActivityInfo.SCREEN_ORIENTATION_LANDSCAPE);
+
+        PowerManager powerManager = (PowerManager) getSystemService(POWER_SERVICE);
+        if (powerManager != null && powerManager.isSustainedPerformanceModeSupported()) {
+            try {
+                getWindow().setSustainedPerformanceMode(true);
+                Log.i(TAG, "Enabled Android sustained performance mode");
+            } catch (RuntimeException e) {
+                Log.w(TAG, "Failed to enable Android sustained performance mode", e);
+            }
+        } else {
+            Log.i(TAG, "Android sustained performance mode not supported on this device");
+        }
 
         SurfaceView view = new SurfaceView(this);
         setContentView(view);

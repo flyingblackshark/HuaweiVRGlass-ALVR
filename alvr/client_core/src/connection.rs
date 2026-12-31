@@ -5,6 +5,7 @@ use crate::{
     sockets::AnnouncerSocket,
     statistics::StatisticsManager,
     storage::Config,
+    thermal::ThermalMonitor,
     ClientCapabilities, ClientCoreEvent,
 };
 use alvr_audio::AudioDevice;
@@ -80,6 +81,7 @@ pub struct ConnectionContext {
     pub uses_multimodal_protocol: RelaxedAtomic,
     pub velocities_multiplier: RwLock<f32>,
     pub max_prediction: RwLock<Duration>,
+    pub thermal_monitor: Mutex<ThermalMonitor>,
 }
 
 fn set_hud_message(event_queue: &Mutex<VecDeque<ClientCoreEvent>>, message: &str) {
@@ -233,6 +235,7 @@ fn connection_pipeline(
 
     *ctx.velocities_multiplier.write() = settings.extra.velocities_multiplier;
     *ctx.max_prediction.write() = Duration::from_millis(settings.headset.max_prediction_ms);
+    ctx.thermal_monitor.lock().reset();
 
     *ctx.statistics_manager.lock() = Some(StatisticsManager::new(
         settings.connection.statistics_history_size,
@@ -315,6 +318,12 @@ fn connection_pipeline(
     let video_receive_thread = thread::spawn({
         let ctx = Arc::clone(&ctx);
         move || {
+            #[cfg(target_os = "android")]
+            alvr_system_info::set_current_thread_priority(
+                "video_receive_thread",
+                alvr_system_info::AndroidThreadPriority::Display,
+            );
+
             let mut stream_corrupted = true;
             let mut logged_video_packet_count = 0_u8;
             let mut logged_video_parse_error = false;
@@ -509,6 +518,14 @@ fn connection_pipeline(
                             .ok();
                     }
 
+                    if let Some(status) = alvr_system_info::get_thermal_status() {
+                        if let Some(alert) =
+                            ctx.thermal_monitor.lock().record_android_status(status)
+                        {
+                            crate::thermal::emit_thermal_alert(&ctx.control_sender, alert);
+                        }
+                    }
+
                     battery_deadline = Instant::now() + Duration::from_secs(5);
                 }
             }
@@ -576,6 +593,12 @@ fn connection_pipeline(
         let event_queue = Arc::clone(&event_queue);
         let disconnect_notif = Arc::clone(&disconnect_notif);
         move || {
+            #[cfg(target_os = "android")]
+            alvr_system_info::set_current_thread_priority(
+                "stream_receive_thread",
+                alvr_system_info::AndroidThreadPriority::Display,
+            );
+
             while is_streaming(&ctx) {
                 match stream_socket.recv() {
                     Ok(()) => (),

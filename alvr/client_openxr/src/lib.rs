@@ -625,6 +625,12 @@ fn entry_point_with_window(_huawei_native_window: Option<*mut c_void>) {
                             event.domain(),
                             event.sub_domain(),
                         );
+                        core_context.report_openxr_perf_settings(
+                            &format!("{:?}", event.domain()),
+                            &format!("{:?}", event.sub_domain()),
+                            perf_level_to_thermal_status(event.from_level()),
+                            perf_level_to_thermal_status(event.to_level()),
+                        );
                     }
                     xr::Event::InteractionProfileChanged(_)
                     | xr::Event::PassthroughStateChangedFB(_) => {
@@ -787,6 +793,17 @@ fn entry_point_with_window(_huawei_native_window: Option<*mut c_void>) {
     // grapics_context is dropped here
 }
 
+fn perf_level_to_thermal_status(
+    level: xr::PerfSettingsNotificationLevelEXT,
+) -> alvr_system_info::ThermalStatus {
+    match level {
+        xr::PerfSettingsNotificationLevelEXT::NORMAL => alvr_system_info::ThermalStatus::None,
+        xr::PerfSettingsNotificationLevelEXT::WARNING => alvr_system_info::ThermalStatus::Moderate,
+        xr::PerfSettingsNotificationLevelEXT::IMPAIR => alvr_system_info::ThermalStatus::Severe,
+        _ => alvr_system_info::ThermalStatus::Moderate,
+    }
+}
+
 #[allow(unused)]
 fn xr_runtime_now(xr_instance: &xr::Instance) -> Option<xr::Time> {
     if xr_instance.exts().khr_convert_timespec_time.is_none() {
@@ -819,6 +836,10 @@ fn spawn_rendering_thread(
             info!("[HVR-DIAG] Java VM acquired");
             let _env = vm.attach_current_thread().unwrap();
             info!("[HVR-DIAG] render thread attached to Java VM");
+            alvr_system_info::set_current_thread_priority(
+                "alvr-render",
+                alvr_system_info::AndroidThreadPriority::UrgentDisplay,
+            );
 
             if let Some(native_window) = huawei_window {
                 let native_window_ptr = native_window.ptr().as_ptr().cast();
@@ -844,6 +865,7 @@ fn android_main(app: android_activity::AndroidApp) {
 
     alvr_client_core::init_logging();
     info!("[HVR-DIAG] android_main entered");
+    alvr_system_info::configure_vr_window();
 
     let is_huawei = alvr_system_info::platform().is_huawei();
 
