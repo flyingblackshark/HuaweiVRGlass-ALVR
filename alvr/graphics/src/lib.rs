@@ -329,24 +329,29 @@ pub fn create_gl_swapchain(
         .collect()
 }
 
+enum GraphicsBackend {
+    Wgpu {
+        _instance: Instance,
+
+        #[cfg_attr(windows, expect(dead_code))]
+        adapter: Adapter,
+
+        device: Device,
+        queue: Queue,
+
+        #[cfg_attr(windows, expect(dead_code))]
+        render_surface: egl::Surface,
+    },
+    #[cfg(target_os = "android")]
+    HuaweiEgl(Box<HuaweiEglContext>),
+}
+
 pub struct GraphicsContext {
-    _instance: Instance,
-
-    #[cfg_attr(windows, expect(dead_code))]
-    adapter: Adapter,
-
-    device: Device,
-    queue: Queue,
+    backend: GraphicsBackend,
     pub egl_display: egl::Display,
     pub egl_config: egl::Config,
     pub egl_context: egl::Context,
     pub gl_context: gl::Context,
-
-    #[cfg(target_os = "android")]
-    huawei_egl: Option<HuaweiEglContext>,
-
-    #[cfg_attr(windows, expect(dead_code))]
-    render_surface: egl::Surface,
 
     create_image: CreateImageFn,
     destroy_image: DestroyImageFn,
@@ -368,57 +373,19 @@ impl GraphicsContext {
     #[cfg(target_os = "android")]
     pub fn from_huawei_egl(huawei_egl: HuaweiEglContext) -> Self {
         use std::mem;
-        use wgpu::{
-            Backends, DeviceDescriptor, Features, InstanceDescriptor, InstanceFlags, Limits,
-            MemoryHints,
-        };
 
         const CREATE_IMAGE_FN_STR: &str = "eglCreateImageKHR";
         const DESTROY_IMAGE_FN_STR: &str = "eglDestroyImageKHR";
         const GET_NATIVE_CLIENT_BUFFER_FN_STR: &str = "eglGetNativeClientBufferANDROID";
         const IMAGE_TARGET_TEXTURE_2D_FN_STR: &str = "glEGLImageTargetTexture2DOES";
 
-        // OpenXR has already created and enumerated its images on this context. Only now create
-        // wgpu's bookkeeping instance, then restore and adopt the original context as an external
-        // GLES adapter. This prevents wgpu from initializing the context seen by Huawei Runtime.
-        let flags = if cfg!(debug_assertions) {
-            InstanceFlags::DEBUG | InstanceFlags::VALIDATION
-        } else {
-            InstanceFlags::empty()
-        };
-        let instance = Instance::new(&InstanceDescriptor {
-            backends: Backends::GL,
-            flags,
-            backend_options: Default::default(),
-        });
-        huawei_egl.make_current();
-
-        let exposed_adapter = unsafe {
-            <api::Gles as hal::Api>::Adapter::new_external(|name| huawei_egl.get_proc_address(name))
-        }
-        .expect("failed to adopt the Huawei GLES context in wgpu-hal");
-        let adapter = unsafe { instance.create_adapter_from_hal(exposed_adapter) };
-        let (device, queue) = pollster::block_on(adapter.request_device(
-            &DeviceDescriptor {
-                label: Some("Huawei VR external GLES device"),
-                required_features: Features::PUSH_CONSTANTS,
-                required_limits: Limits {
-                    max_push_constant_size: MAX_PUSH_CONSTANTS_SIZE,
-                    ..adapter.limits()
-                },
-                memory_hints: MemoryHints::Performance,
-            },
-            None,
-        ))
-        .expect("failed to create a wgpu device from the Huawei GLES context");
         huawei_egl.make_current();
 
         let gl_context =
             unsafe { gl::Context::from_loader_function(|name| huawei_egl.get_proc_address(name)) };
         unsafe {
             alvr_common::info!(
-                "[HVR-DIAG] wgpu adopted official-first GLES context: adapter={:?}, version={}, vendor={}, renderer={}",
-                adapter.get_info(),
+                "[HVR-DIAG] Huawei direct GLES context ready: version={}, vendor={}, renderer={}",
                 gl_context.get_parameter_string(gl::VERSION),
                 gl_context.get_parameter_string(gl::VENDOR),
                 gl_context.get_parameter_string(gl::RENDERER),
@@ -436,16 +403,11 @@ impl GraphicsContext {
             unsafe { mem::transmute(get_fn_ptr(IMAGE_TARGET_TEXTURE_2D_FN_STR)) };
 
         Self {
-            _instance: instance,
-            adapter,
-            device,
-            queue,
             egl_display: huawei_egl.display,
             egl_config: huawei_egl.config,
             egl_context: huawei_egl.context,
             gl_context,
-            render_surface: huawei_egl.surface,
-            huawei_egl: Some(huawei_egl),
+            backend: GraphicsBackend::HuaweiEgl(Box::new(huawei_egl)),
             create_image,
             destroy_image,
             get_native_client_buffer,
@@ -599,17 +561,17 @@ impl GraphicsContext {
         };
 
         Self {
-            _instance: instance,
-            adapter,
-            device,
-            queue,
+            backend: GraphicsBackend::Wgpu {
+                _instance: instance,
+                adapter,
+                device,
+                queue,
+                render_surface,
+            },
             egl_display,
             egl_config,
             egl_context,
             gl_context,
-            #[cfg(target_os = "android")]
-            huawei_egl: None,
-            render_surface,
             create_image,
             destroy_image,
             get_native_client_buffer,
@@ -622,39 +584,76 @@ impl GraphicsContext {
         unimplemented!()
     }
 
-    pub fn make_current(&self) {
-        #[cfg(target_os = "android")]
-        if let Some(huawei_egl) = &self.huawei_egl {
-            huawei_egl.make_current();
-            return;
+    pub(crate) fn wgpu_device(&self) -> &Device {
+        match &self.backend {
+            GraphicsBackend::Wgpu { device, .. } => device,
+            #[cfg(target_os = "android")]
+            GraphicsBackend::HuaweiEgl(_) => {
+                panic!("wgpu device is not available on the Huawei EGL backend")
+            }
         }
+    }
 
-        #[cfg(not(windows))]
-        unsafe {
-            self.adapter.as_hal::<api::Gles, _, _>(|raw_adapter| {
-                let egl_instance = raw_adapter
-                    .unwrap()
-                    .adapter_context()
-                    .egl_instance()
-                    .unwrap();
+    pub(crate) fn wgpu_queue(&self) -> &Queue {
+        match &self.backend {
+            GraphicsBackend::Wgpu { queue, .. } => queue,
+            #[cfg(target_os = "android")]
+            GraphicsBackend::HuaweiEgl(_) => {
+                panic!("wgpu queue is not available on the Huawei EGL backend")
+            }
+        }
+    }
 
-                egl_instance
-                    .make_current(
-                        self.egl_display,
-                        Some(self.render_surface),
-                        Some(self.render_surface),
-                        Some(self.egl_context),
-                    )
-                    .unwrap();
-            })
+    pub fn make_current(&self) {
+        match &self.backend {
+            #[cfg(target_os = "android")]
+            GraphicsBackend::HuaweiEgl(huawei_egl) => {
+                huawei_egl.make_current();
+            }
+            #[cfg(not(windows))]
+            GraphicsBackend::Wgpu {
+                adapter,
+                render_surface,
+                ..
+            } => unsafe {
+                adapter.as_hal::<api::Gles, _, _>(|raw_adapter| {
+                    let egl_instance = raw_adapter
+                        .unwrap()
+                        .adapter_context()
+                        .egl_instance()
+                        .unwrap();
+
+                    egl_instance
+                        .make_current(
+                            self.egl_display,
+                            Some(*render_surface),
+                            Some(*render_surface),
+                            Some(self.egl_context),
+                        )
+                        .unwrap();
+                })
+            },
+            #[cfg(windows)]
+            GraphicsBackend::Wgpu { .. } => {}
+        }
+    }
+
+    #[cfg(target_os = "android")]
+    pub(crate) fn ensure_current(&self) {
+        let is_current = unsafe {
+            eglGetCurrentDisplay() == self.egl_display.as_ptr()
+                && eglGetCurrentContext() == self.egl_context.as_ptr()
         };
+        if !is_current {
+            self.make_current();
+        }
     }
 
     #[cfg(not(windows))]
     pub fn log_current_egl(&self, stage: &str) {
-        #[cfg(target_os = "android")]
-        if self.huawei_egl.is_some() {
-            unsafe {
+        match &self.backend {
+            #[cfg(target_os = "android")]
+            GraphicsBackend::HuaweiEgl(_) => unsafe {
                 alvr_common::info!(
                     "[HVR-DIAG] official-first EGL current at {stage}: display={:?}, context={:?}, draw={:?}, read={:?}, gl_error=0x{:X}",
                     eglGetCurrentDisplay(),
@@ -663,41 +662,41 @@ impl GraphicsContext {
                     eglGetCurrentSurface(egl::READ),
                     glGetError(),
                 );
-            }
-            return;
-        }
+            },
+            GraphicsBackend::Wgpu { adapter, .. } => unsafe {
+                adapter.as_hal::<api::Gles, _, _>(|raw_adapter| {
+                    let egl_instance = raw_adapter
+                        .unwrap()
+                        .adapter_context()
+                        .egl_instance()
+                        .unwrap();
+                    let current_display =
+                        egl_instance.get_current_display().map(|value| value.as_ptr());
+                    let current_context =
+                        egl_instance.get_current_context().map(|value| value.as_ptr());
+                    let draw_surface = egl_instance
+                        .get_current_surface(egl::DRAW)
+                        .map(|value| value.as_ptr());
+                    let read_surface = egl_instance
+                        .get_current_surface(egl::READ)
+                        .map(|value| value.as_ptr());
 
-        unsafe {
-            self.adapter.as_hal::<api::Gles, _, _>(|raw_adapter| {
-                let egl_instance = raw_adapter
-                    .unwrap()
-                    .adapter_context()
-                    .egl_instance()
-                    .unwrap();
-                let current_display = egl_instance.get_current_display().map(|value| value.as_ptr());
-                let current_context = egl_instance.get_current_context().map(|value| value.as_ptr());
-                let draw_surface = egl_instance
-                    .get_current_surface(egl::DRAW)
-                    .map(|value| value.as_ptr());
-                let read_surface = egl_instance
-                    .get_current_surface(egl::READ)
-                    .map(|value| value.as_ptr());
+                    alvr_common::info!(
+                        "[HVR-DIAG] EGL current at {stage}: display={current_display:?}, context={current_context:?}, draw={draw_surface:?}, read={read_surface:?}, gl_error=0x{:X}",
+                        self.gl_context.get_error()
+                    );
 
-                alvr_common::info!(
-                    "[HVR-DIAG] EGL current at {stage}: display={current_display:?}, context={current_context:?}, draw={draw_surface:?}, read={read_surface:?}, gl_error=0x{:X}",
-                    self.gl_context.get_error()
-                );
-
-                #[cfg(target_os = "android")]
-                alvr_common::info!(
-                    "[HVR-DIAG] directly linked EGL/GLES at {stage}: display={:?}, context={:?}, draw={:?}, read={:?}, gl_error=0x{:X}",
-                    eglGetCurrentDisplay(),
-                    eglGetCurrentContext(),
-                    eglGetCurrentSurface(egl::DRAW),
-                    eglGetCurrentSurface(egl::READ),
-                    glGetError(),
-                );
-            });
+                    #[cfg(target_os = "android")]
+                    alvr_common::info!(
+                        "[HVR-DIAG] directly linked EGL/GLES at {stage}: display={:?}, context={:?}, draw={:?}, read={:?}, gl_error=0x{:X}",
+                        eglGetCurrentDisplay(),
+                        eglGetCurrentContext(),
+                        eglGetCurrentSurface(egl::DRAW),
+                        eglGetCurrentSurface(egl::READ),
+                        glGetError(),
+                    );
+                });
+            },
         }
     }
 

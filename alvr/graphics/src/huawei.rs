@@ -157,6 +157,22 @@ impl HuaweiFramebufferRenderer {
     }
 }
 
+impl Drop for HuaweiFramebufferRenderer {
+    fn drop(&mut self) {
+        let Some(resources) = self.resources.get_mut().take() else {
+            return;
+        };
+
+        self.context.ensure_current();
+        let gl = &self.context.gl_context;
+
+        unsafe {
+            ck!(gl.delete_program(resources.program));
+            ck!(gl.delete_texture(resources.texture));
+        }
+    }
+}
+
 struct HuaweiStreamResources {
     program: gl::Program,
     view_idx_uloc: gl::UniformLocation,
@@ -313,6 +329,32 @@ impl HuaweiStreamRenderer {
                 !hardware_buffer.is_null()
             );
             self.logged_eyes.set(self.logged_eyes.get() | eye_bit);
+        }
+    }
+}
+
+impl Drop for HuaweiStreamRenderer {
+    fn drop(&mut self) {
+        let imported_frame = self.imported_frame.get_mut().take();
+        let resources = self.resources.get_mut().take();
+
+        if imported_frame.is_none() && resources.is_none() {
+            return;
+        }
+
+        self.context.ensure_current();
+        let gl = &self.context.gl_context;
+
+        unsafe {
+            if let Some(imported_frame) = imported_frame {
+                self.context
+                    .release_imported_hardware_buffer(imported_frame);
+            }
+
+            if let Some(resources) = resources {
+                ck!(gl.delete_program(resources.program));
+                ck!(gl.delete_texture(resources.surface_texture));
+            }
         }
     }
 }

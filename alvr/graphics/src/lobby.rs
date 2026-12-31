@@ -238,7 +238,7 @@ impl LobbyRenderer {
         swapchain_textures: [Vec<u32>; 2],
         initial_hud_message: &str,
     ) -> Self {
-        let device = &context.device;
+        let device = context.wgpu_device();
 
         let hud_texture =
             super::create_texture(device, UVec2::ONE * HUD_TEXTURE_SIDE as u32, SDR_FORMAT);
@@ -384,7 +384,7 @@ impl LobbyRenderer {
             }
         }
 
-        self.context.queue.write_texture(
+        self.context.wgpu_queue().write_texture(
             TexelCopyTextureInfo {
                 texture: &self.hud_texture,
                 mip_level: 0,
@@ -416,12 +416,12 @@ impl LobbyRenderer {
         render_background: bool,
         show_velocities: bool,
     ) {
-        let mut encoder = self
-            .context
-            .device
-            .create_command_encoder(&CommandEncoderDescriptor {
-                label: Some("lobby_command_encoder"),
-            });
+        let mut encoder =
+            self.context
+                .wgpu_device()
+                .create_command_encoder(&CommandEncoderDescriptor {
+                    label: Some("lobby_command_encoder"),
+                });
 
         for (view_idx, view_input) in view_params.iter().enumerate() {
             let view = Mat4::from_rotation_translation(
@@ -625,6 +625,6 @@ impl LobbyRenderer {
             }
         }
 
-        self.context.queue.submit(Some(encoder.finish()));
+        self.context.wgpu_queue().submit(Some(encoder.finish()));
     }
 }

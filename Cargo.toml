@@ -33,6 +33,3 @@ strip = false
 [profile.distribution]
 inherits = "release"
 lto = true
-
-[patch.crates-io]
-wgpu-hal = { path = "deps/wgpu-hal-huawei" }
