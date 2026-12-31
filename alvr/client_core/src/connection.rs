@@ -60,8 +60,38 @@ const RETRY_CONNECT_MIN_INTERVAL: Duration = Duration::from_secs(1);
 const CONNECTION_RETRY_INTERVAL: Duration = Duration::from_secs(1);
 const HANDSHAKE_ACTION_TIMEOUT: Duration = Duration::from_secs(2);
 const STREAMING_RECV_TIMEOUT: Duration = Duration::from_millis(500);
+const IDR_REQUEST_COOLDOWN: Duration = Duration::from_millis(250);
 
 const MAX_UNREAD_PACKETS: usize = 10; // Applies per stream
+
+struct IdrRequestCooldown {
+    cooldown: Duration,
+    last_request: Option<Instant>,
+}
+
+impl IdrRequestCooldown {
+    fn new(cooldown: Duration) -> Self {
+        Self {
+            cooldown,
+            last_request: None,
+        }
+    }
+
+    fn should_request(&mut self, now: Instant) -> bool {
+        let allow = match self.last_request {
+            Some(last) => now.saturating_duration_since(last) >= self.cooldown,
+            None => true,
+        };
+        if allow {
+            self.last_request = Some(now);
+        }
+        allow
+    }
+
+    fn reset(&mut self) {
+        self.last_request = None;
+    }
+}
 
 pub type DecoderCallback = dyn FnMut(Duration, &[u8]) -> bool + Send;
 
@@ -316,6 +346,7 @@ fn connection_pipeline(
         let ctx = Arc::clone(&ctx);
         move || {
             let mut stream_corrupted = true;
+            let mut idr_request_cooldown = IdrRequestCooldown::new(IDR_REQUEST_COOLDOWN);
             let mut logged_video_packet_count = 0_u8;
             let mut logged_video_parse_error = false;
             while is_streaming(&ctx) {
@@ -357,8 +388,10 @@ fn connection_pipeline(
                     stream_corrupted = false;
                 } else if data.had_packet_loss() {
                     stream_corrupted = true;
-                    if let Some(sender) = &mut *ctx.control_sender.lock() {
-                        sender.send(&ClientControlPacket::RequestIdr).ok();
+                    if idr_request_cooldown.should_request(Instant::now()) {
+                        if let Some(sender) = &mut *ctx.control_sender.lock() {
+                            sender.send(&ClientControlPacket::RequestIdr).ok();
+                        }
                     }
                     warn!("Network dropped video packet");
                 }
@@ -370,16 +403,24 @@ fn connection_pipeline(
                         .as_mut()
                         .is_some_and(|callback| callback(header.timestamp, nal));
 
-                    if !submitted {
+                    if submitted {
+                        if header.is_idr {
+                            idr_request_cooldown.reset();
+                        }
+                    } else {
                         stream_corrupted = true;
-                        if let Some(sender) = &mut *ctx.control_sender.lock() {
-                            sender.send(&ClientControlPacket::RequestIdr).ok();
+                        if idr_request_cooldown.should_request(Instant::now()) {
+                            if let Some(sender) = &mut *ctx.control_sender.lock() {
+                                sender.send(&ClientControlPacket::RequestIdr).ok();
+                            }
                         }
                         warn!("Dropped video packet. Reason: Decoder saturation")
                     }
                 } else {
-                    if let Some(sender) = &mut *ctx.control_sender.lock() {
-                        sender.send(&ClientControlPacket::RequestIdr).ok();
+                    if idr_request_cooldown.should_request(Instant::now()) {
+                        if let Some(sender) = &mut *ctx.control_sender.lock() {
+                            sender.send(&ClientControlPacket::RequestIdr).ok();
+                        }
                     }
                     warn!("Dropped video packet. Reason: Waiting for IDR frame")
                 }
@@ -636,4 +677,38 @@ fn connection_pipeline(
     dbg_connection!("connection_pipeline: End");
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn idr_request_cooldown_throttles_repeated_requests_within_window() {
+        let mut cooldown = IdrRequestCooldown::new(IDR_REQUEST_COOLDOWN);
+        let start = Instant::now();
+
+        assert!(cooldown.should_request(start));
+        assert!(!cooldown.should_request(start + Duration::from_millis(14)));
+        assert!(!cooldown.should_request(start + Duration::from_millis(100)));
+        assert!(!cooldown.should_request(start + Duration::from_millis(249)));
+
+        assert!(cooldown.should_request(start + IDR_REQUEST_COOLDOWN));
+        assert!(!cooldown.should_request(start + IDR_REQUEST_COOLDOWN + Duration::from_millis(50)));
+        assert!(cooldown.should_request(start + IDR_REQUEST_COOLDOWN * 2));
+    }
+
+    #[test]
+    fn idr_request_cooldown_allows_immediate_request_after_reset() {
+        let mut cooldown = IdrRequestCooldown::new(IDR_REQUEST_COOLDOWN);
+        let start = Instant::now();
+
+        assert!(cooldown.should_request(start));
+        assert!(!cooldown.should_request(start + Duration::from_millis(20)));
+
+        cooldown.reset();
+
+        assert!(cooldown.should_request(start + Duration::from_millis(20)));
+        assert!(!cooldown.should_request(start + Duration::from_millis(40)));
+    }
 }

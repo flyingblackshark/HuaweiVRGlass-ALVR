@@ -357,7 +357,7 @@ impl StreamContext {
 
     pub fn maybe_initialize_decoder(&mut self, codec: CodecType, config_nal: Vec<u8>) {
         let use_hisi_decoder = self.platform.is_huawei()
-            && codec == CodecType::H264
+            && video_decoder::hisi::supports_codec(codec)
             && !self.config.force_software_decoder;
         let configured_frame_size = self.platform.is_huawei().then(|| {
             let encoded_view_resolution = self
@@ -383,9 +383,14 @@ impl StreamContext {
             codec,
             force_software_decoder: self.config.force_software_decoder,
             use_hisi_decoder,
+            input_dequeue_timeout: if use_hisi_decoder {
+                video_decoder::hisi::INPUT_DEQUEUE_TIMEOUT
+            } else {
+                Duration::ZERO
+            },
             max_buffering_frames: self.config.max_buffering_frames,
             buffering_history_weight: self.config.buffering_history_weight,
-            // HiSilicon's AVC output pool is much smaller than the software C2 decoder's. Three
+            // HiSilicon's output pool is much smaller than the software C2 decoder's. Three
             // slots leave one retained frame and two slots for acquiring/discarding stale frames.
             image_reader_max_images: if use_hisi_decoder { 3 } else { 10 },
             prefer_latest_frame: false,

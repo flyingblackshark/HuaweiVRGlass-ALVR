@@ -1,11 +1,11 @@
-use super::VideoDecoderConfig;
+use super::{hisi, VideoDecoderConfig};
 use alvr_common::{
     anyhow::{anyhow, bail, Context, Result},
     error, info,
     parking_lot::{Condvar, Mutex},
     warn, RelaxedAtomic, ToAny,
 };
-use alvr_session::{CodecType, MediacodecPropType};
+use alvr_session::{CodecType, MediacodecPropType, MediacodecProperty};
 use ndk::{
     hardware_buffer::HardwareBufferUsage,
     media::{
@@ -26,8 +26,6 @@ use std::{
     time::Duration,
 };
 
-mod hisi;
-
 struct FakeThreadSafe<T>(T);
 unsafe impl<T> Send for FakeThreadSafe<T> {}
 unsafe impl<T> Sync for FakeThreadSafe<T> {}
@@ -45,6 +43,7 @@ type SharedMediaCodec = Arc<FakeThreadSafe<MediaCodec>>;
 pub struct VideoDecoderSink {
     inner: Arc<Mutex<Option<SharedMediaCodec>>>,
     codec: CodecType,
+    input_dequeue_timeout: Duration,
     logged_input_count: u8,
     logged_input_saturation: bool,
 }
@@ -59,7 +58,7 @@ impl VideoDecoderSink {
             return Ok(false);
         };
 
-        match decoder.dequeue_input_buffer(Duration::ZERO) {
+        match decoder.dequeue_input_buffer(self.input_dequeue_timeout) {
             Ok(DequeuedInputBufferResult::Buffer(mut buffer)) => {
                 let buffer_capacity = buffer.buffer_mut().len();
                 if data.len() > buffer_capacity {
@@ -255,8 +254,10 @@ fn decoder_attempt_setup(
         MediaCodec::from_codec_name(&sw_codec_name)
             .ok_or(anyhow!("no such codec: {}", &sw_codec_name))?
     } else if use_hisi_decoder {
-        MediaCodec::from_codec_name(hisi::AVC_DECODER_NAME)
-            .ok_or(anyhow!("no such codec: {}", hisi::AVC_DECODER_NAME))?
+        let hisi_codec_name = hisi::decoder_name_for_codec(codec_type)
+            .ok_or_else(|| anyhow!("no HiSilicon hardware decoder for codec: {codec_type:?}"))?;
+        MediaCodec::from_codec_name(hisi_codec_name)
+            .ok_or_else(|| anyhow!("no such codec: {hisi_codec_name}"))?
     } else {
         let mime = mime_for_codec(codec_type);
         MediaCodec::from_decoder_type(&mime)
@@ -275,6 +276,31 @@ fn decoder_attempt_setup(
         .with_context(|| format!("failed to start decoder"))?;
 
     Ok(decoder)
+}
+
+fn apply_mediacodec_option(
+    format: &mut MediaFormat,
+    key: &str,
+    prop: &MediacodecProperty,
+) -> Result<()> {
+    match prop.ty {
+        MediacodecPropType::Float => prop
+            .value
+            .parse()
+            .map(|value| format.set_f32(key, value))
+            .to_any(),
+        MediacodecPropType::Int32 => prop
+            .value
+            .parse()
+            .map(|value| format.set_i32(key, value))
+            .to_any(),
+        MediacodecPropType::Int64 => prop
+            .value
+            .parse()
+            .map(|value| format.set_i64(key, value))
+            .to_any(),
+        MediacodecPropType::String => Ok(format.set_str(key, &prop.value)),
+    }
 }
 
 fn create_base_media_format(config: &VideoDecoderConfig, csd_0: &[u8]) -> MediaFormat {
@@ -428,39 +454,36 @@ fn decoder_lifecycle(
 
     if config.use_hisi_decoder {
         // ALVR's generic Android defaults include Qualcomm vendor keys and an unbounded
-        // operating-rate. Keep them away from the old HiSilicon OMX component.
-        if !config.options.is_empty() {
-            info!(
-                "[HVR-HISI] Ignoring {} generic MediaCodec options for the dedicated HiSilicon profile",
-                config.options.len()
+        // operating-rate. Keep only allowlisted standard keys for the HiSilicon OMX component.
+        for (key, prop) in &config.options {
+            match hisi::filter_mediacodec_option(key, prop) {
+                hisi::OptionDecision::Apply => {
+                    if let Err(e) = apply_mediacodec_option(&mut format, key, prop) {
+                        error!("Failed to set property {key} to {}: {e}", prop.value);
+                    } else {
+                        info!(
+                            "[HVR-HISI] Applied MediaCodec option {key} = {}",
+                            prop.value
+                        );
+                    }
+                }
+                hisi::OptionDecision::Skip(reason) => {
+                    info!(
+                        "[HVR-HISI] Skipped MediaCodec option {key} = {} ({reason})",
+                        prop.value
+                    );
+                }
+            }
+        }
+        if let Some(hisi_codec_name) = hisi::decoder_name_for_codec(config.codec) {
+            warn!(
+                "[HVR-HISI] Requesting dedicated {:?} decoder {hisi_codec_name}",
+                config.codec
             );
         }
-        warn!(
-            "[HVR-HISI] Requesting dedicated H.264 decoder {}",
-            hisi::AVC_DECODER_NAME
-        );
     } else {
         for (key, prop) in &config.options {
-            let maybe_error = match prop.ty {
-                MediacodecPropType::Float => prop
-                    .value
-                    .parse()
-                    .map(|value| format.set_f32(key, value))
-                    .to_any(),
-                MediacodecPropType::Int32 => prop
-                    .value
-                    .parse()
-                    .map(|value| format.set_i32(key, value))
-                    .to_any(),
-                MediacodecPropType::Int64 => prop
-                    .value
-                    .parse()
-                    .map(|value| format.set_i64(key, value))
-                    .to_any(),
-                MediacodecPropType::String => Ok(format.set_str(key, &prop.value)),
-            };
-
-            if let Err(e) = maybe_error {
+            if let Err(e) = apply_mediacodec_option(&mut format, key, prop) {
                 error!("Failed to set property {key} to {}: {e}", prop.value);
             }
         }
@@ -473,7 +496,9 @@ fn decoder_lifecycle(
     } else if config.use_hisi_decoder {
         match decoder_attempt_setup(config.codec, false, true, &format, &image_reader) {
             Ok(decoder) => {
-                warn!("[HVR-HISI] Started {}", hisi::AVC_DECODER_NAME);
+                let hisi_codec_name =
+                    hisi::decoder_name_for_codec(config.codec).unwrap_or("unknown");
+                warn!("[HVR-HISI] Started {hisi_codec_name}");
                 decoder
             }
             Err(hisi_error) => {
@@ -653,6 +678,7 @@ pub fn video_decoder_split(
     let sink = VideoDecoderSink {
         inner: decoder_sink,
         codec: config.codec,
+        input_dequeue_timeout: config.input_dequeue_timeout,
         logged_input_count: 0,
         logged_input_saturation: false,
     };

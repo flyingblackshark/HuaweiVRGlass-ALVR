@@ -1,6 +1,9 @@
 #[cfg(target_os = "android")]
 mod android;
 
+#[path = "android/hisi.rs"]
+pub mod hisi;
+
 use alvr_common::anyhow::Result;
 use alvr_session::{CodecType, MediacodecProperty};
 use std::time::Duration;
@@ -10,6 +13,7 @@ pub struct VideoDecoderConfig {
     pub codec: CodecType,
     pub force_software_decoder: bool,
     pub use_hisi_decoder: bool,
+    pub input_dequeue_timeout: Duration,
     pub max_buffering_frames: f32,
     pub buffering_history_weight: f32,
     pub image_reader_max_images: usize,
