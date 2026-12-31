@@ -1,13 +1,14 @@
 use crate::backend::{tcp, SocketReader, SocketWriter};
 
 use super::CONTROL_PORT;
-use alvr_common::{anyhow::Result, ConResult, HandleTryAgain, ToCon};
+use alvr_common::{anyhow::Result, con_bail, ConResult, ToCon};
 use alvr_session::SocketBufferSize;
 use serde::{de::DeserializeOwned, Serialize};
 use std::{
     marker::PhantomData,
     mem,
     net::{IpAddr, TcpListener, TcpStream},
+    sync::Arc,
     time::{Duration, Instant},
 };
 
@@ -20,7 +21,7 @@ struct RecvState {
 }
 
 fn framed_send<S: Serialize>(
-    socket: &mut TcpStream,
+    socket: &mut Arc<TcpStream>,
     buffer: &mut Vec<u8>,
     packet: &S,
 ) -> Result<()> {
@@ -40,7 +41,7 @@ fn framed_send<S: Serialize>(
 }
 
 fn framed_recv<R: DeserializeOwned>(
-    socket: &mut TcpStream,
+    socket: &mut Arc<TcpStream>,
     buffer: &mut Vec<u8>,
     maybe_recv_state: &mut Option<RecvState>,
     timeout: Duration,
@@ -53,8 +54,10 @@ fn framed_recv<R: DeserializeOwned>(
         let mut payload_length_bytes = [0; FRAMED_PREFIX_LENGTH];
 
         loop {
-            let count = socket.peek(&mut payload_length_bytes).handle_try_again()?;
-            if count == FRAMED_PREFIX_LENGTH {
+            let count = socket.peek(&mut payload_length_bytes)?;
+            if count == 0 {
+                con_bail!("Connection closed by peer");
+            } else if count == FRAMED_PREFIX_LENGTH {
                 break;
             } else if Instant::now() > deadline {
                 return alvr_common::try_again();
@@ -75,8 +78,12 @@ fn framed_recv<R: DeserializeOwned>(
     };
 
     loop {
-        recv_state_mut.packet_cursor +=
+        let count =
             socket.recv(&mut buffer[recv_state_mut.packet_cursor..recv_state_mut.packet_length])?;
+        if count == 0 {
+            con_bail!("Connection closed by peer");
+        }
+        recv_state_mut.packet_cursor += count;
 
         if recv_state_mut.packet_cursor == recv_state_mut.packet_length {
             break;
@@ -94,7 +101,7 @@ fn framed_recv<R: DeserializeOwned>(
 }
 
 pub struct ControlSocketSender<T> {
-    inner: TcpStream,
+    inner: Arc<TcpStream>,
     buffer: Vec<u8>,
     _phantom: PhantomData<T>,
 }
@@ -106,7 +113,7 @@ impl<S: Serialize> ControlSocketSender<S> {
 }
 
 pub struct ControlSocketReceiver<T> {
-    inner: TcpStream,
+    inner: Arc<TcpStream>,
     buffer: Vec<u8>,
     recv_state: Option<RecvState>,
     _phantom: PhantomData<T>,
@@ -138,7 +145,7 @@ pub fn get_server_listener(timeout: Duration) -> Result<TcpListener> {
 // Proto-control-socket that can send and receive any packet. After the split, only the packets of
 // the specified types can be exchanged
 pub struct ProtoControlSocket {
-    inner: TcpStream,
+    inner: Arc<TcpStream>,
 }
 
 pub enum PeerType<'a> {
@@ -183,7 +190,7 @@ impl ProtoControlSocket {
 
         Ok((
             ControlSocketSender {
-                inner: self.inner.try_clone()?,
+                inner: Arc::clone(&self.inner),
                 buffer: vec![],
                 _phantom: PhantomData,
             },
@@ -194,5 +201,123 @@ impl ProtoControlSocket {
                 _phantom: PhantomData,
             },
         ))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use alvr_common::ConnectionError;
+    use std::io::Write;
+    use std::net::{Ipv4Addr, Shutdown};
+    use std::thread;
+
+    fn unwrap_con<T>(res: ConResult<T>) -> T {
+        res.unwrap_or_else(|e| panic!("unexpected ConnectionError: {e}"))
+    }
+
+    fn loopback_proto_pair(timeout: Duration) -> (ProtoControlSocket, ProtoControlSocket) {
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let port = listener.local_addr().unwrap().port();
+
+        let server_thread = thread::spawn(move || {
+            let socket = unwrap_con(tcp::accept_from_server(&listener, None, timeout)).0;
+            ProtoControlSocket { inner: socket }
+        });
+
+        let client_socket = unwrap_con(tcp::connect_to_client(
+            timeout,
+            &[IpAddr::V4(Ipv4Addr::LOCALHOST)],
+            port,
+            SocketBufferSize::Default,
+            SocketBufferSize::Default,
+        ))
+        .0;
+
+        let server_proto = server_thread.join().unwrap();
+        (
+            ProtoControlSocket {
+                inner: client_socket,
+            },
+            server_proto,
+        )
+    }
+
+    #[test]
+    fn control_socket_normal_exchange() {
+        let timeout = Duration::from_secs(1);
+        let (client_proto, server_proto) = loopback_proto_pair(timeout);
+
+        let (mut client_tx, mut client_rx) = client_proto.split::<String, String>(timeout).unwrap();
+        let (mut server_tx, mut server_rx) = server_proto.split::<String, String>(timeout).unwrap();
+
+        assert!(Arc::ptr_eq(&client_tx.inner, &client_rx.inner));
+        assert!(Arc::ptr_eq(&server_tx.inner, &server_rx.inner));
+
+        client_tx.send(&"hello server".to_string()).unwrap();
+        assert_eq!(unwrap_con(server_rx.recv(timeout)), "hello server");
+
+        server_tx.send(&"hello client".to_string()).unwrap();
+        assert_eq!(unwrap_con(client_rx.recv(timeout)), "hello client");
+    }
+
+    #[test]
+    fn control_socket_clean_peer_shutdown_bails_immediately() {
+        let timeout = Duration::from_secs(2);
+        let (client_proto, server_proto) = loopback_proto_pair(timeout);
+
+        let (client_tx, client_rx) = client_proto.split::<String, String>(timeout).unwrap();
+        let (_server_tx, mut server_rx) = server_proto.split::<String, String>(timeout).unwrap();
+
+        drop(client_tx);
+        drop(client_rx);
+
+        let start = Instant::now();
+        let err = server_rx.recv(timeout).unwrap_err();
+        assert!(
+            start.elapsed() < Duration::from_secs(1),
+            "recv should bail immediately on EOF, took {:?}",
+            start.elapsed()
+        );
+        assert!(matches!(err, ConnectionError::Other(_)));
+        assert!(
+            err.to_string().contains("Connection closed by peer"),
+            "unexpected error: {err}"
+        );
+    }
+
+    #[test]
+    fn control_socket_mid_frame_eof_bails_immediately() {
+        let timeout = Duration::from_secs(2);
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let port = listener.local_addr().unwrap().port();
+
+        let server_thread = thread::spawn(move || {
+            let socket = unwrap_con(tcp::accept_from_server(&listener, None, timeout)).0;
+            ProtoControlSocket { inner: socket }
+        });
+
+        let mut raw_client = TcpStream::connect((Ipv4Addr::LOCALHOST, port)).unwrap();
+        let server_proto = server_thread.join().unwrap();
+        let (_server_tx, mut server_rx) = server_proto.split::<String, String>(timeout).unwrap();
+
+        // Write a 4-byte length prefix claiming 64 bytes, then only 4 bytes of payload, then EOF
+        raw_client.write_all(&64u32.to_be_bytes()).unwrap();
+        raw_client.write_all(&[1, 2, 3, 4]).unwrap();
+        raw_client.shutdown(Shutdown::Write).unwrap();
+        drop(raw_client);
+
+        let start = Instant::now();
+        let err = server_rx.recv(timeout).unwrap_err();
+        assert!(
+            start.elapsed() < Duration::from_secs(1),
+            "recv should bail immediately on mid-frame EOF, took {:?}",
+            start.elapsed()
+        );
+        assert!(matches!(err, ConnectionError::Other(_)));
+        assert!(
+            err.to_string().contains("Connection closed by peer"),
+            "unexpected error: {err}"
+        );
     }
 }

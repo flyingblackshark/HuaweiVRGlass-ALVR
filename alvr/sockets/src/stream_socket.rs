@@ -18,7 +18,8 @@
 
 use crate::backend::{tcp, udp, SocketReader, SocketWriter};
 use alvr_common::{
-    anyhow::Result, debug, parking_lot::Mutex, warn, AnyhowToCon, ConResult, HandleTryAgain, ToCon,
+    anyhow::Result, con_bail, debug, parking_lot::Mutex, warn, AnyhowToCon, ConResult,
+    HandleTryAgain, ToCon,
 };
 use alvr_session::{DscpTos, SocketBufferSize, SocketProtocol};
 use serde::{de::DeserializeOwned, Serialize};
@@ -594,6 +595,9 @@ impl StreamSocket {
                     &mut sub_buffer
                         [shard_recv_state_mut.packet_cursor..shard_recv_state_mut.shard_length],
                 )?;
+                if size == 0 {
+                    con_bail!("Connection closed by peer");
+                }
                 shard_recv_state_mut.packet_cursor += size;
             }
 
@@ -652,5 +656,162 @@ impl StreamSocket {
         self.shard_recv_state = None;
 
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use alvr_common::ConnectionError;
+    use std::io::Write;
+    use std::net::{Ipv4Addr, Shutdown, TcpStream};
+    use std::thread;
+    use std::time::Instant;
+
+    fn unwrap_con<T>(res: ConResult<T>) -> T {
+        res.unwrap_or_else(|e| panic!("unexpected ConnectionError: {e}"))
+    }
+
+    fn loopback_stream_pair(
+        max_packet_size: usize,
+        timeout: Duration,
+    ) -> (StreamSocket, StreamSocket) {
+        let builder = StreamSocketBuilder::listen_for_server(
+            timeout,
+            0,
+            SocketProtocol::Tcp,
+            None,
+            SocketBufferSize::Default,
+            SocketBufferSize::Default,
+        )
+        .unwrap();
+        let port = match &builder {
+            StreamSocketBuilder::Tcp(listener) => listener.local_addr().unwrap().port(),
+            StreamSocketBuilder::Udp(_) => unreachable!(),
+        };
+
+        let localhost = IpAddr::V4(Ipv4Addr::LOCALHOST);
+        let accept_thread = thread::spawn(move || {
+            builder.accept_from_server(localhost, port, max_packet_size, timeout)
+        });
+
+        let sender_socket = unwrap_con(StreamSocketBuilder::connect_to_client(
+            timeout,
+            localhost,
+            port,
+            SocketProtocol::Tcp,
+            None,
+            SocketBufferSize::Default,
+            SocketBufferSize::Default,
+            max_packet_size,
+        ));
+
+        let receiver_socket = unwrap_con(accept_thread.join().unwrap());
+        (sender_socket, receiver_socket)
+    }
+
+    #[test]
+    fn stream_socket_tcp_normal_multishard_exchange() {
+        let timeout = Duration::from_secs(1);
+        let (sender_socket, mut receiver_socket) = loopback_stream_pair(64, timeout);
+
+        let mut sender = sender_socket.request_stream::<u32>(7);
+        let mut receiver = receiver_socket.subscribe_to_stream::<u32>(7, 4);
+
+        let payload: Vec<u8> = (0..200u8).collect();
+        let mut buf = sender.get_buffer(&42u32).unwrap();
+        buf.get_range_mut(0, payload.len())
+            .copy_from_slice(&payload);
+        sender.send(buf).unwrap();
+
+        // Receive shards until the reconstructed packet arrives
+        let received = loop {
+            unwrap_con(receiver_socket.recv());
+            match receiver.recv(Duration::from_millis(10)) {
+                Ok(data) => break data,
+                Err(ConnectionError::TryAgain(_)) => continue,
+                Err(e) => panic!("unexpected receiver error: {e}"),
+            }
+        };
+
+        let (header, data) = received.get().unwrap();
+        assert_eq!(header, 42);
+        assert_eq!(data, payload.as_slice());
+        assert!(!received.had_packet_loss());
+    }
+
+    #[test]
+    fn stream_socket_tcp_clean_peer_shutdown_bails() {
+        let timeout = Duration::from_secs(2);
+        let (sender_socket, mut receiver_socket) = loopback_stream_pair(1400, timeout);
+        let _receiver = receiver_socket.subscribe_to_stream::<u32>(1, 2);
+
+        drop(sender_socket);
+
+        let start = Instant::now();
+        let err = receiver_socket.recv().unwrap_err();
+        assert!(
+            start.elapsed() < Duration::from_secs(1),
+            "recv should bail immediately on EOF, took {:?}",
+            start.elapsed()
+        );
+        assert!(matches!(err, ConnectionError::Other(_)));
+        assert!(
+            err.to_string().contains("Connection closed by peer"),
+            "unexpected error: {err}"
+        );
+    }
+
+    #[test]
+    fn stream_socket_tcp_mid_shard_eof_bails() {
+        let timeout = Duration::from_secs(2);
+        let builder = StreamSocketBuilder::listen_for_server(
+            timeout,
+            0,
+            SocketProtocol::Tcp,
+            None,
+            SocketBufferSize::Default,
+            SocketBufferSize::Default,
+        )
+        .unwrap();
+        let port = match &builder {
+            StreamSocketBuilder::Tcp(listener) => listener.local_addr().unwrap().port(),
+            StreamSocketBuilder::Udp(_) => unreachable!(),
+        };
+
+        let localhost = IpAddr::V4(Ipv4Addr::LOCALHOST);
+        let accept_thread =
+            thread::spawn(move || builder.accept_from_server(localhost, port, 1400, timeout));
+
+        let mut raw_peer = TcpStream::connect((Ipv4Addr::LOCALHOST, port)).unwrap();
+        let mut receiver_socket = unwrap_con(accept_thread.join().unwrap());
+        let _receiver = receiver_socket.subscribe_to_stream::<u32>(3, 2);
+
+        // Construct a valid 18-byte shard header claiming shard_length = 100 bytes (96 + 4),
+        // then write only 10 bytes of payload and close the stream to trigger mid-shard EOF.
+        let mut prefix = [0u8; SHARD_PREFIX_SIZE];
+        prefix[0..4].copy_from_slice(&96u32.to_be_bytes());
+        prefix[4..6].copy_from_slice(&3u16.to_be_bytes()); // stream_id
+        prefix[6..10].copy_from_slice(&0u32.to_be_bytes()); // packet_index
+        prefix[10..14].copy_from_slice(&1u32.to_be_bytes()); // shards_count
+        prefix[14..18].copy_from_slice(&0u32.to_be_bytes()); // shard_index
+
+        raw_peer.write_all(&prefix).unwrap();
+        raw_peer.write_all(&[0xAB; 10]).unwrap();
+        raw_peer.shutdown(Shutdown::Write).unwrap();
+        drop(raw_peer);
+
+        let start = Instant::now();
+        let err = receiver_socket.recv().unwrap_err();
+        assert!(
+            start.elapsed() < Duration::from_secs(1),
+            "recv should bail immediately on mid-shard EOF, took {:?}",
+            start.elapsed()
+        );
+        assert!(matches!(err, ConnectionError::Other(_)));
+        assert!(
+            err.to_string().contains("Connection closed by peer"),
+            "unexpected error: {err}"
+        );
     }
 }
