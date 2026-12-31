@@ -1,6 +1,7 @@
 mod c_api;
 mod extra_extensions;
 mod graphics;
+mod huawei;
 mod interaction;
 mod lobby;
 mod passthrough;
@@ -658,6 +659,11 @@ fn xr_runtime_now(xr_instance: &xr::Instance) -> Option<xr::Time> {
 #[unsafe(no_mangle)]
 fn android_main(app: android_activity::AndroidApp) {
     use android_activity::{InputStatus, MainEvent, PollEvent};
+
+    if alvr_system_info::platform(None, None).is_huawei() {
+        huawei::activity::run_android_main(app);
+        return;
+    }
 
     let rendering_thread = thread::spawn(|| {
         // workaround for the Pico runtime

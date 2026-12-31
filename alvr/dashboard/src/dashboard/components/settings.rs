@@ -24,6 +24,7 @@ struct TopLevelEntry {
 
 pub struct SettingsTab {
     selected_top_tab_id: String,
+    device_preset: PresetControl,
     resolution_preset: PresetControl,
     framerate_preset: PresetControl,
     encoder_preset: PresetControl,
@@ -44,7 +45,8 @@ impl SettingsTab {
             path: vec!["session_settings".into()],
             indentation_level: 0,
         };
-        let schema = Settings::schema(alvr_session::session_settings_default());
+        let mut schema = Settings::schema(alvr_session::session_settings_default());
+        crate::localization::localize_schema_node(&mut schema);
 
         // Top level node must be a section
         let SchemaNode::Section { entries, .. } = schema else {
@@ -69,17 +71,40 @@ impl SettingsTab {
 
         Self {
             selected_top_tab_id: "presets".into(),
-            resolution_preset: PresetControl::new(builtin_schema::resolution_schema()),
-            framerate_preset: PresetControl::new(builtin_schema::framerate_schema()),
-            encoder_preset: PresetControl::new(builtin_schema::encoder_preset_schema()),
-            foveation_preset: PresetControl::new(builtin_schema::foveation_preset_schema()),
-            codec_preset: PresetControl::new(builtin_schema::codec_preset_schema()),
-            game_audio_preset: PresetControl::new(builtin_schema::game_audio_schema()),
-            microphone_preset: PresetControl::new(builtin_schema::microphone_schema()),
+            device_preset: PresetControl::new(crate::localization::localize_preset_schema(
+                crate::huawei_preset::device_preset_schema(),
+            )),
+            resolution_preset: PresetControl::new(crate::localization::localize_preset_schema(
+                builtin_schema::resolution_schema(),
+            )),
+            framerate_preset: PresetControl::new(crate::localization::localize_preset_schema(
+                builtin_schema::framerate_schema(),
+            )),
+            encoder_preset: PresetControl::new(crate::localization::localize_preset_schema(
+                builtin_schema::encoder_preset_schema(),
+            )),
+            foveation_preset: PresetControl::new(crate::localization::localize_preset_schema(
+                builtin_schema::foveation_preset_schema(),
+            )),
+            codec_preset: PresetControl::new(crate::localization::localize_preset_schema(
+                builtin_schema::codec_preset_schema(),
+            )),
+            game_audio_preset: PresetControl::new(crate::localization::localize_preset_schema(
+                builtin_schema::game_audio_schema(),
+            )),
+            microphone_preset: PresetControl::new(crate::localization::localize_preset_schema(
+                builtin_schema::microphone_schema(),
+            )),
             hand_tracking_interaction_preset: PresetControl::new(
-                builtin_schema::hand_tracking_interaction_schema(),
+                crate::localization::localize_preset_schema(
+                    builtin_schema::hand_tracking_interaction_schema(),
+                ),
             ),
-            eye_face_tracking_preset: PresetControl::new(builtin_schema::eye_face_tracking_schema()),
+            eye_face_tracking_preset: PresetControl::new(
+                crate::localization::localize_preset_schema(
+                    builtin_schema::eye_face_tracking_schema(),
+                ),
+            ),
             top_level_entries,
             session_settings_json: None,
             last_update_instant: Instant::now(),
@@ -89,6 +114,7 @@ impl SettingsTab {
     pub fn update_session(&mut self, session_settings: &SessionSettings) {
         let settings_json = json::to_value(session_settings).unwrap();
 
+        self.device_preset.update_session_settings(&settings_json);
         self.resolution_preset
             .update_session_settings(&settings_json);
         self.framerate_preset
@@ -131,7 +157,9 @@ impl SettingsTab {
                         ui.selectable_value(
                             &mut self.selected_top_tab_id,
                             "presets".into(),
-                            RichText::new("Presets").raised().size(15.0),
+                            RichText::new(crate::localization::ui_text("Presets"))
+                                .raised()
+                                .size(15.0),
                         );
                         for entry in &mut self.top_level_entries {
                             ui.selectable_value(
@@ -153,6 +181,9 @@ impl SettingsTab {
                         .num_columns(2)
                         .min_col_width(MIN_COLUMN_SIZE)
                         .show(ui, |ui| {
+                            path_value_pairs.extend(self.device_preset.ui(ui));
+                            ui.end_row();
+
                             path_value_pairs.extend(self.resolution_preset.ui(ui));
                             ui.end_row();
 

@@ -35,6 +35,7 @@ pub enum Platform {
     Yvr,
     PlayForDreamMR,
     SamsungGalaxyXR,
+    HuaweiVrGlass,
     AndroidUnknown,
     VisionOSHeadset,
     WindowsPc,
@@ -79,6 +80,10 @@ impl Platform {
     pub const fn is_yvr(&self) -> bool {
         matches!(self, Self::Yvr | Self::PlayForDreamMR)
     }
+
+    pub const fn is_huawei(&self) -> bool {
+        matches!(self, Self::HuaweiVrGlass)
+    }
 }
 
 impl Display for Platform {
@@ -104,6 +109,7 @@ impl Display for Platform {
             Self::Yvr => "YVR",
             Self::PlayForDreamMR => "Play For Dream MR",
             Self::SamsungGalaxyXR => "Samsung Galaxy XR",
+            Self::HuaweiVrGlass => "HUAWEI VR Glass",
             Self::AndroidUnknown => "Android (unknown)",
             Self::VisionOSHeadset => "visionOS Headset",
             Self::WindowsPc => "Windows PC",
@@ -158,6 +164,12 @@ pub fn platform(runtime_name: Option<String>, runtime_version: Option<u64>) -> P
             ("YVR", _, _, _) => Platform::Yvr,
             ("Play For Dream", _, _, _) => Platform::PlayForDreamMR,
             ("samsung", _, "xrvst2", _) => Platform::SamsungGalaxyXR,
+            (manufacturer, _, _, _)
+                if manufacturer.eq_ignore_ascii_case("HUAWEI")
+                    || manufacturer.eq_ignore_ascii_case("HONOR") =>
+            {
+                Platform::HuaweiVrGlass
+            }
             _ => Platform::AndroidUnknown,
         }
     }

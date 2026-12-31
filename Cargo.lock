@@ -259,12 +259,14 @@ dependencies = [
  "alvr_client_core",
  "alvr_common",
  "alvr_graphics",
+ "alvr_huawei_graphics",
  "alvr_packets",
  "alvr_session",
  "alvr_system_info",
  "android-activity",
  "jni 0.22.4",
  "libc",
+ "ndk",
  "ndk-context",
  "openxr",
 ]
@@ -355,6 +357,16 @@ version = "21.0.0-dev17"
 dependencies = [
  "alvr_common",
  "egui",
+]
+
+[[package]]
+name = "alvr_huawei_graphics"
+version = "21.0.0-dev17"
+dependencies = [
+ "alvr_common",
+ "glow",
+ "glyph_brush_layout",
+ "khronos-egl",
 ]
 
 [[package]]

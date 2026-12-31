@@ -215,6 +215,7 @@ impl InteractionContext {
             p if p.is_pico() => PICO4S_CONTROLLER_PROFILE_PATH,
             p if p.is_vive() => FOCUS3_CONTROLLER_PROFILE_PATH,
             p if p.is_yvr() => YVR_CONTROLLER_PROFILE_PATH,
+            Platform::HuaweiVrGlass => HUAWEI_CONTROLLER_PROFILE_PATH,
             _ => QUEST_CONTROLLER_PROFILE_PATH,
         };
         let controllers_profile_id = alvr_common::hash_string(controllers_profile_path);
@@ -782,7 +783,43 @@ pub fn get_hand_data(
     let xr_time = crate::to_xr_time(time);
     let xr_now = crate::xr_runtime_now(xr_session.instance()).unwrap_or(xr_time);
 
-    let grip_motion = if hand_source
+    let grip_motion = if platform.is_huawei() {
+        // Huawei's legacy OpenXR runtime corrupts optional XrSpaceVelocity payloads; locate pose
+        // only and report zero velocity.
+        if hand_source
+            .grip_action
+            .is_active(xr_session, xr::Path::NULL)
+            .unwrap_or(false)
+            && let Ok(location) = hand_source.grip_space.locate(reference_space, xr_time)
+        {
+            if location
+                .location_flags
+                .contains(xr::SpaceLocationFlags::ORIENTATION_VALID)
+            {
+                let orientation = crate::from_xr_quat(location.pose.orientation);
+                if orientation.is_finite() {
+                    last_controller_pose.orientation = orientation;
+                }
+            }
+            if location
+                .location_flags
+                .contains(xr::SpaceLocationFlags::POSITION_VALID)
+            {
+                let position = crate::from_xr_vec3(location.pose.position);
+                if position.is_finite() {
+                    last_controller_pose.position = position;
+                }
+            }
+
+            Some(DeviceMotion {
+                pose: *last_controller_pose * hand_source.pose_offset,
+                linear_velocity: Vec3::ZERO,
+                angular_velocity: Vec3::ZERO,
+            })
+        } else {
+            None
+        }
+    } else if hand_source
         .grip_action
         .is_active(xr_session, xr::Path::NULL)
         .unwrap_or(false)

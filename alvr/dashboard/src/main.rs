@@ -2,6 +2,8 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod dashboard;
+mod huawei_preset;
+mod localization;
 
 #[cfg(not(target_arch = "wasm32"))]
 mod data_sources;

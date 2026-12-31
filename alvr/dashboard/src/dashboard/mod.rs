@@ -1,4 +1,4 @@
-mod components;
+pub(crate) mod components;
 
 use self::components::{
     DevicesTab, LogsTab, NotificationBar, SettingsTab, SetupWizard, SetupWizardRequest,
@@ -79,6 +79,7 @@ pub struct Dashboard {
 impl Dashboard {
     pub fn new(creation_context: &eframe::CreationContext<'_>, data_sources: DataSources) -> Self {
         alvr_gui_common::theme::set_theme(&creation_context.egui_ctx);
+        crate::localization::install_chinese_font(&creation_context.egui_ctx);
 
         data_sources.request(ServerRequest::GetSession);
 
@@ -89,14 +90,23 @@ impl Dashboard {
             server_restarting_condvar: Arc::new(Condvar::new()),
             selected_tab: Tab::Devices,
             tab_labels: [
-                (Tab::Devices, "🔌  Devices"),
-                (Tab::Statistics, "📈  Statistics"),
-                (Tab::Settings, "🔧  Settings"),
+                (Tab::Devices, crate::localization::tab_label("🔌  Devices")),
+                (
+                    Tab::Statistics,
+                    crate::localization::tab_label("📈  Statistics"),
+                ),
+                (
+                    Tab::Settings,
+                    crate::localization::tab_label("🔧  Settings"),
+                ),
                 #[cfg(not(target_arch = "wasm32"))]
-                (Tab::Installation, "💾  Installation"),
-                (Tab::Logs, "📝  Logs"),
-                (Tab::Debug, "🐞  Debug"),
-                (Tab::About, "ℹ  About"),
+                (
+                    Tab::Installation,
+                    crate::localization::tab_label("💾  Installation"),
+                ),
+                (Tab::Logs, crate::localization::tab_label("📝  Logs")),
+                (Tab::Debug, crate::localization::tab_label("🐞  Debug")),
+                (Tab::About, crate::localization::tab_label("ℹ  About")),
             ]
             .into_iter()
             .collect(),

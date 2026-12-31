@@ -27,6 +27,8 @@ use std::{
     time::Duration,
 };
 
+mod hisi;
+
 struct FakeThreadSafe<T>(T);
 unsafe impl<T> Send for FakeThreadSafe<T> {}
 unsafe impl<T> Sync for FakeThreadSafe<T> {}
@@ -92,6 +94,8 @@ pub struct VideoDecoderSource {
     image_queue: Arc<Mutex<VecDeque<QueuedImage>>>,
     config: VideoDecoderConfig,
     buffering_running_average: f32,
+    huawei_profile: hisi::HuaweiDecoderProfile,
+    retained_frame: Option<QueuedImage>,
 }
 
 unsafe impl Send for VideoDecoderSource {}
@@ -100,6 +104,25 @@ impl VideoDecoderSource {
     // The application MUST finish using the returned buffer before calling this function again
     pub fn dequeue_frame(&mut self) -> Option<(Duration, *mut c_void)> {
         let mut image_queue_lock = self.image_queue.lock();
+
+        if self.huawei_profile.enabled {
+            self.buffering_running_average = self.buffering_running_average
+                * self.config.buffering_history_weight
+                + image_queue_lock.len() as f32 * (1. - self.config.buffering_history_weight);
+
+            if let Some(mut newest_frame) = image_queue_lock.pop_back() {
+                newest_frame.in_use = true;
+                image_queue_lock.clear();
+                self.retained_frame = Some(newest_frame);
+            }
+
+            return self.retained_frame.as_mut().map(|frame| {
+                (
+                    frame.timestamp,
+                    frame.image.hardware_buffer().unwrap().as_ptr().cast(),
+                )
+            });
+        }
 
         if let Some(queued_image) = image_queue_lock.front()
             && queued_image.in_use
@@ -200,11 +223,16 @@ fn decoder_lifecycle(
     image_queue: Arc<Mutex<VecDeque<QueuedImage>>>,
     image_reader: &mut ImageReader,
 ) -> Result<()> {
+    let huawei_profile =
+        hisi::HuaweiDecoderProfile::detect(config.codec, config.force_software_decoder);
     // 2x: keep the target buffering in the middle of the max amount of queuable frames
-    let available_buffering_frames = (2. * config.max_buffering_frames).ceil() as usize;
+    let available_buffering_frames =
+        huawei_profile.queue_capacity((2. * config.max_buffering_frames).ceil() as usize);
+    let immediate_timestamps = hisi::ImmediateTimestampTracker::default();
 
     image_reader.set_image_listener(Box::new({
         let image_queue = Arc::clone(&image_queue);
+        let immediate_timestamps = immediate_timestamps.clone();
         move |image_reader| {
             let mut image_queue_lock = image_queue.lock();
 
@@ -213,9 +241,19 @@ fn decoder_lifecycle(
                 image_queue_lock.pop_front();
             }
 
-            match image_reader.acquire_next_image() {
+            let acquire_result = if huawei_profile.enabled {
+                image_reader.acquire_latest_image()
+            } else {
+                image_reader.acquire_next_image()
+            };
+            match acquire_result {
                 Ok(AcquireResult::Image(image)) => {
-                    let timestamp = Duration::from_nanos(image.timestamp().unwrap() as u64);
+                    let surface_timestamp = Duration::from_nanos(image.timestamp().unwrap() as u64);
+                    let timestamp = if huawei_profile.enabled {
+                        immediate_timestamps.resolve(surface_timestamp)
+                    } else {
+                        surface_timestamp
+                    };
 
                     if let Some(callback) = frame_result_callback.upgrade() {
                         callback(Ok(timestamp));
@@ -255,28 +293,30 @@ fn decoder_lifecycle(
     format.set_i32("height", 1024);
     format.set_buffer("csd-0", &csd_0);
 
-    for (key, prop) in &config.options {
-        let maybe_error = match prop.ty {
-            MediacodecPropType::Float => prop
-                .value
-                .parse()
-                .map(|value| format.set_f32(key, value))
-                .to_any(),
-            MediacodecPropType::Int32 => prop
-                .value
-                .parse()
-                .map(|value| format.set_i32(key, value))
-                .to_any(),
-            MediacodecPropType::Int64 => prop
-                .value
-                .parse()
-                .map(|value| format.set_i64(key, value))
-                .to_any(),
-            MediacodecPropType::String => Ok(format.set_str(key, &prop.value)),
-        };
+    if !huawei_profile.use_hisi_decoder {
+        for (key, prop) in &config.options {
+            let maybe_error = match prop.ty {
+                MediacodecPropType::Float => prop
+                    .value
+                    .parse()
+                    .map(|value| format.set_f32(key, value))
+                    .to_any(),
+                MediacodecPropType::Int32 => prop
+                    .value
+                    .parse()
+                    .map(|value| format.set_i32(key, value))
+                    .to_any(),
+                MediacodecPropType::Int64 => prop
+                    .value
+                    .parse()
+                    .map(|value| format.set_i64(key, value))
+                    .to_any(),
+                MediacodecPropType::String => Ok(format.set_str(key, &prop.value)),
+            };
 
-        if let Err(e) = maybe_error {
-            error!("Failed to set property {key} to {}: {e}", prop.value);
+            if let Err(e) = maybe_error {
+                error!("Failed to set property {key} to {}: {e}", prop.value);
+            }
         }
     }
 
@@ -284,6 +324,14 @@ fn decoder_lifecycle(
 
     let decoder = if config.force_software_decoder {
         decoder_setup(config.codec, true, &format, &image_reader)?
+    } else if huawei_profile.use_hisi_decoder {
+        match hisi::create_hisi_decoder(&format, &image_reader) {
+            Ok(d) => d,
+            Err(e) => {
+                error!("Attempting software fallback after HiSilicon decoder failed: {e:#}");
+                decoder_setup(config.codec, true, &format, &image_reader)?
+            }
+        }
     } else {
         // Hardware decoders sometimes fail at the CSD-0.
         // May as well fall back if this occurs.
@@ -310,13 +358,22 @@ fn decoder_lifecycle(
 
     let mut error_counter = 0;
     while running.value() {
-        match decoder.dequeue_output_buffer(Duration::from_millis(1)) {
+        match decoder.dequeue_output_buffer(huawei_profile.dequeue_timeout()) {
             Ok(DequeuedOutputBufferInfoResult::Buffer(buffer)) => {
                 // The buffer timestamp is actually nanoseconds
                 let presentation_time_ns = buffer.info().presentation_time_us();
 
-                if let Err(e) = decoder.release_output_buffer_at_time(buffer, presentation_time_ns)
-                {
+                let release_result = if huawei_profile.enabled {
+                    immediate_timestamps.push(presentation_time_ns);
+                    let res = decoder.release_output_buffer(buffer, true);
+                    if res.is_err() {
+                        immediate_timestamps.rollback_last();
+                    }
+                    res
+                } else {
+                    decoder.release_output_buffer_at_time(buffer, presentation_time_ns)
+                };
+                if let Err(e) = release_result {
                     error!("Decoder dequeue error: {e}");
                 }
             }
@@ -367,12 +424,14 @@ pub fn video_decoder_split(
         let image_queue = Arc::clone(&image_queue);
         move || {
             const MAX_BUFFERING_FRAMES: usize = 10;
+            let huawei_profile =
+                hisi::HuaweiDecoderProfile::detect(config.codec, config.force_software_decoder);
             let mut image_reader = match ImageReader::new_with_usage(
                 1,
                 1,
                 ImageFormat::PRIVATE,
                 HardwareBufferUsage::GPU_SAMPLED_IMAGE,
-                MAX_BUFFERING_FRAMES as i32,
+                huawei_profile.image_reader_max_images(MAX_BUFFERING_FRAMES) as i32,
             ) {
                 Ok(reader) => reader,
                 Err(e) => {
@@ -414,12 +473,16 @@ pub fn video_decoder_split(
     let sink = VideoDecoderSink {
         inner: decoder_sink,
     };
+    let huawei_profile =
+        hisi::HuaweiDecoderProfile::detect(config.codec, config.force_software_decoder);
     let source = VideoDecoderSource {
         running,
         dequeue_thread: Some(dequeue_thread),
         image_queue,
         config,
         buffering_running_average: 0.0,
+        huawei_profile,
+        retained_frame: None,
     };
 
     Ok((sink, source))
