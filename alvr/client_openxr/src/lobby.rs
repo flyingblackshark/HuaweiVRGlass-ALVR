@@ -237,81 +237,100 @@ impl Lobby {
             vec![crate::default_view(), crate::default_view()]
         };
 
-        self.xr_session
-            .sync_actions(&[(&self.interaction_ctx.read().action_set).into()])
-            .ok();
-
-        // future_time doesn't have to be any particular value, just something after vsync_time
-        let future_time = vsync_time + Duration::from_millis(80);
-        let left_hand_data = interaction::get_hand_data(
-            &self.xr_session,
-            self.platform,
-            &self.reference_space,
-            vsync_time,
-            future_time,
-            &self.interaction_ctx.read().hands_interaction[0],
-            &mut Pose::default(),
-            &mut Pose::default(),
-        );
-        let right_hand_data = interaction::get_hand_data(
-            &self.xr_session,
-            self.platform,
-            &self.reference_space,
-            vsync_time,
-            future_time,
-            &self.interaction_ctx.read().hands_interaction[1],
-            &mut Pose::default(),
-            &mut Pose::default(),
-        );
-
-        let additional_motions = self
-            .interaction_ctx
-            .read()
-            .body_sources
-            .motion_tracker_bd
-            .as_ref()
-            .map(|tracker| {
-                interaction::get_bd_motion_trackers(from_xr_time(xr_vsync_time), tracker)
-            })
-            .map(|vec| vec.iter().map(|(_, motion)| *motion).collect());
-
-        let body_skeleton_fb = self
-            .interaction_ctx
-            .read()
-            .body_sources
-            .body_tracker_fb
-            .as_ref()
-            .and_then(|(tracker, joint_count)| {
-                interaction::get_fb_body_skeleton(
-                    &self.reference_space,
-                    xr_vsync_time,
-                    tracker,
-                    *joint_count,
-                )
-            });
-
-        let body_skeleton_bd = self
-            .interaction_ctx
-            .read()
-            .body_sources
-            .body_tracker_bd
-            .as_ref()
-            .and_then(|tracker| {
-                interaction::get_bd_body_skeleton(&self.reference_space, xr_vsync_time, tracker)
-            });
-
-        let (body_skeleton, body_tracking_type) = {
-            if body_skeleton_fb.is_some() {
-                (body_skeleton_fb, Some(BodyTrackingType::Meta))
-            } else if body_skeleton_bd.is_some() {
-                (body_skeleton_bd, Some(BodyTrackingType::Pico))
-            } else {
-                (None, None)
-            }
-        };
-
         match &self.renderer {
             LobbyRendererBackend::Standard(renderer) => {
+                let (
+                    left_hand_data,
+                    right_hand_data,
+                    additional_motions,
+                    body_skeleton,
+                    body_tracking_type,
+                ) = {
+                    let interaction_ctx = self.interaction_ctx.read();
+
+                    self.xr_session
+                        .sync_actions(&[(&interaction_ctx.action_set).into()])
+                        .ok();
+
+                    // future_time doesn't have to be any particular value, just something after vsync_time
+                    let future_time = vsync_time + Duration::from_millis(80);
+                    let left_hand_data = interaction::get_hand_data(
+                        &self.xr_session,
+                        self.platform,
+                        &self.reference_space,
+                        vsync_time,
+                        future_time,
+                        &interaction_ctx.hands_interaction[0],
+                        &mut Pose::default(),
+                        &mut Pose::default(),
+                    );
+                    let right_hand_data = interaction::get_hand_data(
+                        &self.xr_session,
+                        self.platform,
+                        &self.reference_space,
+                        vsync_time,
+                        future_time,
+                        &interaction_ctx.hands_interaction[1],
+                        &mut Pose::default(),
+                        &mut Pose::default(),
+                    );
+
+                    let additional_motions = interaction_ctx
+                        .body_sources
+                        .motion_tracker_bd
+                        .as_ref()
+                        .map(|tracker| {
+                            interaction::get_bd_motion_trackers(
+                                from_xr_time(xr_vsync_time),
+                                tracker,
+                            )
+                        })
+                        .map(|vec| vec.iter().map(|(_, motion)| *motion).collect());
+
+                    let body_skeleton_fb = interaction_ctx
+                        .body_sources
+                        .body_tracker_fb
+                        .as_ref()
+                        .and_then(|(tracker, joint_count)| {
+                            interaction::get_fb_body_skeleton(
+                                &self.reference_space,
+                                xr_vsync_time,
+                                tracker,
+                                *joint_count,
+                            )
+                        });
+
+                    let body_skeleton_bd = interaction_ctx
+                        .body_sources
+                        .body_tracker_bd
+                        .as_ref()
+                        .and_then(|tracker| {
+                            interaction::get_bd_body_skeleton(
+                                &self.reference_space,
+                                xr_vsync_time,
+                                tracker,
+                            )
+                        });
+
+                    let (body_skeleton, body_tracking_type) = {
+                        if body_skeleton_fb.is_some() {
+                            (body_skeleton_fb, Some(BodyTrackingType::Meta))
+                        } else if body_skeleton_bd.is_some() {
+                            (body_skeleton_bd, Some(BodyTrackingType::Pico))
+                        } else {
+                            (None, None)
+                        }
+                    };
+
+                    (
+                        left_hand_data,
+                        right_hand_data,
+                        additional_motions,
+                        body_skeleton,
+                        body_tracking_type,
+                    )
+                };
+
                 let left_swapchain_idx = self.swapchains[0].acquire_image().unwrap();
                 let right_swapchain_idx = self.swapchains[1].acquire_image().unwrap();
 

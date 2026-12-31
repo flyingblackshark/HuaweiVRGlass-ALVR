@@ -281,12 +281,14 @@ impl ClientCoreContext {
             if *id == *HEAD_ID {
                 *motion = motion.predict(poll_timestamp, target_timestamp);
 
-                let mut head_pose_queue = self.connection_context.head_pose_queue.write();
+                let mut head_pose_history = self.connection_context.head_pose_history.lock();
 
-                head_pose_queue.push_back((reported_timestamp, motion.pose));
+                head_pose_history
+                    .head_pose_queue
+                    .push_back((reported_timestamp, motion.pose));
 
-                while head_pose_queue.len() > 1024 {
-                    head_pose_queue.pop_front();
+                while head_pose_history.head_pose_queue.len() > 1024 {
+                    head_pose_history.head_pose_queue.pop_front();
                 }
 
                 // This is done for backward compatibiity for the v20 protocol. Will be removed with the
@@ -386,13 +388,21 @@ impl ClientCoreContext {
             stats.report_compositor_start(timestamp);
         }
 
-        let mut head_pose = *self.connection_context.last_good_head_pose.read();
-        for (ts, pose) in &*self.connection_context.head_pose_queue.read() {
-            if *ts == timestamp {
-                head_pose = *pose;
-                break;
+        let head_pose = {
+            let mut head_pose_history = self.connection_context.head_pose_history.lock();
+            if let Some((_, pose)) = head_pose_history
+                .head_pose_queue
+                .iter()
+                .rev()
+                .find(|(ts, _)| *ts == timestamp)
+            {
+                let pose = *pose;
+                head_pose_history.last_good_head_pose = pose;
+                pose
+            } else {
+                head_pose_history.last_good_head_pose
             }
-        }
+        };
         let view_params = self.connection_context.view_params.read();
 
         [
@@ -518,5 +528,103 @@ pub fn canted_view_to_proportional_circumscribed_orthogonal(
     ViewParams {
         pose: viewpose_orth,
         fov: fov_orth_corrected,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn test_core_context() -> ClientCoreContext {
+        ClientCoreContext {
+            lifecycle_state: Arc::new(RwLock::new(LifecycleState::Idle)),
+            event_queue: Arc::new(Mutex::new(VecDeque::new())),
+            connection_context: Arc::new(ConnectionContext::default()),
+            connection_thread: Arc::new(Mutex::new(None)),
+        }
+    }
+
+    fn pose_for_index(idx: u64) -> Pose {
+        Pose {
+            orientation: Quat::from_rotation_y((idx as f32) * 0.001),
+            position: Vec3::new(idx as f32, 1.5, -0.25),
+        }
+    }
+
+    fn assert_pose_eq(actual: Pose, expected: Pose) {
+        assert_eq!(actual.orientation, expected.orientation);
+        assert_eq!(actual.position, expected.position);
+    }
+
+    #[test]
+    fn report_compositor_start_matches_back_of_full_queue_and_persists_last_good_pose() {
+        let ctx = test_core_context();
+
+        // Push more than 1024 entries to verify the 1024-entry cap and reverse matching.
+        for idx in 0..1050u64 {
+            ctx.send_tracking(
+                Duration::from_millis(idx),
+                vec![(
+                    *HEAD_ID,
+                    DeviceMotion {
+                        pose: pose_for_index(idx),
+                        linear_velocity: Vec3::ZERO,
+                        angular_velocity: Vec3::ZERO,
+                    },
+                )],
+                [None, None],
+                FaceData::default(),
+            );
+        }
+
+        assert_eq!(
+            ctx.connection_context
+                .head_pose_history
+                .lock()
+                .head_pose_queue
+                .len(),
+            1024
+        );
+
+        let recent_ts = Duration::from_millis(1048);
+        let expected_pose = pose_for_index(1048);
+        let views = ctx.report_compositor_start(recent_ts);
+        assert_pose_eq(views[0].pose, expected_pose);
+        assert_pose_eq(views[1].pose, expected_pose);
+
+        // On a lookup miss, return the last matched pose instead of Pose::default().
+        let missing_views = ctx.report_compositor_start(Duration::from_millis(999_999));
+        assert_pose_eq(missing_views[0].pose, expected_pose);
+        assert_pose_eq(missing_views[1].pose, expected_pose);
+        assert_ne!(missing_views[0].pose.position, Pose::default().position);
+
+        // An evicted old timestamp should also miss and return the last matched pose.
+        let evicted_views = ctx.report_compositor_start(Duration::from_millis(0));
+        assert_pose_eq(evicted_views[0].pose, expected_pose);
+        assert_pose_eq(evicted_views[1].pose, expected_pose);
+    }
+
+    #[test]
+    fn report_compositor_start_returns_newest_duplicate_and_default_before_first_match() {
+        let ctx = test_core_context();
+
+        // Miss before any match falls back to Pose::default().
+        let initial_miss = ctx.report_compositor_start(Duration::from_millis(42));
+        assert_pose_eq(initial_miss[0].pose, Pose::default());
+        assert_pose_eq(initial_miss[1].pose, Pose::default());
+
+        let dup_ts = Duration::from_millis(100);
+        let older_pose = pose_for_index(1);
+        let newer_pose = pose_for_index(2);
+        {
+            let mut history = ctx.connection_context.head_pose_history.lock();
+            history.head_pose_queue.push_back((dup_ts, older_pose));
+            history.head_pose_queue.push_back((dup_ts, newer_pose));
+        }
+
+        // Reverse scan should find the newest entry for the timestamp.
+        let matched = ctx.report_compositor_start(dup_ts);
+        assert_pose_eq(matched[0].pose, newer_pose);
+        assert_pose_eq(matched[1].pose, newer_pose);
     }
 }

@@ -428,8 +428,6 @@ impl StreamContext {
         frame_interval: Duration,
         vsync_time: Duration,
     ) -> (ProjectionLayerBuilder, Duration) {
-        let xr_vsync_time = xr::Time::from_nanos(vsync_time.as_nanos() as _);
-
         if let Some(state) = &mut self.render_thread_input_state {
             poll_stream_inputs(
                 &self.core_context,
@@ -469,21 +467,6 @@ impl StreamContext {
                 (vsync_time, self.last_good_view_params, ptr::null_mut())
             };
 
-        let (flags, maybe_views) = self
-            .xr_session
-            .locate_views(
-                xr::ViewConfigurationType::PRIMARY_STEREO,
-                xr_vsync_time,
-                &self.stage_reference_space,
-            )
-            .unwrap();
-
-        let current_headset_views = if flags.contains(xr::ViewStateFlags::ORIENTATION_VALID) {
-            maybe_views
-        } else {
-            vec![crate::default_view(), crate::default_view()]
-        };
-
         // The poses and FoVs we received from the PC runtime, which may differ and/or include
         // altered FoVs based on settings and view conversions done for canting.
         let input_view_params = view_params;
@@ -499,6 +482,22 @@ impl StreamContext {
         // correctly, but if we do trust them, avoid doing rotation ourselves. Otherwise, rerender.
         // Ex: YVR/PFDMR has issues with aspect ratio mismatches and passthrough compositing.
         if self.use_custom_reprojection {
+            let xr_vsync_time = xr::Time::from_nanos(vsync_time.as_nanos() as _);
+            let (flags, maybe_views) = self
+                .xr_session
+                .locate_views(
+                    xr::ViewConfigurationType::PRIMARY_STEREO,
+                    xr_vsync_time,
+                    &self.stage_reference_space,
+                )
+                .unwrap();
+
+            let current_headset_views = if flags.contains(xr::ViewStateFlags::ORIENTATION_VALID) {
+                maybe_views
+            } else {
+                vec![crate::default_view(), crate::default_view()]
+            };
+
             output_view_params = [
                 ViewParams {
                     pose: crate::from_xr_pose(current_headset_views[0].pose),

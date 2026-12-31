@@ -66,6 +66,12 @@ const MAX_UNREAD_PACKETS: usize = 10; // Applies per stream
 pub type DecoderCallback = dyn FnMut(Duration, &[u8]) -> bool + Send;
 
 #[derive(Default)]
+pub struct HeadPoseHistory {
+    pub head_pose_queue: VecDeque<(Duration, Pose)>,
+    pub last_good_head_pose: Pose,
+}
+
+#[derive(Default)]
 pub struct ConnectionContext {
     pub state: RwLock<ConnectionState>,
     pub disconnected_notif: Condvar,
@@ -74,8 +80,7 @@ pub struct ConnectionContext {
     pub statistics_sender: Mutex<Option<StreamSender<ClientStatistics>>>,
     pub statistics_manager: Mutex<Option<StatisticsManager>>,
     pub decoder_callback: Mutex<Option<Box<DecoderCallback>>>,
-    pub head_pose_queue: RwLock<VecDeque<(Duration, Pose)>>,
-    pub last_good_head_pose: RwLock<Pose>,
+    pub head_pose_history: Mutex<HeadPoseHistory>,
     pub view_params: RwLock<[ViewParams; 2]>,
     pub uses_multimodal_protocol: RelaxedAtomic,
     pub velocities_multiplier: RwLock<f32>,
