@@ -1,7 +1,11 @@
 [workspace]
 resolver = "2"
 members = ["alvr/*"]
-exclude = ["deps/openxrs-huawei/openxr", "deps/openxrs-huawei/sys"]
+exclude = [
+    "vendor/openxrs-huawei/openxr",
+    "vendor/openxrs-huawei/sys",
+    "vendor/wgpu-hal-huawei",
+]
 
 [workspace.package]
 version = "20.14.1"
@@ -35,4 +39,4 @@ inherits = "release"
 lto = true
 
 [patch.crates-io]
-wgpu-hal = { path = "deps/wgpu-hal-huawei" }
+wgpu-hal = { path = "vendor/wgpu-hal-huawei" }

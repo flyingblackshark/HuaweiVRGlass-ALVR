@@ -2,29 +2,93 @@
 param(
     [ValidateSet('Debug', 'Release')]
     [string]$Configuration = 'Release',
-    [switch]$ResetConfiguration
+    [switch]$ResetConfiguration,
+    [string]$VsDevCmd,
+    [string]$LibclangPath
 )
 
 $ErrorActionPreference = 'Stop'
 $PSNativeCommandUseErrorActionPreference = $true
 $repoRoot = (Resolve-Path (Join-Path $PSScriptRoot '..\..')).Path
 $projectRoot = (Resolve-Path (Join-Path $repoRoot '..')).Path
-$vsDevCmd = 'C:\Program Files\Microsoft Visual Studio\2022\Community\Common7\Tools\VsDevCmd.bat'
-$libclangCandidates = @(
-    'C:\Program Files\LLVM\bin',
-    'C:\Program Files\Autodesk\3ds Max 2024',
-    'C:\Program Files\Autodesk\Maya2023\bin'
-)
-$libclangPath = $libclangCandidates |
-    Where-Object { Test-Path -LiteralPath (Join-Path $_ 'libclang.dll') -PathType Leaf } |
-    Select-Object -First 1
 
-if (-not (Test-Path -LiteralPath $vsDevCmd -PathType Leaf)) {
-    throw "找不到 Visual Studio 开发环境：$vsDevCmd"
+function Resolve-VsDevCmd {
+    param([string]$ExplicitPath)
+
+    if (-not [string]::IsNullOrWhiteSpace($ExplicitPath)) {
+        if (Test-Path -LiteralPath $ExplicitPath -PathType Leaf) {
+            return $ExplicitPath
+        }
+        throw "指定的 VsDevCmd.bat 不存在：$ExplicitPath"
+    }
+
+    $vswhereCandidates = @()
+    if (-not [string]::IsNullOrWhiteSpace(${env:ProgramFiles(x86)})) {
+        $vswhereCandidates += Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio\Installer\vswhere.exe'
+    }
+    if (-not [string]::IsNullOrWhiteSpace($env:ProgramFiles)) {
+        $vswhereCandidates += Join-Path $env:ProgramFiles 'Microsoft Visual Studio\Installer\vswhere.exe'
+    }
+    $vswhereCmd = Get-Command vswhere.exe -ErrorAction SilentlyContinue
+    if ($null -ne $vswhereCmd -and -not [string]::IsNullOrWhiteSpace($vswhereCmd.Source)) {
+        $vswhereCandidates += $vswhereCmd.Source
+    }
+
+    $vswhere = $vswhereCandidates |
+        Where-Object { Test-Path -LiteralPath $_ -PathType Leaf } |
+        Select-Object -First 1
+
+    if (-not [string]::IsNullOrWhiteSpace($vswhere)) {
+        $installPath = & $vswhere -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath 2>$null | Select-Object -First 1
+        if ([string]::IsNullOrWhiteSpace($installPath)) {
+            $installPath = & $vswhere -latest -products * -property installationPath 2>$null | Select-Object -First 1
+        }
+        if (-not [string]::IsNullOrWhiteSpace($installPath)) {
+            $candidate = Join-Path $installPath 'Common7\Tools\VsDevCmd.bat'
+            if (Test-Path -LiteralPath $candidate -PathType Leaf) {
+                return $candidate
+            }
+        }
+    }
+
+    throw '找不到 Visual Studio 开发环境（VsDevCmd.bat）；请安装带 C++ 生成工具的 Visual Studio（支持 vswhere.exe 自动发现），或通过 -VsDevCmd 参数显式指定路径。'
 }
-if ([string]::IsNullOrWhiteSpace($libclangPath)) {
-    throw "找不到 libclang.dll；已检查：$($libclangCandidates -join '、')"
+
+function Resolve-LibclangDirectory {
+    param([string]$ExplicitPath)
+
+    $candidates = @()
+    if (-not [string]::IsNullOrWhiteSpace($ExplicitPath)) {
+        $candidates += $ExplicitPath
+    }
+    if (-not [string]::IsNullOrWhiteSpace($env:LIBCLANG_PATH)) {
+        $candidates += $env:LIBCLANG_PATH
+    }
+    if (-not [string]::IsNullOrWhiteSpace($env:ProgramFiles)) {
+        $candidates += Join-Path $env:ProgramFiles 'LLVM\bin'
+    }
+    if (-not [string]::IsNullOrWhiteSpace(${env:ProgramFiles(x86)})) {
+        $candidates += Join-Path ${env:ProgramFiles(x86)} 'LLVM\bin'
+    }
+    $clangCmd = Get-Command clang.exe -ErrorAction SilentlyContinue
+    if ($null -ne $clangCmd -and -not [string]::IsNullOrWhiteSpace($clangCmd.Source)) {
+        $candidates += Split-Path $clangCmd.Source -Parent
+    }
+
+    foreach ($candidate in $candidates) {
+        if ((Test-Path -LiteralPath $candidate -PathType Leaf) -and ((Split-Path $candidate -Leaf) -ieq 'libclang.dll')) {
+            return (Split-Path $candidate -Parent)
+        }
+        if (Test-Path -LiteralPath (Join-Path $candidate 'libclang.dll') -PathType Leaf) {
+            return $candidate
+        }
+    }
+
+    throw '找不到 libclang.dll；请安装 LLVM、设置 LIBCLANG_PATH 环境变量，或通过 -LibclangPath 参数指定包含 libclang.dll 的目录。'
 }
+
+$vsDevCmd = Resolve-VsDevCmd -ExplicitPath $VsDevCmd
+$libclangPath = Resolve-LibclangDirectory -ExplicitPath $LibclangPath
 
 $vsEnvironment = & $env:ComSpec /d /s /c "`"$vsDevCmd`" -no_logo -arch=x64 -host_arch=x64 && set"
 foreach ($line in $vsEnvironment) {

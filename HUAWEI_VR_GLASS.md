@@ -132,9 +132,13 @@ pwsh -NoProfile -File .\scripts\huawei\build-android.ps1 -Configuration Release 
 pwsh -NoProfile -File .\scripts\huawei\build-windows.ps1 -Configuration Release
 ```
 
+- **托管开源 Rust 补丁**：适配 Huawei VR Glass 所需的 `wgpu-hal`（`huawei-vr-egl` 特性，用于外部 GLES 上下文接管）与 `openxr` / `openxr-sys`（`huawei-loader-linked` 与 `huawei-openxr-1-0-3` 特性）已托管在仓库的 `vendor/wgpu-hal-huawei` 与 `vendor/openxrs-huawei` 目录中，并在根 `Cargo.toml` 与 `alvr/client_openxr/Cargo.toml` 中引用。全新克隆无需手工准备 Rust 依赖即可运行 `cargo check -p alvr_common`、`cargo test -p alvr_session` 和 `cargo test -p alvr_client_openxr`。
+- **可移植本地脚本**：`scripts/huawei/build-android.ps1` 支持 `-AndroidSdk`、`-AndroidNdk`、`-JavaHome` 参数并自动回退到 `ANDROID_HOME`/`ANDROID_SDK_ROOT`、`ANDROID_NDK_HOME`/`ANDROID_NDK_ROOT` 和 `JAVA_HOME`；`scripts/huawei/build-windows.ps1` 支持 `-VsDevCmd`、`-LibclangPath` 参数，并通过 `vswhere.exe`、`LIBCLANG_PATH` 与标准 LLVM 路径自动发现依赖。
+- **CI 检查**：`.github/workflows/rust.yml` 会在 `main` 分支的每次推送与 PR 上运行桌面端 clippy、代码格式检查、`alvr_session` / `alvr_client_openxr` 单元测试以及 `armv7-linux-androideabi` Android 编译检查（通过 `cargo check` 在不引入私有 Loader 二进制的情况下验证 ARMv7 代码）。
+
 Windows 构建默认用 ALVR `--keep-config` 保留已有 `session.json`。需要有意恢复源码默认值时，向脚本传入 `-ResetConfiguration`。Windows ZIP 同时包含 `应用华为已验收配置.ps1`。
 
-华为官方 SDK、签名文件、构建产物、设备日志和本机配置不提交到 Git。构建脚本从项目外部 SDK 目录读取已校验的 Huawei OpenXR Loader、`hvrbridge.jar`、`hvrprompt.aar` 和兼容 Runtime 库。公开或商业再分发前必须另行确认 Huawei SDK/Runtime 许可。
+华为官方 SDK、签名文件、构建产物、设备日志和本机配置不提交到 Git。`deps/` 目录继续保持 `.gitignore` 忽略；构建脚本从项目外部 SDK 目录读取已校验的 Huawei OpenXR Loader、`hvrbridge.jar`、`hvrprompt.aar` 和兼容 Runtime 库。公开或商业再分发前必须另行确认 Huawei SDK/Runtime 许可。
 
 ## ADB 调试
 

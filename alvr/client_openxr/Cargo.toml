@@ -19,7 +19,7 @@ alvr_system_info.workspace = true
 
 
 [target.'cfg(not(target_os = "android"))'.dependencies]
-openxr = { path = "../../deps/openxrs-huawei/openxr" }
+openxr = { path = "../../vendor/openxrs-huawei/openxr" }
 
 [target.'cfg(target_os = "android")'.dependencies]
 android-activity = { version = "0.6", features = ["native-activity"] }
@@ -27,7 +27,7 @@ jni = "0.21"
 libc = "0.2"
 ndk = { version = "0.9", features = ["nativewindow"] }
 ndk-context = "0.1"
-openxr = { path = "../../deps/openxrs-huawei/openxr", features = ["huawei-loader-linked", "huawei-openxr-1-0-3"] }
+openxr = { path = "../../vendor/openxrs-huawei/openxr", features = ["huawei-loader-linked", "huawei-openxr-1-0-3"] }
 
 [package.metadata.android]
 package = "com.lht.huaweivr.alvr"

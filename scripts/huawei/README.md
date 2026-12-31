@@ -11,6 +11,18 @@ pwsh -NoProfile -File .\scripts\huawei\build-android.ps1 -Configuration Release
 pwsh -NoProfile -File .\scripts\huawei\build-windows.ps1 -Configuration Release
 ```
 
+### 托管依赖与环境变量
+
+- **托管开源 Rust 补丁（`vendor/`）**：`vendor/wgpu-hal-huawei`（提供 `huawei-vr-egl` 特性）和 `vendor/openxrs-huawei`（提供 `huawei-loader-linked` 与 `huawei-openxr-1-0-3` 特性）随仓库一起追踪，全新克隆即可直接运行 `cargo check` 和 `cargo test`。`deps/` 目录仍保持 `.gitignore` 忽略，仅用于 `cargo xtask prepare-deps` 下载的编解码依赖以及不入库的华为私有 SDK 文件。
+- **Android 构建参数与环境变量（`build-android.ps1`）**：脚本会按顺序从参数或环境变量解析路径，缺少时给出明确报错：
+  - Android SDK：`-AndroidSdk` -> `ANDROID_HOME` -> `ANDROID_SDK_ROOT` -> `%LOCALAPPDATA%\Android\Sdk`
+  - Android NDK：`-AndroidNdk` -> `ANDROID_NDK_HOME` -> `ANDROID_NDK_ROOT` -> `<AndroidSdk>\ndk` 下最新版本
+  - JDK 17：`-JavaHome` -> `JAVA_HOME` -> `PATH` 中的 `java`
+- **Windows 构建参数与环境变量（`build-windows.ps1`）**：
+  - Visual Studio 开发环境：`-VsDevCmd` -> 通过 `vswhere.exe` 自动发现带 C++ 生成工具的 Visual Studio 安装目录（`Common7\Tools\VsDevCmd.bat`）
+  - `libclang.dll`：`-LibclangPath` -> `LIBCLANG_PATH` -> 标准 LLVM 安装目录（`%ProgramFiles%\LLVM\bin`）或 `PATH` 中的 `clang.exe` 所在目录
+- **GitHub Actions CI（`.github/workflows/rust.yml`）**：监听 `main` 分支的 `push` 和 `pull_request`，运行桌面端 clippy、格式检查、`alvr_common` 检查、`alvr_session` 与 `alvr_client_openxr` 单元测试，以及 `armv7-linux-androideabi` Android 编译检查（无需私有 `libopenxr_loader_huawei.so`）。
+
 Android 脚本会校验并复制 HVRSDK OpenXR 3.5.0.79 官方 Demo 发布的应用侧 Loader，把官方 `hvrbridge.jar` 编译为 DEX，并合并 HUAWEI VR SDK 3.5 的官方 `hvrprompt.aar` 2D 连接提示资源，随后重新对齐和签名 APK。客户端会在进入 OpenXR 前调用 `LibUpdateClient.runUpdate()`，由手机已安装的 HUAWEI VR SDK Service 加载配套 Runtime/IPC 和 Java 框架；不再把服务 APK 的私有运行库捆进客户端。华为官方 Demo 与手机实际运行时都以 armeabi-v7a 为生产 ABI；服务 APK 内部 Loader 不作为第三方应用 Loader 使用。
 
 Windows 脚本会自动载入 Visual Studio x64 开发环境、保留现有 `session.json` 并把中文字体许可证一起打包，因此重新编译不会清空受信任手机和已调好的华为串流参数。本机 `session.json`、旧配置和运行/崩溃日志会从发布 ZIP 中排除，不会把设备地址或信任记录带入分发包。只有确实需要恢复全新默认配置时才使用：

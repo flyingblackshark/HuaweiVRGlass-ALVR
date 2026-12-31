@@ -2,9 +2,9 @@ name: Rust
 
 on:
   push:
-    branches: [master]
+    branches: [main]
   pull_request:
-    branches: [master]
+    branches: [main]
 
 env:
   CARGO_TERM_COLOR: always
@@ -101,31 +101,23 @@ jobs:
           submodules: true
       - uses: dtolnay/rust-toolchain@stable
         with:
-          targets: aarch64-linux-android
+          targets: armv7-linux-androideabi
       - uses: Swatinem/rust-cache@v2
-      - uses: actions/setup-java@v2
-        with:
-          distribution: 'temurin'
-          java-version: '17'
-      - uses: android-actions/setup-android@v3
-        with:
-          packages: 'platforms;android-32'
       - uses: nttld/setup-ndk@v1
         id: setup-ndk
         with:
           ndk-version: r26b
 
-      - name: Install deps
-        run: cargo install cargo-apk
+      # Create folder without proprietary loader binary for ARMv7 compile checks
+      - run: mkdir -p deps/android_openxr/armeabi-v7a
 
-        # Create folder without content to make the build succeed
-      - run: mkdir -p deps/android_openxr/arm64-v8a
-
-      - name: Build client
+      - name: Check Android client (ARMv7)
         env:
           ANDROID_NDK_HOME: ${{ steps.setup-ndk.outputs.ndk-path }}
-        working-directory: ./alvr/client_openxr
-        run: cargo xtask build-client
+          CC_armv7_linux_androideabi: ${{ steps.setup-ndk.outputs.ndk-path }}/toolchains/llvm/prebuilt/linux-x86_64/bin/armv7a-linux-androideabi26-clang
+          CXX_armv7_linux_androideabi: ${{ steps.setup-ndk.outputs.ndk-path }}/toolchains/llvm/prebuilt/linux-x86_64/bin/armv7a-linux-androideabi26-clang++
+          AR_armv7_linux_androideabi: ${{ steps.setup-ndk.outputs.ndk-path }}/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-ar
+        run: cargo check -p alvr_client_openxr --target armv7-linux-androideabi
 
   tests:
     runs-on: ubuntu-latest
@@ -136,8 +128,16 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
 
+      - name: Install dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y pkg-config libasound2-dev libpipewire-0.3-dev libspa-0.2-dev libclang-dev
+
       - name: Run tests
-        run: cargo test -p alvr_session
+        run: |
+          cargo check -p alvr_common
+          cargo test -p alvr_session
+          cargo test -p alvr_client_openxr
 
   check-format:
     runs-on: ubuntu-latest
