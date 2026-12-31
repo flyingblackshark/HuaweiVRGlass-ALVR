@@ -2,7 +2,7 @@ use super::{
     ck,
     huawei_lobby::{render_huawei_lobby_texture, HUAWEI_LOBBY_TEXTURE_SIDE},
     staging::create_program,
-    GraphicsContext, ImportedHardwareBuffer, GL_TEXTURE_EXTERNAL_OES,
+    GraphicsContext, HardwareBufferImageCache, GL_TEXTURE_EXTERNAL_OES,
 };
 use alvr_common::{glam::UVec2, info};
 use glow::{self as gl, HasContext};
@@ -172,8 +172,8 @@ pub struct HuaweiStreamRenderer {
     context: Rc<GraphicsContext>,
     view_resolution: UVec2,
     fix_limited_range: bool,
-    resources: std::cell::RefCell<Option<HuaweiStreamResources>>,
-    imported_frame: std::cell::RefCell<Option<ImportedHardwareBuffer>>,
+    resources: RefCell<Option<HuaweiStreamResources>>,
+    image_cache: RefCell<HardwareBufferImageCache>,
     entered_eyes: Cell<u8>,
     gl_ready_eyes: Cell<u8>,
     logged_eyes: Cell<u8>,
@@ -185,15 +185,22 @@ impl HuaweiStreamRenderer {
         view_resolution: UVec2,
         fix_limited_range: bool,
     ) -> Self {
+        let image_cache = HardwareBufferImageCache::new(Rc::clone(&context));
         Self {
             context,
             view_resolution,
             fix_limited_range,
-            resources: std::cell::RefCell::new(None),
-            imported_frame: std::cell::RefCell::new(None),
+            resources: RefCell::new(None),
+            image_cache: RefCell::new(image_cache),
             entered_eyes: Cell::new(0),
             gl_ready_eyes: Cell::new(0),
             logged_eyes: Cell::new(0),
+        }
+    }
+
+    pub fn clear_hardware_buffer_cache(&self) {
+        unsafe {
+            self.image_cache.borrow_mut().clear();
         }
     }
 
@@ -266,12 +273,6 @@ impl HuaweiStreamRenderer {
         );
         gl.color_mask(true, true, true, true);
 
-        if eye == 0 {
-            if let Some(stale_import) = self.imported_frame.borrow_mut().take() {
-                self.context.release_imported_hardware_buffer(stale_import);
-            }
-        }
-
         if hardware_buffer.is_null() {
             gl.clear_color(0.02, 0.24, 0.32, 1.0);
             gl.clear(gl::COLOR_BUFFER_BIT);
@@ -280,31 +281,29 @@ impl HuaweiStreamRenderer {
             let resources = self.resources.borrow();
             let resources = resources.as_ref().unwrap();
 
-            if self.imported_frame.borrow().is_none() {
-                self.imported_frame.replace(
-                    self.context.import_ahardwarebuffer_to_texture(
-                        hardware_buffer,
-                        resources.surface_texture,
-                    ),
-                );
-            }
+            let bound = {
+                let mut cache = self.image_cache.borrow_mut();
+                if eye == 0 || !cache.is_bound(hardware_buffer) {
+                    cache.bind_to_texture(hardware_buffer, resources.surface_texture)
+                } else {
+                    true
+                }
+            };
 
-            ck!(gl.use_program(Some(resources.program)));
-            ck!(gl.active_texture(gl::TEXTURE0));
-            ck!(gl.bind_texture(GL_TEXTURE_EXTERNAL_OES, Some(resources.surface_texture)));
-            ck!(gl.bind_sampler(0, None));
-            ck!(gl.uniform_1_i32(Some(&resources.view_idx_uloc), eye as i32));
-            ck!(gl.draw_arrays(gl::TRIANGLE_STRIP, 0, 4));
+            if bound {
+                ck!(gl.use_program(Some(resources.program)));
+                ck!(gl.active_texture(gl::TEXTURE0));
+                ck!(gl.bind_texture(GL_TEXTURE_EXTERNAL_OES, Some(resources.surface_texture)));
+                ck!(gl.bind_sampler(0, None));
+                ck!(gl.uniform_1_i32(Some(&resources.view_idx_uloc), eye as i32));
+                ck!(gl.draw_arrays(gl::TRIANGLE_STRIP, 0, 4));
+            } else {
+                gl.clear_color(0.02, 0.24, 0.32, 1.0);
+                gl.clear(gl::COLOR_BUFFER_BIT);
+            }
         }
 
         gl.flush();
-
-        if eye == 1 {
-            if let Some(imported_frame) = self.imported_frame.borrow_mut().take() {
-                self.context
-                    .release_imported_hardware_buffer(imported_frame);
-            }
-        }
 
         let gl_error = gl.get_error();
         if self.logged_eyes.get() & eye_bit == 0 {
@@ -313,6 +312,22 @@ impl HuaweiStreamRenderer {
                 !hardware_buffer.is_null()
             );
             self.logged_eyes.set(self.logged_eyes.get() | eye_bit);
+        }
+    }
+}
+
+impl Drop for HuaweiStreamRenderer {
+    fn drop(&mut self) {
+        unsafe {
+            if self.context.has_current_egl_context() {
+                if let Some(resources) = self.resources.borrow_mut().take() {
+                    let gl = &self.context.gl_context;
+                    gl.delete_program(resources.program);
+                    gl.delete_texture(resources.surface_texture);
+                }
+            }
+
+            self.image_cache.borrow_mut().clear();
         }
     }
 }

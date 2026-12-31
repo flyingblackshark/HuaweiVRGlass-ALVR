@@ -243,6 +243,10 @@ impl StreamRenderer {
         }
     }
 
+    pub fn clear_hardware_buffer_cache(&self) {
+        self.staging_renderer.clear_hardware_buffer_cache();
+    }
+
     /// # Safety
     /// `hardware_buffer` must be a valid pointer to a ANativeWindowBuffer.
     pub unsafe fn render(

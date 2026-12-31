@@ -1,8 +1,8 @@
-use super::{ck, GraphicsContext};
+use super::{ck, GraphicsContext, HardwareBufferImageCache};
 use crate::GL_TEXTURE_EXTERNAL_OES;
 use alvr_common::glam::{IVec2, UVec2};
 use glow::{self as gl, HasContext};
-use std::{ffi::c_void, rc::Rc};
+use std::{cell::RefCell, ffi::c_void, rc::Rc};
 
 pub(super) fn create_program(
     gl: &gl::Context,
@@ -55,6 +55,7 @@ pub struct StagingRenderer {
     surface_texture: gl::Texture,
     framebuffers: [gl::Framebuffer; 2],
     viewport_size: IVec2,
+    image_cache: RefCell<HardwareBufferImageCache>,
 }
 
 impl StagingRenderer {
@@ -105,6 +106,8 @@ impl StagingRenderer {
 
             let view_idx_uloc = ck!(gl.get_uniform_location(program, "view_idx")).unwrap();
 
+            let image_cache = HardwareBufferImageCache::new(Rc::clone(&context));
+
             Self {
                 context,
                 program,
@@ -112,7 +115,14 @@ impl StagingRenderer {
                 view_idx_uloc,
                 framebuffers: framebuffers.try_into().unwrap(),
                 viewport_size: view_resolution.as_ivec2(),
+                image_cache: RefCell::new(image_cache),
             }
+        }
+    }
+
+    pub(crate) fn clear_hardware_buffer_cache(&self) {
+        unsafe {
+            self.image_cache.borrow_mut().clear();
         }
     }
 
@@ -121,27 +131,29 @@ impl StagingRenderer {
         let gl = &self.context.gl_context;
         self.context.make_current();
 
-        self.context.render_ahardwarebuffer_using_texture(
-            hardware_buffer,
-            self.surface_texture,
-            || unsafe {
-                ck!(gl.use_program(Some(self.program)));
+        if !self
+            .image_cache
+            .borrow_mut()
+            .bind_to_texture(hardware_buffer, self.surface_texture)
+        {
+            return;
+        }
 
-                ck!(gl.viewport(0, 0, self.viewport_size.x, self.viewport_size.y));
-                ck!(gl.disable(gl::SCISSOR_TEST));
-                ck!(gl.disable(gl::STENCIL_TEST));
+        ck!(gl.use_program(Some(self.program)));
 
-                for (i, framebuffer) in self.framebuffers.iter().enumerate() {
-                    ck!(gl.bind_framebuffer(gl::DRAW_FRAMEBUFFER, Some(*framebuffer)));
+        ck!(gl.viewport(0, 0, self.viewport_size.x, self.viewport_size.y));
+        ck!(gl.disable(gl::SCISSOR_TEST));
+        ck!(gl.disable(gl::STENCIL_TEST));
 
-                    ck!(gl.active_texture(gl::TEXTURE0));
-                    ck!(gl.bind_texture(GL_TEXTURE_EXTERNAL_OES, Some(self.surface_texture)));
-                    ck!(gl.bind_sampler(0, None));
-                    ck!(gl.uniform_1_i32(Some(&self.view_idx_uloc), i as i32));
-                    ck!(gl.draw_arrays(gl::TRIANGLE_STRIP, 0, 4));
-                }
-            },
-        );
+        for (i, framebuffer) in self.framebuffers.iter().enumerate() {
+            ck!(gl.bind_framebuffer(gl::DRAW_FRAMEBUFFER, Some(*framebuffer)));
+
+            ck!(gl.active_texture(gl::TEXTURE0));
+            ck!(gl.bind_texture(GL_TEXTURE_EXTERNAL_OES, Some(self.surface_texture)));
+            ck!(gl.bind_sampler(0, None));
+            ck!(gl.uniform_1_i32(Some(&self.view_idx_uloc), i as i32));
+            ck!(gl.draw_arrays(gl::TRIANGLE_STRIP, 0, 4));
+        }
     }
 }
 
@@ -156,6 +168,7 @@ impl Drop for StagingRenderer {
             for framebuffer in &self.framebuffers {
                 ck!(gl.delete_framebuffer(*framebuffer));
             }
+            self.image_cache.borrow_mut().clear();
         }
     }
 }

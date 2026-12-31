@@ -17,12 +17,19 @@ use alvr_common::{
 };
 use glow::{self as gl, HasContext};
 use khronos_egl as egl;
-use std::{ffi::c_void, num::NonZeroU32, ptr};
+use std::{collections::VecDeque, ffi::c_void, num::NonZeroU32, ptr, rc::Rc};
 use wgpu::{
     hal::{self, api, MemoryFlags, TextureUses},
     Adapter, Device, Extent3d, Instance, Queue, Texture, TextureDescriptor, TextureDimension,
     TextureFormat, TextureUsages, TextureView,
 };
+
+#[cfg(target_os = "android")]
+#[link(name = "android")]
+unsafe extern "C" {
+    fn AHardwareBuffer_acquire(buffer: *const c_void);
+    fn AHardwareBuffer_release(buffer: *const c_void);
+}
 
 #[cfg(target_os = "android")]
 #[link(name = "EGL")]
@@ -173,8 +180,189 @@ type DestroyImageFn = unsafe extern "C" fn(egl::EGLDisplay, egl::EGLImage) -> eg
 type GetNativeClientBufferFn = unsafe extern "C" fn(*const c_void) -> egl::EGLClientBuffer;
 type ImageTargetTexture2DFn = unsafe extern "C" fn(egl::Enum, egl::EGLImage);
 
-pub(crate) struct ImportedHardwareBuffer {
-    image: egl::EGLImage,
+const HARDWARE_BUFFER_IMAGE_CACHE_CAPACITY: usize = 16;
+
+unsafe fn acquire_hardware_buffer(buffer: *const c_void) {
+    #[cfg(target_os = "android")]
+    {
+        AHardwareBuffer_acquire(buffer);
+    }
+    #[cfg(not(target_os = "android"))]
+    {
+        let _ = buffer;
+    }
+}
+
+unsafe fn release_hardware_buffer(buffer: *const c_void) {
+    #[cfg(target_os = "android")]
+    {
+        AHardwareBuffer_release(buffer);
+    }
+    #[cfg(not(target_os = "android"))]
+    {
+        let _ = buffer;
+    }
+}
+
+trait HardwareBufferImageOps {
+    type Image: Copy;
+    type Texture: Copy;
+
+    unsafe fn create_image(&self, buffer: *const c_void) -> Option<Self::Image>;
+    unsafe fn destroy_image(&self, image: Self::Image);
+    unsafe fn bind_image_to_texture(&self, image: Self::Image, texture: Self::Texture);
+    unsafe fn acquire_buffer(&self, buffer: *const c_void);
+    unsafe fn release_buffer(&self, buffer: *const c_void);
+}
+
+impl HardwareBufferImageOps for Rc<GraphicsContext> {
+    type Image = egl::EGLImage;
+    type Texture = gl::Texture;
+
+    unsafe fn create_image(&self, buffer: *const c_void) -> Option<Self::Image> {
+        self.create_hardware_buffer_image(buffer)
+    }
+
+    unsafe fn destroy_image(&self, image: Self::Image) {
+        self.destroy_hardware_buffer_image(image);
+    }
+
+    unsafe fn bind_image_to_texture(&self, image: Self::Image, texture: Self::Texture) {
+        self.bind_hardware_buffer_image_to_texture(image, texture);
+    }
+
+    unsafe fn acquire_buffer(&self, buffer: *const c_void) {
+        acquire_hardware_buffer(buffer);
+    }
+
+    unsafe fn release_buffer(&self, buffer: *const c_void) {
+        release_hardware_buffer(buffer);
+    }
+}
+
+struct CachedHardwareBufferEntry<Image> {
+    buffer: usize,
+    image: Image,
+}
+
+struct LruHardwareBufferCache<Ops: HardwareBufferImageOps> {
+    ops: Ops,
+    capacity: usize,
+    entries: VecDeque<CachedHardwareBufferEntry<Ops::Image>>,
+    bound_buffer: Option<usize>,
+}
+
+impl<Ops: HardwareBufferImageOps> LruHardwareBufferCache<Ops> {
+    fn new(ops: Ops, capacity: usize) -> Self {
+        assert!(
+            capacity > 0,
+            "hardware buffer image cache capacity must be > 0"
+        );
+        Self {
+            ops,
+            capacity,
+            entries: VecDeque::with_capacity(capacity),
+            bound_buffer: None,
+        }
+    }
+
+    #[cfg(any(target_os = "android", test))]
+    fn is_bound(&self, buffer: *const c_void) -> bool {
+        !buffer.is_null() && self.bound_buffer == Some(buffer as usize)
+    }
+
+    unsafe fn bind_to_texture(&mut self, buffer: *const c_void, texture: Ops::Texture) -> bool {
+        if buffer.is_null() {
+            return false;
+        }
+
+        let key = buffer as usize;
+        if let Some(index) = self.entries.iter().position(|entry| entry.buffer == key) {
+            let entry = self.entries.remove(index).unwrap();
+            let image = entry.image;
+            self.entries.push_back(entry);
+
+            if self.bound_buffer != Some(key) {
+                self.ops.bind_image_to_texture(image, texture);
+                self.bound_buffer = Some(key);
+            }
+
+            return true;
+        }
+
+        let Some(image) = self.ops.create_image(buffer) else {
+            return false;
+        };
+        self.ops.acquire_buffer(buffer);
+
+        if self.entries.len() >= self.capacity {
+            if let Some(evicted) = self.entries.pop_front() {
+                if self.bound_buffer == Some(evicted.buffer) {
+                    self.bound_buffer = None;
+                }
+                self.ops.destroy_image(evicted.image);
+                self.ops.release_buffer(evicted.buffer as *const c_void);
+            }
+        }
+
+        self.entries
+            .push_back(CachedHardwareBufferEntry { buffer: key, image });
+        self.ops.bind_image_to_texture(image, texture);
+        self.bound_buffer = Some(key);
+
+        true
+    }
+
+    unsafe fn clear(&mut self) {
+        self.bound_buffer = None;
+        while let Some(entry) = self.entries.pop_front() {
+            self.ops.destroy_image(entry.image);
+            self.ops.release_buffer(entry.buffer as *const c_void);
+        }
+    }
+}
+
+impl<Ops: HardwareBufferImageOps> Drop for LruHardwareBufferCache<Ops> {
+    fn drop(&mut self) {
+        unsafe {
+            self.clear();
+        }
+    }
+}
+
+pub(crate) struct HardwareBufferImageCache {
+    inner: LruHardwareBufferCache<Rc<GraphicsContext>>,
+}
+
+impl HardwareBufferImageCache {
+    pub(crate) fn new(context: Rc<GraphicsContext>) -> Self {
+        Self {
+            inner: LruHardwareBufferCache::new(context, HARDWARE_BUFFER_IMAGE_CACHE_CAPACITY),
+        }
+    }
+
+    #[cfg(target_os = "android")]
+    pub(crate) fn is_bound(&self, buffer: *const c_void) -> bool {
+        self.inner.is_bound(buffer)
+    }
+
+    /// # Safety
+    /// `buffer` must be null or point to a valid `AHardwareBuffer`.
+    /// `texture` must be a valid GL texture in the current EGL context.
+    pub(crate) unsafe fn bind_to_texture(
+        &mut self,
+        buffer: *const c_void,
+        texture: gl::Texture,
+    ) -> bool {
+        self.inner.bind_to_texture(buffer, texture)
+    }
+
+    /// # Safety
+    /// Rendering commands referencing cached images must have been submitted or the associated
+    /// GL texture must no longer be sampled. Safe to call without a current EGL context.
+    pub(crate) unsafe fn clear(&mut self) {
+        self.inner.clear();
+    }
 }
 
 pub fn check_error(gl: &gl::Context, message_context: &str) {
@@ -740,14 +928,23 @@ impl GraphicsContext {
         }
     }
 
+    #[cfg(target_os = "android")]
+    pub(crate) fn has_current_egl_context(&self) -> bool {
+        unsafe {
+            let current_context = eglGetCurrentContext();
+            let current_display = eglGetCurrentDisplay();
+            !current_context.is_null()
+                && current_context == self.egl_context.as_ptr()
+                && current_display == self.egl_display.as_ptr()
+        }
+    }
+
     /// # Safety
     /// `buffer` must be a valid AHardwareBuffer.
-    /// `texture` must be a valid GL texture.
-    pub(crate) unsafe fn import_ahardwarebuffer_to_texture(
+    pub(crate) unsafe fn create_hardware_buffer_image(
         &self,
         buffer: *const c_void,
-        texture: gl::Texture,
-    ) -> Option<ImportedHardwareBuffer> {
+    ) -> Option<egl::EGLImage> {
         const EGL_NATIVE_BUFFER_ANDROID: u32 = 0x3140;
 
         if buffer.is_null() {
@@ -756,6 +953,10 @@ impl GraphicsContext {
 
         let client_buffer = (self.get_native_client_buffer)(buffer);
         check_error(&self.gl_context, "get_native_client_buffer");
+        if client_buffer.is_null() {
+            alvr_common::warn!("eglGetNativeClientBufferANDROID returned null");
+            return None;
+        }
 
         let image = (self.create_image)(
             self.egl_display.as_ptr(),
@@ -765,26 +966,38 @@ impl GraphicsContext {
             ptr::null(),
         );
         check_error(&self.gl_context, "create_image");
+        if image.is_null() {
+            alvr_common::warn!("eglCreateImageKHR returned EGL_NO_IMAGE");
+            return None;
+        }
 
+        Some(image)
+    }
+
+    /// # Safety
+    /// `image` must be a valid `EGLImageKHR` created by this graphics context.
+    /// `texture` must be a valid GL texture in the current EGL context.
+    pub(crate) unsafe fn bind_hardware_buffer_image_to_texture(
+        &self,
+        image: egl::EGLImage,
+        texture: gl::Texture,
+    ) {
         self.gl_context
             .bind_texture(GL_TEXTURE_EXTERNAL_OES, Some(texture));
         check_error(&self.gl_context, "bind texture OES");
 
         (self.image_target_texture_2d)(GL_TEXTURE_EXTERNAL_OES, image);
         check_error(&self.gl_context, "image_target_texture_2d");
-
-        Some(ImportedHardwareBuffer { image })
     }
 
     /// # Safety
-    /// `imported_buffer` must have been created by this graphics context. Rendering commands that
-    /// reference its texture must have been submitted before release.
-    pub(crate) unsafe fn release_imported_hardware_buffer(
-        &self,
-        imported_buffer: ImportedHardwareBuffer,
-    ) {
-        (self.destroy_image)(self.egl_display.as_ptr(), imported_buffer.image);
-        check_error(&self.gl_context, "destroy_image");
+    /// `image` must have been created by this graphics context. Safe to call without a current
+    /// EGL context because `eglDestroyImageKHR` only requires `egl_display`.
+    pub(crate) unsafe fn destroy_hardware_buffer_image(&self, image: egl::EGLImage) {
+        let destroyed = (self.destroy_image)(self.egl_display.as_ptr(), image);
+        if destroyed == egl::FALSE {
+            alvr_common::warn!("eglDestroyImageKHR returned EGL_FALSE");
+        }
     }
 
     /// # Safety
@@ -796,9 +1009,10 @@ impl GraphicsContext {
         texture: gl::Texture,
         render_cb: impl FnOnce(),
     ) {
-        if let Some(imported_buffer) = self.import_ahardwarebuffer_to_texture(buffer, texture) {
+        if let Some(image) = self.create_hardware_buffer_image(buffer) {
+            self.bind_hardware_buffer_image_to_texture(image, texture);
             render_cb();
-            self.release_imported_hardware_buffer(imported_buffer);
+            self.destroy_hardware_buffer_image(image);
         }
     }
 }
@@ -807,5 +1021,198 @@ impl GraphicsContext {
 impl Default for GraphicsContext {
     fn default() -> Self {
         Self::new_gl()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{HardwareBufferImageOps, LruHardwareBufferCache};
+    use std::{cell::RefCell, ffi::c_void, ptr, rc::Rc};
+
+    #[derive(Default)]
+    struct MockState {
+        next_image_id: usize,
+        fail_create: bool,
+        created: Vec<(usize, usize)>,
+        destroyed: Vec<usize>,
+        bound: Vec<(usize, u32)>,
+        acquired: Vec<usize>,
+        released: Vec<usize>,
+    }
+
+    #[derive(Clone, Default)]
+    struct MockOps {
+        state: Rc<RefCell<MockState>>,
+    }
+
+    impl HardwareBufferImageOps for MockOps {
+        type Image = usize;
+        type Texture = u32;
+
+        unsafe fn create_image(&self, buffer: *const c_void) -> Option<Self::Image> {
+            let mut state = self.state.borrow_mut();
+            if state.fail_create {
+                return None;
+            }
+            state.next_image_id += 1;
+            let image = state.next_image_id;
+            state.created.push((buffer as usize, image));
+            Some(image)
+        }
+
+        unsafe fn destroy_image(&self, image: Self::Image) {
+            self.state.borrow_mut().destroyed.push(image);
+        }
+
+        unsafe fn bind_image_to_texture(&self, image: Self::Image, texture: Self::Texture) {
+            self.state.borrow_mut().bound.push((image, texture));
+        }
+
+        unsafe fn acquire_buffer(&self, buffer: *const c_void) {
+            self.state.borrow_mut().acquired.push(buffer as usize);
+        }
+
+        unsafe fn release_buffer(&self, buffer: *const c_void) {
+            self.state.borrow_mut().released.push(buffer as usize);
+        }
+    }
+
+    #[test]
+    fn reuses_pooled_buffers_without_recreating_images_and_skips_retained_rebind() {
+        let ops = MockOps::default();
+        let mut cache = LruHardwareBufferCache::new(ops.clone(), 16);
+        let tex = 7;
+        let pool = [
+            0x1000 as *const c_void,
+            0x2000 as *const c_void,
+            0x3000 as *const c_void,
+        ];
+
+        unsafe {
+            // Warm up 3-buffer pool
+            for &buf in &pool {
+                assert!(cache.bind_to_texture(buf, tex));
+            }
+            assert_eq!(ops.state.borrow().created.len(), 3);
+            assert_eq!(ops.state.borrow().acquired.len(), 3);
+            assert_eq!(ops.state.borrow().bound.len(), 3);
+
+            // Retained frame: same pointer as last bound buffer -> skip glEGLImageTargetTexture2DOES
+            assert!(cache.is_bound(pool[2]));
+            assert!(cache.bind_to_texture(pool[2], tex));
+            assert!(cache.bind_to_texture(pool[2], tex));
+            assert_eq!(ops.state.borrow().created.len(), 3);
+            assert_eq!(ops.state.borrow().bound.len(), 3);
+
+            // Recycle pool across 30 frames: zero new create/destroy, rebind on pointer change
+            for i in 0..30 {
+                let buf = pool[i % pool.len()];
+                assert!(cache.bind_to_texture(buf, tex));
+            }
+            assert_eq!(ops.state.borrow().created.len(), 3);
+            assert_eq!(ops.state.borrow().destroyed.len(), 0);
+            assert_eq!(ops.state.borrow().acquired.len(), 3);
+            assert_eq!(ops.state.borrow().released.len(), 0);
+            assert_eq!(ops.state.borrow().bound.len(), 33);
+        }
+
+        drop(cache);
+        let state = ops.state.borrow();
+        assert_eq!(state.destroyed.len(), 3);
+        assert_eq!(state.released.len(), 3);
+    }
+
+    #[test]
+    fn evicts_least_recently_used_entry_when_capacity_is_exceeded() {
+        let ops = MockOps::default();
+        let mut cache = LruHardwareBufferCache::new(ops.clone(), 2);
+        let tex = 1;
+        let a = 0x100 as *const c_void;
+        let b = 0x200 as *const c_void;
+        let c = 0x300 as *const c_void;
+
+        unsafe {
+            assert!(cache.bind_to_texture(a, tex));
+            assert!(cache.bind_to_texture(b, tex));
+            // Touch `a` so `b` becomes LRU
+            assert!(cache.bind_to_texture(a, tex));
+            // Insert `c` -> should evict `b` (image 2)
+            assert!(cache.bind_to_texture(c, tex));
+
+            let state = ops.state.borrow();
+            assert_eq!(state.destroyed, vec![2]);
+            assert_eq!(state.released, vec![b as usize]);
+        }
+
+        drop(cache);
+        let state = ops.state.borrow();
+        assert_eq!(state.destroyed, vec![2, 1, 3]);
+        assert_eq!(state.released, vec![b as usize, a as usize, c as usize]);
+    }
+
+    #[test]
+    fn clear_releases_all_entries_and_forces_recreate_and_rebind() {
+        let ops = MockOps::default();
+        let mut cache = LruHardwareBufferCache::new(ops.clone(), 16);
+        let tex = 3;
+        let a = 0x400 as *const c_void;
+
+        unsafe {
+            assert!(cache.bind_to_texture(a, tex));
+            assert!(cache.is_bound(a));
+
+            cache.clear();
+            assert!(!cache.is_bound(a));
+            assert_eq!(ops.state.borrow().destroyed, vec![1]);
+            assert_eq!(ops.state.borrow().released, vec![a as usize]);
+
+            // Binding same pointer after clear recreates image and rebinds texture
+            assert!(cache.bind_to_texture(a, tex));
+            assert_eq!(ops.state.borrow().created.len(), 2);
+            assert_eq!(ops.state.borrow().bound, vec![(1, tex), (2, tex)]);
+        }
+    }
+
+    #[test]
+    fn handles_null_buffer_and_create_image_failure_without_leaking_refs() {
+        let ops = MockOps::default();
+        let mut cache = LruHardwareBufferCache::new(ops.clone(), 16);
+        let tex = 5;
+
+        unsafe {
+            assert!(!cache.bind_to_texture(ptr::null(), tex));
+            assert!(!cache.is_bound(ptr::null()));
+
+            ops.state.borrow_mut().fail_create = true;
+            assert!(!cache.bind_to_texture(0x500 as *const c_void, tex));
+        }
+
+        let state = ops.state.borrow();
+        assert!(state.created.is_empty());
+        assert!(state.acquired.is_empty());
+        assert!(state.released.is_empty());
+        assert!(state.bound.is_empty());
+    }
+
+    #[test]
+    fn reuses_ten_buffer_standard_android_pool_within_default_capacity() {
+        let ops = MockOps::default();
+        let mut cache =
+            LruHardwareBufferCache::new(ops.clone(), super::HARDWARE_BUFFER_IMAGE_CACHE_CAPACITY);
+        let tex = 9;
+        let pool: Vec<*const c_void> = (1..=10).map(|i| (i * 0x1000) as *const c_void).collect();
+
+        unsafe {
+            for frame in 0..50 {
+                assert!(cache.bind_to_texture(pool[frame % pool.len()], tex));
+            }
+        }
+
+        let state = ops.state.borrow();
+        assert_eq!(state.created.len(), 10);
+        assert_eq!(state.destroyed.len(), 0);
+        assert_eq!(state.acquired.len(), 10);
+        assert_eq!(state.released.len(), 0);
+        assert_eq!(state.bound.len(), 50);
     }
 }
