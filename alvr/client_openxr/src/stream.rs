@@ -108,7 +108,59 @@ pub struct StreamContext {
     renderer: StreamRendererBackend,
     huawei_swapchain_trace: Cell<u8>,
     decoder: Option<(VideoDecoderConfig, VideoDecoderSource)>,
+    frame_telemetry: FrameTelemetryState,
     use_custom_reprojection: bool,
+}
+
+#[derive(Default)]
+struct FrameTelemetryState {
+    last_reported_timestamp: Option<Duration>,
+}
+
+impl FrameTelemetryState {
+    fn reset(&mut self) {
+        self.last_reported_timestamp = None;
+    }
+
+    fn begin_frame(
+        &mut self,
+        timestamp: Duration,
+        last_good_view_params: &mut [ViewParams; 2],
+        report_compositor_start: impl FnOnce(Duration) -> [ViewParams; 2],
+    ) -> ([ViewParams; 2], bool) {
+        if self.last_reported_timestamp == Some(timestamp) {
+            (*last_good_view_params, false)
+        } else {
+            let view_params = report_compositor_start(timestamp);
+            *last_good_view_params = view_params;
+            self.last_reported_timestamp = Some(timestamp);
+            (view_params, true)
+        }
+    }
+}
+
+fn estimate_fallback_vsync_queue(
+    frame_interval: Duration,
+    frame_wait_end: Instant,
+    submit_instant: Instant,
+) -> Duration {
+    frame_interval
+        .saturating_sub(submit_instant.saturating_duration_since(frame_wait_end))
+        .clamp(Duration::ZERO, frame_interval)
+}
+
+fn compute_vsync_queue(
+    xr_now: Option<xr::Time>,
+    vsync_time: Duration,
+    frame_interval: Duration,
+    frame_wait_end: Instant,
+    submit_instant: Instant,
+) -> Duration {
+    if let Some(xr_now) = xr_now {
+        vsync_time.saturating_sub(Duration::from_nanos(xr_now.as_nanos() as u64))
+    } else {
+        estimate_fallback_vsync_queue(frame_interval, frame_wait_end, submit_instant)
+    }
 }
 
 #[derive(Default)]
@@ -291,6 +343,7 @@ impl StreamContext {
             renderer,
             huawei_swapchain_trace: Cell::new(0),
             decoder: None,
+            frame_telemetry: FrameTelemetryState::default(),
             use_custom_reprojection: platform.is_yvr(),
         };
 
@@ -411,6 +464,7 @@ impl StreamContext {
                 }
             });
             self.decoder = Some((config, source));
+            self.frame_telemetry.reset();
 
             self.core_context.set_decoder_input_callback(Box::new(
                 move |timestamp, buffer| -> bool { sink.push_nal(timestamp, buffer) },
@@ -427,6 +481,7 @@ impl StreamContext {
         &mut self,
         frame_interval: Duration,
         vsync_time: Duration,
+        frame_wait_end: Instant,
     ) -> (ProjectionLayerBuilder, Duration) {
         let xr_vsync_time = xr::Time::from_nanos(vsync_time.as_nanos() as _);
 
@@ -458,15 +513,27 @@ impl StreamContext {
             }
         }
 
-        let (timestamp, view_params, buffer_ptr) =
+        let (timestamp, view_params, buffer_ptr, should_report_submit) =
             if let Some((timestamp, buffer_ptr)) = frame_result {
-                let view_params = self.core_context.report_compositor_start(timestamp);
+                let (view_params, is_new_frame) = self.frame_telemetry.begin_frame(
+                    timestamp,
+                    &mut self.last_good_view_params,
+                    |ts| self.core_context.report_compositor_start(ts),
+                );
 
-                self.last_good_view_params = view_params;
-
-                (timestamp, view_params, buffer_ptr)
+                (
+                    timestamp,
+                    view_params,
+                    buffer_ptr,
+                    is_new_frame && !buffer_ptr.is_null(),
+                )
             } else {
-                (vsync_time, self.last_good_view_params, ptr::null_mut())
+                (
+                    vsync_time,
+                    self.last_good_view_params,
+                    ptr::null_mut(),
+                    false,
+                )
             };
 
         let (flags, maybe_views) = self
@@ -575,13 +642,15 @@ impl StreamContext {
             }
         }
 
-        if !buffer_ptr.is_null() {
-            if let Some(xr_now) = crate::xr_runtime_now(self.xr_session.instance()) {
-                self.core_context.report_submit(
-                    timestamp,
-                    vsync_time.saturating_sub(Duration::from_nanos(xr_now.as_nanos() as u64)),
-                );
-            }
+        if should_report_submit {
+            let vsync_queue = compute_vsync_queue(
+                crate::xr_runtime_now(self.xr_session.instance()),
+                vsync_time,
+                frame_interval,
+                frame_wait_end,
+                Instant::now(),
+            );
+            self.core_context.report_submit(timestamp, vsync_queue);
         }
 
         let rect = xr::Rect2Di {
@@ -827,5 +896,213 @@ fn stream_input_loop(
 
         deadline += frame_interval / 3;
         thread::sleep(deadline.saturating_duration_since(Instant::now()));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use alvr_common::glam::Vec3;
+
+    fn sample_view_params(x_offset: f32) -> [ViewParams; 2] {
+        let mut left = ViewParams::default();
+        left.pose.position = Vec3::new(x_offset, 0.0, 0.0);
+
+        let mut right = ViewParams::default();
+        right.pose.position = Vec3::new(x_offset + 0.063, 0.0, 0.0);
+
+        [left, right]
+    }
+
+    fn assert_view_params_eq(actual: [ViewParams; 2], expected: [ViewParams; 2]) {
+        for (a, e) in actual.iter().zip(expected.iter()) {
+            assert_eq!(a.pose.position, e.pose.position);
+            assert_eq!(a.pose.orientation, e.pose.orientation);
+            assert_eq!(a.fov.left, e.fov.left);
+            assert_eq!(a.fov.right, e.fov.right);
+            assert_eq!(a.fov.up, e.fov.up);
+            assert_eq!(a.fov.down, e.fov.down);
+        }
+    }
+
+    #[test]
+    fn fallback_vsync_queue_subtracts_elapsed_render_time() {
+        let frame_interval = Duration::from_micros(14_285); // ~70 Hz
+        let frame_wait_end = Instant::now();
+        let submit_instant = frame_wait_end + Duration::from_micros(4_285);
+
+        let vsync_queue =
+            estimate_fallback_vsync_queue(frame_interval, frame_wait_end, submit_instant);
+
+        assert_eq!(vsync_queue, Duration::from_millis(10));
+    }
+
+    #[test]
+    fn fallback_vsync_queue_clamps_overrun_render_time_to_zero() {
+        let frame_interval = Duration::from_micros(14_285);
+        let frame_wait_end = Instant::now();
+        let submit_instant = frame_wait_end + Duration::from_millis(20);
+
+        let vsync_queue =
+            estimate_fallback_vsync_queue(frame_interval, frame_wait_end, submit_instant);
+
+        assert_eq!(vsync_queue, Duration::ZERO);
+    }
+
+    #[test]
+    fn fallback_vsync_queue_handles_zero_frame_interval() {
+        let frame_wait_end = Instant::now();
+        let submit_instant = frame_wait_end + Duration::from_millis(3);
+
+        assert_eq!(
+            estimate_fallback_vsync_queue(Duration::ZERO, frame_wait_end, submit_instant),
+            Duration::ZERO
+        );
+        assert_eq!(
+            estimate_fallback_vsync_queue(Duration::ZERO, frame_wait_end, frame_wait_end),
+            Duration::ZERO
+        );
+    }
+
+    #[test]
+    fn compute_vsync_queue_preserves_xr_runtime_now_when_available() {
+        let frame_interval = Duration::from_micros(14_285);
+        let frame_wait_end = Instant::now();
+        let submit_instant = frame_wait_end + Duration::from_millis(5);
+        let vsync_time = Duration::from_millis(1_020);
+        let xr_now = xr::Time::from_nanos(Duration::from_millis(1_013).as_nanos() as i64);
+
+        let from_xr = compute_vsync_queue(
+            Some(xr_now),
+            vsync_time,
+            frame_interval,
+            frame_wait_end,
+            submit_instant,
+        );
+        assert_eq!(from_xr, Duration::from_millis(7));
+
+        let from_fallback = compute_vsync_queue(
+            None,
+            vsync_time,
+            frame_interval,
+            frame_wait_end,
+            submit_instant,
+        );
+        assert_eq!(from_fallback, Duration::from_micros(9_285));
+    }
+
+    #[test]
+    fn repeated_timestamp_skips_reporting_and_reuses_last_good_view_params() {
+        let mut telemetry = FrameTelemetryState::default();
+        let mut last_good_view_params = [ViewParams::default(); 2];
+        let mut compositor_starts = Vec::new();
+        let mut submits = Vec::new();
+
+        let frame_interval = Duration::from_micros(14_285);
+        let frame_wait_end = Instant::now();
+        let submit_instant = frame_wait_end + Duration::from_millis(4);
+        let vsync_time = Duration::from_millis(100);
+
+        let ts1 = Duration::from_millis(50);
+        let expected_views_1 = sample_view_params(1.0);
+        let (views_first, is_new_first) =
+            telemetry.begin_frame(ts1, &mut last_good_view_params, |ts| {
+                compositor_starts.push(ts);
+                expected_views_1
+            });
+        if is_new_first {
+            submits.push((
+                ts1,
+                compute_vsync_queue(
+                    None,
+                    vsync_time,
+                    frame_interval,
+                    frame_wait_end,
+                    submit_instant,
+                ),
+            ));
+        }
+
+        assert!(is_new_first);
+        assert_view_params_eq(views_first, expected_views_1);
+        assert_view_params_eq(last_good_view_params, expected_views_1);
+        assert_eq!(compositor_starts, vec![ts1]);
+        assert_eq!(submits.len(), 1);
+
+        // Repeat the same retained frame timestamp during decoder underflow
+        let (views_repeat, is_new_repeat) =
+            telemetry.begin_frame(ts1, &mut last_good_view_params, |ts| {
+                compositor_starts.push(ts);
+                sample_view_params(99.0)
+            });
+        if is_new_repeat {
+            submits.push((
+                ts1,
+                compute_vsync_queue(
+                    None,
+                    vsync_time,
+                    frame_interval,
+                    frame_wait_end,
+                    submit_instant,
+                ),
+            ));
+        }
+
+        assert!(!is_new_repeat);
+        assert_view_params_eq(views_repeat, expected_views_1);
+        assert_eq!(compositor_starts, vec![ts1]);
+        assert_eq!(submits.len(), 1);
+
+        // A new frame timestamp resumes reporting
+        let ts2 = Duration::from_millis(64);
+        let expected_views_2 = sample_view_params(2.0);
+        let (views_next, is_new_next) =
+            telemetry.begin_frame(ts2, &mut last_good_view_params, |ts| {
+                compositor_starts.push(ts);
+                expected_views_2
+            });
+        if is_new_next {
+            submits.push((
+                ts2,
+                compute_vsync_queue(
+                    None,
+                    vsync_time,
+                    frame_interval,
+                    frame_wait_end,
+                    submit_instant,
+                ),
+            ));
+        }
+
+        assert!(is_new_next);
+        assert_view_params_eq(views_next, expected_views_2);
+        assert_eq!(compositor_starts, vec![ts1, ts2]);
+        assert_eq!(submits.len(), 2);
+
+        // Resetting (e.g. decoder reinitialization) allows reporting again
+        telemetry.reset();
+        let expected_views_3 = sample_view_params(3.0);
+        let (views_after_reset, is_new_after_reset) =
+            telemetry.begin_frame(ts2, &mut last_good_view_params, |ts| {
+                compositor_starts.push(ts);
+                expected_views_3
+            });
+        if is_new_after_reset {
+            submits.push((
+                ts2,
+                compute_vsync_queue(
+                    None,
+                    vsync_time,
+                    frame_interval,
+                    frame_wait_end,
+                    submit_instant,
+                ),
+            ));
+        }
+
+        assert!(is_new_after_reset);
+        assert_view_params_eq(views_after_reset, expected_views_3);
+        assert_eq!(compositor_starts, vec![ts1, ts2, ts2]);
+        assert_eq!(submits.len(), 3);
     }
 }

@@ -35,7 +35,14 @@ use openxr as xr;
 use passthrough::PassthroughLayer;
 #[cfg(target_os = "android")]
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::{ffi::c_void, path::Path, rc::Rc, sync::Arc, thread, time::Duration};
+use std::{
+    ffi::c_void,
+    path::Path,
+    rc::Rc,
+    sync::Arc,
+    thread,
+    time::{Duration, Instant},
+};
 use stream::StreamContext;
 
 #[cfg(target_os = "android")]
@@ -722,6 +729,7 @@ fn entry_point_with_window(_huawei_native_window: Option<*mut c_void>) {
                     panic!();
                 }
             };
+            let frame_wait_end = Instant::now();
             let frame_interval =
                 Duration::from_nanos(frame_state.predicted_display_period.as_nanos() as _);
             let vsync_time =
@@ -743,7 +751,7 @@ fn entry_point_with_window(_huawei_native_window: Option<*mut c_void>) {
 
             // todo: allow rendering lobby and stream layers at the same time and add cross fade
             let (layer, display_time) = if let Some(stream) = &mut stream_context {
-                stream.render(frame_interval, vsync_time)
+                stream.render(frame_interval, vsync_time, frame_wait_end)
             } else {
                 (lobby.render(vsync_time), vsync_time)
             };
