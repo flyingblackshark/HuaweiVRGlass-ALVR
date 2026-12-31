@@ -37,6 +37,7 @@ fn main() {
         .filter_entry(|entry| {
             entry.file_name() != "tools"
                 && entry.file_name() != "platform"
+                && entry.file_name() != "vpl"
                 && (platform_name != "macos" || entry.file_name() != "amf")
                 && (platform_name != "linux" || entry.file_name() != "amf")
         });
@@ -70,6 +71,8 @@ fn main() {
         build
             .debug(false) // This is because we cannot link to msvcrtd (see below)
             .flag("/permissive-")
+            .include("cpp/shared/vpl/api")
+            .define("MFX_DEPRECATED_OFF", None)
             .define("NOMINMAX", None)
             .define("_WINSOCKAPI_", None)
             .define("_MBCS", None)
@@ -102,6 +105,44 @@ fn main() {
     build.define("ALVR_GPL", None);
 
     build.compile("bindings");
+
+    if platform_name == "windows" {
+        let vpl_paths = walkdir::WalkDir::new("cpp/shared/vpl")
+            .into_iter()
+            .filter_map(|maybe_entry| maybe_entry.ok())
+            .map(|entry| entry.into_path())
+            .collect::<Vec<_>>();
+
+        let vpl_source_files = vpl_paths.iter().filter(|path| {
+            path.extension()
+                .filter(|ext| {
+                    let ext_str = ext.to_string_lossy();
+                    ext_str == "c" || ext_str == "cpp"
+                })
+                .is_some()
+        });
+
+        let mut vpl_build = cc::Build::new();
+        vpl_build
+            .cpp(true)
+            .std("c++17")
+            .debug(false)
+            .files(vpl_source_files)
+            .include("cpp/shared/vpl/api")
+            .include("cpp/shared/vpl/libvpl")
+            .define("MFX_DEPRECATED_OFF", None)
+            .define("NOMINMAX", None)
+            .define("_MT", None);
+        vpl_build.compile("vpl");
+
+        for lib in ["advapi32", "ole32", "gdi32", "uuid"] {
+            println!("cargo:rustc-link-lib={lib}");
+        }
+
+        for path in vpl_paths {
+            println!("cargo:rerun-if-changed={}", path.to_string_lossy());
+        }
+    }
 
     #[cfg(all(target_os = "linux", feature = "gpl"))]
     {

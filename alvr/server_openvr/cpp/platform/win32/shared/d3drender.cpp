@@ -45,7 +45,7 @@ namespace
 
 	bool CreateDevice( IDXGIAdapter *pDXGIAdapter, ID3D11Device **pD3D11Device, ID3D11DeviceContext **pD3D11Context )
 	{
-		UINT creationFlags = 0;
+		UINT creationFlags = D3D11_CREATE_DEVICE_VIDEO_SUPPORT;
 #if _DEBUG
 		creationFlags |= D3D11_CREATE_DEVICE_DEBUG;
 #endif
@@ -53,12 +53,17 @@ namespace
 
 		HRESULT hRes = D3D11CreateDevice( pDXGIAdapter, D3D_DRIVER_TYPE_UNKNOWN, NULL, creationFlags, NULL, 0, D3D11_SDK_VERSION, pD3D11Device, &eFeatureLevel, pD3D11Context );
 #if _DEBUG
-		// CreateDevice fails on Win10 in debug if the Win10 SDK isn't installed.
-		if ( pD3D11Device == NULL )
+		// Retry without debug layer on Win10 if the Graphics Tools SDK isn't installed.
+		if ( FAILED( hRes ) || *pD3D11Device == NULL )
+		{
+			hRes = D3D11CreateDevice( pDXGIAdapter, D3D_DRIVER_TYPE_UNKNOWN, NULL, D3D11_CREATE_DEVICE_VIDEO_SUPPORT, NULL, 0, D3D11_SDK_VERSION, pD3D11Device, &eFeatureLevel, pD3D11Context );
+		}
+#endif
+		// Fallback to creationFlags = 0 if a non-video adapter rejects D3D11_CREATE_DEVICE_VIDEO_SUPPORT.
+		if ( FAILED( hRes ) || *pD3D11Device == NULL )
 		{
 			hRes = D3D11CreateDevice( pDXGIAdapter, D3D_DRIVER_TYPE_UNKNOWN, NULL, 0, NULL, 0, D3D11_SDK_VERSION, pD3D11Device, &eFeatureLevel, pD3D11Context );
 		}
-#endif
 		if ( FAILED( hRes ) )
 		{
 			Log( "Failed to create D3D11 device! (err=%u)", hRes );
