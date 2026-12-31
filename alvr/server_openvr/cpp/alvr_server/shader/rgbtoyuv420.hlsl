@@ -1,4 +1,4 @@
-cbuffer YUVParams {
+cbuffer YUVParams : register(b0) {
 	float4 offset;
 	float4 yCoeff;
 	float4 uCoeff;
@@ -6,41 +6,51 @@ cbuffer YUVParams {
 
 	float renderWidth;
 	float renderHeight;
-	float _padding0;
+	float applySrgbOetf;
 	float _padding1;
 };
 
-Texture2D<float4> sourceTexture;
+Texture2D<float4> sourceTexture : register(t0);
+SamplerState bilinearSampler : register(s0);
 
-struct PS_OUTPUT
-{
-	float4 plane_Y: SV_Target0;
-	float4 plane_UV: SV_Target1;
-};
+float3 LinearToSrgb(float3 c) {
+	c = saturate(c);
+	float3 low = c * 12.92;
+	float3 high = 1.055 * pow(max(c, 0.0031308), 1.0 / 2.4) - 0.055;
+	return (c <= 0.0031308) ? low : high;
+}
 
-SamplerState bilinearSampler {
-	Filter = MIN_MAG_LINEAR_MIP_POINT;
-	AddressU = CLAMP;
-	AddressV = CLAMP;
-};
+float3 EncodeTransfer(float3 rgb) {
+	return (applySrgbOetf > 0.5) ? LinearToSrgb(rgb) : rgb;
+}
 
-PS_OUTPUT main(float2 uv : TEXCOORD0) {
-	PS_OUTPUT output;
+float4 mainY(float2 uv : TEXCOORD0) : SV_Target0 {
+	int2 maxCoord = int2(int(renderWidth) - 1, int(renderHeight) - 1);
+	int2 texel = clamp(int2(uv * float2(renderWidth, renderHeight)), int2(0, 0), maxCoord);
+	float3 rgb = EncodeTransfer(sourceTexture.Load(int3(texel, 0)).rgb);
+	float y = saturate(dot(rgb, yCoeff.rgb) + offset.x);
+	return float4(y, 0.0, 0.0, 1.0);
+}
 
-	uint2 uvTexels = uint2(uv * float2(renderWidth, renderHeight));
+float4 mainUV(float2 uv : TEXCOORD0) : SV_Target0 {
+	// Left-cosited 4:2:0 chroma siting (ITU-R BT.709 / BT.2020 Type 0):
+	// Chroma sample (cx, cy) is horizontally cosited with luma column 2*cx and
+	// vertically centered between luma rows 2*cy and 2*cy + 1.
+	// Averaging the two 2x2 bilinear taps at (2*cx, 2*cy + 1) and (2*cx + 1, 2*cy + 1)
+	// with CLAMP addressing yields a symmetric [1, 2, 1]/4 horizontal x [1, 1]/2 vertical
+	// filter aligned to left-cosited chroma siting without wraparound artifacts.
+	float2 invSize = float2(1.0 / renderWidth, 1.0 / renderHeight);
+	float2 chromaPos = floor(uv * float2(renderWidth * 0.5, renderHeight * 0.5));
+	float2 lumaBase = chromaPos * 2.0;
 
-	// Y @ 1x for YUV420
-	float3 point1 = sourceTexture.Sample(bilinearSampler, uv).rgb;
-	float y = dot(point1, yCoeff.rgb) + offset.x;
+	float2 uvLeft = (lumaBase + float2(0.0, 1.0)) * invSize;
+	float2 uvRight = (lumaBase + float2(1.0, 1.0)) * invSize;
 
-	// UV @ 1/2x for YUV420
-	float2 image_uv = float2((uvTexels.x * 2) % renderWidth / renderWidth, (uvTexels.y * 2) % renderHeight / renderHeight);
-	float3 point2 = sourceTexture.Sample(bilinearSampler, image_uv).rgb;
-	float  u = dot(point2, uCoeff.rgb) + offset.y;
-	float  v = dot(point2, vCoeff.rgb) + offset.z;
+	float3 rgbLeft = sourceTexture.SampleLevel(bilinearSampler, uvLeft, 0).rgb;
+	float3 rgbRight = sourceTexture.SampleLevel(bilinearSampler, uvRight, 0).rgb;
+	float3 rgb = EncodeTransfer(0.5 * (rgbLeft + rgbRight));
 
-	output.plane_Y = float4(y, 0, 0, 1);
-	output.plane_UV = float4(u, v, 0, 1);
-
-	return output;
+	float u = saturate(dot(rgb, uCoeff.rgb) + offset.y);
+	float v = saturate(dot(rgb, vCoeff.rgb) + offset.z);
+	return float4(u, v, 0.0, 1.0);
 }

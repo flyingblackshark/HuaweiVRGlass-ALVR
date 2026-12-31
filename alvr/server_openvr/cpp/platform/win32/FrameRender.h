@@ -45,6 +45,7 @@ public:
     virtual ~FrameRender();
 
     bool Startup();
+    bool EnableYuvOutput();
     void SetViewsConfig(
         vr::HmdRect2_t projLeft,
         vr::HmdMatrix34_t eyeToHeadLeft,
@@ -109,6 +110,7 @@ private:
     std::unique_ptr<FFR> m_ffr;
     bool enableFFE;
 
+    ComPtr<ID3D11VertexShader> m_quadVertexShader;
     std::unique_ptr<d3d_render_utils::RenderPipelineYUV> m_yuvPipeline;
 
     static bool SetGpuPriority(ID3D11Device* device) {

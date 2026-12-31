@@ -19,6 +19,7 @@ void CEncoder::Initialize(std::shared_ptr<CD3DRender> d3dRender) {
     uint32_t encoderWidth, encoderHeight;
     m_FrameRender->GetEncodingResolution(&encoderWidth, &encoderHeight);
 
+    bool initialized = false;
     Exception vceException;
     Exception nvencException;
 #ifdef ALVR_GPL
@@ -29,52 +30,74 @@ void CEncoder::Initialize(std::shared_ptr<CD3DRender> d3dRender) {
             m_videoEncoder
                 = std::make_shared<VideoEncoderSW>(d3dRender, encoderWidth, encoderHeight);
             m_videoEncoder->Initialize();
-            return;
+            initialized = true;
         } catch (Exception e) {
             swException = e;
+            m_videoEncoder.reset();
         }
     }
 #endif
 
-    try {
-        Debug("Try to use VideoEncoderAMF.\n");
-        m_videoEncoder = std::make_shared<VideoEncoderAMF>(d3dRender, encoderWidth, encoderHeight);
-        m_videoEncoder->Initialize();
-        return;
-    } catch (Exception e) {
-        vceException = e;
+    if (!initialized) {
+        try {
+            Debug("Try to use VideoEncoderAMF.\n");
+            m_videoEncoder
+                = std::make_shared<VideoEncoderAMF>(d3dRender, encoderWidth, encoderHeight);
+            m_videoEncoder->Initialize();
+            initialized = true;
+        } catch (Exception e) {
+            vceException = e;
+            m_videoEncoder.reset();
+        }
     }
-    try {
-        Debug("Try to use VideoEncoderNVENC.\n");
-        m_videoEncoder
-            = std::make_shared<VideoEncoderNVENC>(d3dRender, encoderWidth, encoderHeight);
-        m_videoEncoder->Initialize();
-        return;
-    } catch (Exception e) {
-        nvencException = e;
+    if (!initialized) {
+        try {
+            Debug("Try to use VideoEncoderNVENC.\n");
+            m_videoEncoder
+                = std::make_shared<VideoEncoderNVENC>(d3dRender, encoderWidth, encoderHeight);
+            m_videoEncoder->Initialize();
+            initialized = true;
+        } catch (Exception e) {
+            nvencException = e;
+            m_videoEncoder.reset();
+        }
     }
 #ifdef ALVR_GPL
-    try {
-        Debug("Try to use VideoEncoderSW.\n");
-        m_videoEncoder = std::make_shared<VideoEncoderSW>(d3dRender, encoderWidth, encoderHeight);
-        m_videoEncoder->Initialize();
-        return;
-    } catch (Exception e) {
-        swException = e;
+    if (!initialized) {
+        try {
+            Debug("Try to use VideoEncoderSW.\n");
+            m_videoEncoder
+                = std::make_shared<VideoEncoderSW>(d3dRender, encoderWidth, encoderHeight);
+            m_videoEncoder->Initialize();
+            initialized = true;
+        } catch (Exception e) {
+            swException = e;
+            m_videoEncoder.reset();
+        }
     }
-    throw MakeException(
-        "All VideoEncoder are not available. VCE: %s, NVENC: %s, SW: %s",
-        vceException.what(),
-        nvencException.what(),
-        swException.what()
-    );
+    if (!initialized) {
+        throw MakeException(
+            "All VideoEncoder are not available. VCE: %s, NVENC: %s, SW: %s",
+            vceException.what(),
+            nvencException.what(),
+            swException.what()
+        );
+    }
 #else
-    throw MakeException(
-        "All VideoEncoder are not available. VCE: %s, NVENC: %s",
-        vceException.what(),
-        nvencException.what()
-    );
+    if (!initialized) {
+        throw MakeException(
+            "All VideoEncoder are not available. VCE: %s, NVENC: %s",
+            vceException.what(),
+            nvencException.what()
+        );
+    }
 #endif
+
+    if (Settings::Instance().m_enableHdr || m_videoEncoder->RequiresYuvInput()) {
+        if (!m_FrameRender->EnableYuvOutput()) {
+            throw MakeException("Failed to initialize YUV output pipeline.");
+        }
+    }
 }
 
 void CEncoder::SetViewsConfig(
