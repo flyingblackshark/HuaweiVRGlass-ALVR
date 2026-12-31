@@ -1,4 +1,53 @@
 #include "CEncoder.h"
+#include "alvr_server/bindings.h"
+
+namespace {
+std::string GetAdapterNameUtf8(const std::shared_ptr<CD3DRender>& d3dRender) {
+    if (!d3dRender) {
+        return "Unknown";
+    }
+    int32_t adapterIndex = 0;
+    std::wstring adapterNameW;
+    if (!d3dRender->GetAdapterInfo(&adapterIndex, adapterNameW) || adapterNameW.empty()) {
+        return "Unknown";
+    }
+    int sizeNeeded = WideCharToMultiByte(
+        CP_UTF8, 0, adapterNameW.c_str(), (int)adapterNameW.size(), nullptr, 0, nullptr, nullptr
+    );
+    if (sizeNeeded <= 0) {
+        return "Unknown";
+    }
+    std::string adapterName(sizeNeeded, '\0');
+    WideCharToMultiByte(
+        CP_UTF8,
+        0,
+        adapterNameW.c_str(),
+        (int)adapterNameW.size(),
+        &adapterName[0],
+        sizeNeeded,
+        nullptr,
+        nullptr
+    );
+    return adapterName;
+}
+
+void ReportActiveEncoder(
+    const std::shared_ptr<CD3DRender>& d3dRender,
+    const char* encoderBackend,
+    int codec,
+    bool isSoftwareFallback
+) {
+    if (ReportEncoderInfo) {
+        auto gpuAdapter = GetAdapterNameUtf8(d3dRender);
+        ReportEncoderInfo(gpuAdapter.c_str(), encoderBackend, codec, isSoftwareFallback);
+    }
+}
+
+int EffectiveSoftwareCodec() {
+    int configuredCodec = Settings::Instance().m_codec;
+    return configuredCodec == ALVR_CODEC_AV1 ? ALVR_CODEC_HEVC : configuredCodec;
+}
+} // namespace
 
 CEncoder::CEncoder()
     : m_bExiting(false)
@@ -29,6 +78,7 @@ void CEncoder::Initialize(std::shared_ptr<CD3DRender> d3dRender) {
             m_videoEncoder
                 = std::make_shared<VideoEncoderSW>(d3dRender, encoderWidth, encoderHeight);
             m_videoEncoder->Initialize();
+            ReportActiveEncoder(d3dRender, "Software (FFmpeg)", EffectiveSoftwareCodec(), true);
             return;
         } catch (Exception e) {
             swException = e;
@@ -40,6 +90,7 @@ void CEncoder::Initialize(std::shared_ptr<CD3DRender> d3dRender) {
         Debug("Try to use VideoEncoderAMF.\n");
         m_videoEncoder = std::make_shared<VideoEncoderAMF>(d3dRender, encoderWidth, encoderHeight);
         m_videoEncoder->Initialize();
+        ReportActiveEncoder(d3dRender, "AMD AMF", Settings::Instance().m_codec, false);
         return;
     } catch (Exception e) {
         vceException = e;
@@ -49,6 +100,7 @@ void CEncoder::Initialize(std::shared_ptr<CD3DRender> d3dRender) {
         m_videoEncoder
             = std::make_shared<VideoEncoderNVENC>(d3dRender, encoderWidth, encoderHeight);
         m_videoEncoder->Initialize();
+        ReportActiveEncoder(d3dRender, "NVIDIA NVENC", Settings::Instance().m_codec, false);
         return;
     } catch (Exception e) {
         nvencException = e;
@@ -58,6 +110,7 @@ void CEncoder::Initialize(std::shared_ptr<CD3DRender> d3dRender) {
         Debug("Try to use VideoEncoderSW.\n");
         m_videoEncoder = std::make_shared<VideoEncoderSW>(d3dRender, encoderWidth, encoderHeight);
         m_videoEncoder->Initialize();
+        ReportActiveEncoder(d3dRender, "Software (FFmpeg)", EffectiveSoftwareCodec(), true);
         return;
     } catch (Exception e) {
         swException = e;

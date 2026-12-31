@@ -13,7 +13,7 @@
 
 VideoEncoderSW::VideoEncoderSW(std::shared_ptr<CD3DRender> d3dRender, int width, int height)
     : m_d3dRender(d3dRender)
-    , m_codec(ALVR_CODEC_H264)
+    , m_codec(static_cast<ALVR_CODEC>(Settings::Instance().m_codec))
     , m_refreshRate(Settings::Instance().m_refreshRate)
     , m_renderWidth(width)
     , m_renderHeight(height)

@@ -18,12 +18,13 @@ use alvr_common::{
     error, once_cell::sync::Lazy, parking_lot::RwLock, settings_schema::Switch, warn, BUTTON_INFO,
     HAND_LEFT_ID, HAND_RIGHT_ID, HAND_TRACKER_LEFT_ID, HAND_TRACKER_RIGHT_ID, HEAD_ID,
 };
+use alvr_events::{EncoderInfo, EventType};
 use alvr_filesystem as afs;
 use alvr_packets::{ButtonValue, Haptics};
 use alvr_server_core::{HandType, ServerCoreContext, ServerCoreEvent};
 use alvr_session::{CodecType, ControllersConfig};
 use std::{
-    ffi::{c_char, c_void, CString, OsStr},
+    ffi::{c_char, c_void, CStr, CString, OsStr},
     ptr,
     sync::{mpsc, Once},
     thread,
@@ -375,6 +376,42 @@ extern "C" fn report_present(timestamp_ns: u64, offset_ns: u64) {
     }
 }
 
+extern "C" fn report_encoder_info(
+    gpu_adapter: *const c_char,
+    encoder_backend: *const c_char,
+    codec: i32,
+    is_software_fallback: bool,
+) {
+    let gpu_adapter = if gpu_adapter.is_null() {
+        "Unknown".to_string()
+    } else {
+        unsafe { CStr::from_ptr(gpu_adapter) }
+            .to_string_lossy()
+            .into_owned()
+    };
+    let encoder_backend = if encoder_backend.is_null() {
+        "Unknown".to_string()
+    } else {
+        unsafe { CStr::from_ptr(encoder_backend) }
+            .to_string_lossy()
+            .into_owned()
+    };
+    let codec = match codec {
+        0 => "H.264",
+        1 => "HEVC",
+        2 => "AV1",
+        _ => "Unknown",
+    }
+    .to_string();
+
+    alvr_events::send_event(EventType::EncoderInfo(EncoderInfo {
+        gpu_adapter,
+        encoder_backend,
+        codec,
+        is_software_fallback,
+    }));
+}
+
 extern "C" fn wait_for_vsync() {
     // Default 120Hz-ish wait if StatisticsManager isn't up.
     // We use 120Hz-ish so that SteamVR doesn't accidentally get
@@ -482,6 +519,7 @@ pub unsafe extern "C" fn HmdDriverFactory(
             GetDynamicEncoderParams = Some(get_dynamic_encoder_params);
             ReportComposed = Some(report_composed);
             ReportPresent = Some(report_present);
+            ReportEncoderInfo = Some(report_encoder_info);
             WaitForVSync = Some(wait_for_vsync);
             ShutdownRuntime = Some(shutdown_driver);
 

@@ -149,31 +149,83 @@ pub fn encoder_preset_schema() -> PresetSchemaNode {
         .collect(),
         flags: ["steamvr-restart".into()].into_iter().collect(),
         options: [
-            ("Speed", "Speed", "P1"),
-            ("Balanced", "Balanced", "P3"),
-            ("Quality", "Quality", "P5"),
+            ("Speed", "Speed", "P1", "Speed"),
+            ("Balanced", "Balanced", "P3", "Balanced"),
+            ("Quality", "Quality", "P5", "Quality"),
         ]
         .into_iter()
-        .map(|(key, val_amd, val_nv)| HigherOrderChoiceOption {
-            display_name: key.into(),
-            modifiers: [
-                string_modifier(
-                    "session_settings.video.encoder_config.nvenc.quality_preset.variant",
-                    val_nv,
-                ),
-                string_modifier(
-                    "session_settings.video.encoder_config.quality_preset.variant",
-                    val_amd,
-                ),
-            ]
-            .into_iter()
-            .collect(),
-            content: None,
-        })
+        .map(
+            |(key, val_amd, val_nv, val_intel)| HigherOrderChoiceOption {
+                display_name: key.into(),
+                modifiers: [
+                    string_modifier(
+                        "session_settings.video.encoder_config.nvenc.quality_preset.variant",
+                        val_nv,
+                    ),
+                    string_modifier(
+                        "session_settings.video.encoder_config.quality_preset.variant",
+                        val_amd,
+                    ),
+                    string_modifier(
+                        "session_settings.video.encoder_config.intel.quality_preset.variant",
+                        val_intel,
+                    ),
+                ]
+                .into_iter()
+                .collect(),
+                content: None,
+            },
+        )
         .collect(),
         default_option_display_name: "Speed".into(),
         gui: ChoiceControlType::ButtonGroup,
     })
+}
+
+#[cfg(test)]
+mod encoder_preset_tests {
+    use super::*;
+
+    #[test]
+    fn test_encoder_preset_schema_updates_intel_nvenc_and_amd() {
+        let PresetSchemaNode::HigherOrderChoice(schema) = encoder_preset_schema() else {
+            panic!("Expected HigherOrderChoice for encoder_preset_schema");
+        };
+
+        let expected = [
+            ("Speed", "P1", "Speed", "Speed"),
+            ("Balanced", "P3", "Balanced", "Balanced"),
+            ("Quality", "P5", "Quality", "Quality"),
+        ];
+
+        assert_eq!(schema.options.len(), expected.len());
+        for (option, (name, nvenc, amd, intel)) in schema.options.iter().zip(expected) {
+            assert_eq!(option.display_name, name);
+            assert!(option.modifiers.iter().any(|m| {
+                m.target_path
+                    == "session_settings.video.encoder_config.nvenc.quality_preset.variant"
+                    && matches!(
+                        &m.operation,
+                        PresetModifierOperation::Assign(val) if val == &serde_json::json!(nvenc)
+                    )
+            }));
+            assert!(option.modifiers.iter().any(|m| {
+                m.target_path == "session_settings.video.encoder_config.quality_preset.variant"
+                    && matches!(
+                        &m.operation,
+                        PresetModifierOperation::Assign(val) if val == &serde_json::json!(amd)
+                    )
+            }));
+            assert!(option.modifiers.iter().any(|m| {
+                m.target_path
+                    == "session_settings.video.encoder_config.intel.quality_preset.variant"
+                    && matches!(
+                        &m.operation,
+                        PresetModifierOperation::Assign(val) if val == &serde_json::json!(intel)
+                    )
+            }));
+        }
+    }
 }
 
 pub fn foveation_preset_schema() -> PresetSchemaNode {

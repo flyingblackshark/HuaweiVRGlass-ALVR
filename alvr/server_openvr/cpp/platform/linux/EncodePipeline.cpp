@@ -35,6 +35,8 @@ std::unique_ptr<alvr::EncodePipeline> alvr::EncodePipeline::Create(
                 auto nvenc = std::make_unique<alvr::EncodePipelineNvEnc>(
                     render, vk_ctx, input_frame, image_create_info, width, height
                 );
+                nvenc->backend_name = "NVIDIA NVENC";
+                nvenc->is_software_fallback = false;
                 Info("Using NvEnc encoder");
                 return nvenc;
             } catch (std::exception& e) {
@@ -49,6 +51,8 @@ std::unique_ptr<alvr::EncodePipeline> alvr::EncodePipeline::Create(
                 auto vaapi = std::make_unique<alvr::EncodePipelineVAAPI>(
                     render, vk_ctx, input_frame, width, height
                 );
+                vaapi->backend_name = "VAAPI";
+                vaapi->is_software_fallback = false;
                 Info("Using VAAPI encoder");
                 return vaapi;
             } catch (std::exception& e) {
@@ -61,6 +65,8 @@ std::unique_ptr<alvr::EncodePipeline> alvr::EncodePipeline::Create(
         }
     }
     auto sw = std::make_unique<alvr::EncodePipelineSW>(render, width, height);
+    sw->backend_name = "Software (FFmpeg)";
+    sw->is_software_fallback = true;
     Info("Using SW encoder");
     return sw;
 }

@@ -204,8 +204,8 @@ mod tests {
 
     #[test]
     fn chinese_resources_are_complete_and_parseable() {
-        assert_eq!(SETTINGS_NAMES.len(), 235);
-        assert_eq!(SETTINGS_HELP.len(), 93);
+        assert_eq!(SETTINGS_NAMES.len(), 239);
+        assert_eq!(SETTINGS_HELP.len(), 98);
         assert!(include_bytes!("../resources/NotoSansCJKsc-Regular.otf").len() > 1_000_000);
         assert!(include_bytes!("../resources/MaterialSymbolsSharp-subset.ttf").len() > 40_000);
         assert!(include_bytes!("../resources/ALVR-Icon.png").len() > 10_000);
@@ -219,5 +219,37 @@ mod tests {
             schema_help("Force enable on smartphone clients"),
             "Force enable on smartphone clients"
         );
+    }
+
+    #[test]
+    fn test_intel_settings_localization_present() {
+        for key in [
+            "intel",
+            "low_power_mode",
+            "quality_preset",
+            "async_depth",
+            "enable_intra_refresh",
+            "intra_refresh_cycle_size",
+        ] {
+            assert!(
+                SETTINGS_NAMES.contains_key(key),
+                "Missing zh_cn_settings.json key: {key}"
+            );
+        }
+
+        for help in [
+            "Uses Intel's fixed-function VDENC low-power hardware encoder for lower latency and power consumption. Recommended on Intel Arc GPUs.",
+            "Controls the Intel hardware encoder target usage level. Speed (TU7) offers the lowest latency, Balanced (TU4) balances latency and quality, and Quality (TU1) maximizes quality.",
+            "Number of asynchronous encoding operations queued in the Intel encoder pipeline. Keep at 1 for lowest VR streaming latency.",
+            "Spreads keyframe refresh across multiple frames to reduce latency spikes from large IDR frames.",
+            "Number of frames over which a full intra-refresh cycle is completed.",
+            "Controls overall quality preset of the encoder. Works on Windows AMD AMF, Linux VAAPI (AMD/Intel). For Windows Intel Arc GPUs, configure the Intel encoder preset.",
+            "CBR: Constant BitRate mode. This is recommended.\nVBR: Variable BitRate mode. Not recommended because it may throw off the adaptive bitrate algorithm. This is only supported on Windows with AMD/Nvidia/Intel Arc GPUs",
+        ] {
+            assert!(
+                SETTINGS_HELP.contains_key(help),
+                "Missing zh_cn_help.json entry for: {help}"
+            );
+        }
     }
 }

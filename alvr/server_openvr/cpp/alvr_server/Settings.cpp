@@ -78,6 +78,35 @@ void Settings::Load() {
         m_useAmfPreproc = config.get("use_amf_preproc").get<bool>();
         m_amfPreProcSigma = (uint32_t)config.get("amf_preproc_sigma").get<int64_t>();
         m_amfPreProcTor = (uint32_t)config.get("amf_preproc_tor").get<int64_t>();
+        if (config.contains("intel_low_power_mode") && config.get("intel_low_power_mode").is<bool>()) {
+            m_intelLowPowerMode = config.get("intel_low_power_mode").get<bool>();
+        } else {
+            m_intelLowPowerMode = true;
+        }
+        if (config.contains("intel_quality_preset")
+            && config.get("intel_quality_preset").is<int64_t>()) {
+            m_intelQualityPreset = (uint32_t)config.get("intel_quality_preset").get<int64_t>();
+        } else {
+            m_intelQualityPreset = 7;
+        }
+        if (config.contains("intel_async_depth") && config.get("intel_async_depth").is<int64_t>()) {
+            m_intelAsyncDepth = (uint32_t)config.get("intel_async_depth").get<int64_t>();
+        } else {
+            m_intelAsyncDepth = 1;
+        }
+        if (config.contains("intel_enable_intra_refresh")
+            && config.get("intel_enable_intra_refresh").is<bool>()) {
+            m_intelEnableIntraRefresh = config.get("intel_enable_intra_refresh").get<bool>();
+        } else {
+            m_intelEnableIntraRefresh = false;
+        }
+        if (config.contains("intel_intra_refresh_cycle_size")
+            && config.get("intel_intra_refresh_cycle_size").is<int64_t>()) {
+            m_intelIntraRefreshCycleSize
+                = (uint32_t)config.get("intel_intra_refresh_cycle_size").get<int64_t>();
+        } else {
+            m_intelIntraRefreshCycleSize = 16;
+        }
         m_encoderQualityPreset = (uint32_t)config.get("encoder_quality_preset").get<int64_t>();
         m_amdBitrateCorruptionFix = (bool)config.get("amd_bitrate_corruption_fix").get<bool>();
         m_nvencQualityPreset = (uint32_t)config.get("nvenc_quality_preset").get<int64_t>();

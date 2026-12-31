@@ -20,6 +20,22 @@ use std::{
 // the settings representation that the UI uses.
 pub type SessionSettings = settings::SettingsDefault;
 
+fn default_intel_low_power_mode() -> bool {
+    true
+}
+
+fn default_intel_quality_preset() -> u32 {
+    EncoderQualityPresetIntel::Speed as u32
+}
+
+fn default_intel_async_depth() -> u32 {
+    1
+}
+
+fn default_intel_intra_refresh_cycle_size() -> u32 {
+    16
+}
+
 // This structure is used to store the minimum configuration data that ALVR driver needs to
 // initialize OpenVR before having the chance to communicate with a client. When a client is
 // connected, a new OpenvrConfig instance is generated, then the connection is accepted only if that
@@ -54,6 +70,16 @@ pub struct OpenvrConfig {
     pub use_amf_preproc: bool,
     pub amf_preproc_sigma: u32,
     pub amf_preproc_tor: u32,
+    #[serde(default = "default_intel_low_power_mode")]
+    pub intel_low_power_mode: bool,
+    #[serde(default = "default_intel_quality_preset")]
+    pub intel_quality_preset: u32,
+    #[serde(default = "default_intel_async_depth")]
+    pub intel_async_depth: u32,
+    #[serde(default)]
+    pub intel_enable_intra_refresh: bool,
+    #[serde(default = "default_intel_intra_refresh_cycle_size")]
+    pub intel_intra_refresh_cycle_size: u32,
     pub encoder_quality_preset: u32,
     pub rate_control_mode: u32,
     pub filler_data: bool,
@@ -152,6 +178,11 @@ impl Default for SessionConfig {
                 enable_foveated_encoding: false,
                 enable_color_correction: false,
                 linux_async_reprojection: false,
+                intel_low_power_mode: default_intel_low_power_mode(),
+                intel_quality_preset: default_intel_quality_preset(),
+                intel_async_depth: default_intel_async_depth(),
+                intel_enable_intra_refresh: false,
+                intel_intra_refresh_cycle_size: default_intel_intra_refresh_cycle_size(),
                 capture_frame_dir: "/tmp".into(),
                 ..<_>::default()
             },
@@ -661,5 +692,80 @@ mod tests {
 
         assert_eq!(settings.video.preferred_fps, 60.0);
         assert!(settings.headset.controllers.as_option().is_none());
+    }
+
+    #[test]
+    fn test_intel_encoder_defaults() {
+        let session = SessionConfig::default();
+        let settings = session.to_settings();
+        let intel = &settings.video.encoder_config.intel;
+
+        assert!(intel.low_power_mode);
+        assert!(intel.quality_preset == EncoderQualityPresetIntel::Speed);
+        assert_eq!(intel.async_depth, 1);
+        assert!(!intel.enable_intra_refresh);
+        assert_eq!(intel.intra_refresh_cycle_size, 16);
+
+        assert!(session.openvr_config.intel_low_power_mode);
+        assert_eq!(
+            session.openvr_config.intel_quality_preset,
+            EncoderQualityPresetIntel::Speed as u32
+        );
+        assert_eq!(session.openvr_config.intel_async_depth, 1);
+        assert!(!session.openvr_config.intel_enable_intra_refresh);
+        assert_eq!(session.openvr_config.intel_intra_refresh_cycle_size, 16);
+    }
+
+    #[test]
+    fn test_session_upgrade_without_intel_fields() {
+        let mut legacy_json = json::to_value(SessionConfig::default()).unwrap();
+
+        // Simulate an older session.json with custom NVENC/AMF settings and no Intel keys
+        legacy_json["session_settings"]["video"]["encoder_config"]["nvenc"]["quality_preset"]
+            ["variant"] = json::json!("P3");
+        legacy_json["session_settings"]["video"]["encoder_config"]["amf"]["enable_hmqb"] =
+            json::json!(true);
+        legacy_json["session_settings"]["video"]["preferred_fps"] = json::json!(90.0);
+        legacy_json["session_settings"]["video"]["encoder_config"]
+            .as_object_mut()
+            .unwrap()
+            .remove("intel");
+
+        let openvr_obj = legacy_json["openvr_config"].as_object_mut().unwrap();
+        openvr_obj.insert("nvenc_quality_preset".into(), json::json!(3));
+        openvr_obj.insert("enable_amf_hmqb".into(), json::json!(true));
+        openvr_obj.remove("intel_low_power_mode");
+        openvr_obj.remove("intel_quality_preset");
+        openvr_obj.remove("intel_async_depth");
+        openvr_obj.remove("intel_enable_intra_refresh");
+        openvr_obj.remove("intel_intra_refresh_cycle_size");
+
+        let mut session = SessionConfig::default();
+        session.merge_from_json(&legacy_json).unwrap();
+
+        let settings = session.to_settings();
+        assert_eq!(settings.video.preferred_fps, 90.0);
+        assert!(
+            settings.video.encoder_config.nvenc.quality_preset == EncoderQualityPresetNvidia::P3
+        );
+        assert!(settings.video.encoder_config.amf.enable_hmqb);
+        assert!(settings.video.encoder_config.intel.low_power_mode);
+        assert!(
+            settings.video.encoder_config.intel.quality_preset == EncoderQualityPresetIntel::Speed
+        );
+        assert_eq!(settings.video.encoder_config.intel.async_depth, 1);
+        assert!(!settings.video.encoder_config.intel.enable_intra_refresh);
+        assert_eq!(
+            settings.video.encoder_config.intel.intra_refresh_cycle_size,
+            16
+        );
+
+        assert_eq!(session.openvr_config.nvenc_quality_preset, 3);
+        assert!(session.openvr_config.enable_amf_hmqb);
+        assert!(session.openvr_config.intel_low_power_mode);
+        assert_eq!(session.openvr_config.intel_quality_preset, 7);
+        assert_eq!(session.openvr_config.intel_async_depth, 1);
+        assert!(!session.openvr_config.intel_enable_intra_refresh);
+        assert_eq!(session.openvr_config.intel_intra_refresh_cycle_size, 16);
     }
 }

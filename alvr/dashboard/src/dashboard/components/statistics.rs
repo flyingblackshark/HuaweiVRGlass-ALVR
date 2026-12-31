@@ -1,5 +1,5 @@
 use crate::dashboard::{theme::graph_colors, ServerRequest};
-use alvr_events::{GraphStatistics, StatisticsSummary};
+use alvr_events::{EncoderInfo, GraphStatistics, StatisticsSummary};
 use alvr_gui_common::theme;
 use eframe::{
     egui::{
@@ -22,6 +22,7 @@ fn draw_lines(painter: &Painter, points: Vec<Pos2>, color: Color32) {
 pub struct StatisticsTab {
     history: VecDeque<GraphStatistics>,
     last_statistics_summary: Option<StatisticsSummary>,
+    encoder_info: Option<EncoderInfo>,
 }
 
 impl StatisticsTab {
@@ -31,11 +32,16 @@ impl StatisticsTab {
                 .into_iter()
                 .collect(),
             last_statistics_summary: None,
+            encoder_info: None,
         }
     }
 
     pub fn update_statistics(&mut self, statistics: StatisticsSummary) {
         self.last_statistics_summary = Some(statistics);
+    }
+
+    pub fn update_encoder_info(&mut self, encoder_info: EncoderInfo) {
+        self.encoder_info = Some(encoder_info);
     }
 
     pub fn update_graph_statistics(&mut self, statistics: GraphStatistics) {
@@ -435,8 +441,27 @@ impl StatisticsTab {
 
     fn draw_statistics_overview(&self, ui: &mut Ui, statistics: &StatisticsSummary) {
         ui.add_space(10.0);
+        let palette = theme::palette(ui.ctx());
 
         ui.columns(2, |ui| {
+            if let Some(encoder_info) = &self.encoder_info {
+                ui[0].label("当前显卡：");
+                ui[1].label(&encoder_info.gpu_adapter);
+
+                ui[0].label("编码后端：");
+                ui[1].label(&encoder_info.encoder_backend);
+
+                ui[0].label("当前编码格式：");
+                ui[1].label(&encoder_info.codec);
+
+                ui[0].label("编码模式：");
+                if encoder_info.is_software_fallback {
+                    ui[1].colored_label(palette.error, "软件编码回退（CPU）");
+                } else {
+                    ui[1].colored_label(palette.ok, "硬件加速");
+                }
+            }
+
             ui[0].label("数据包总数：");
             ui[1].label(format!(
                 "{} 个（{} 个/秒）",

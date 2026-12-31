@@ -110,7 +110,7 @@ impl SetupWizard {
             Page::HardwareRequirements => page_content(
                 ui,
                 "硬件要求",
-                "ALVR 需要较新的独立显卡，低端 Intel 集成显卡可能无法使用。\n请确认系统至少有一个音频输出设备。",
+                "ALVR 需要较新的独立显卡（支持 NVIDIA、AMD 及 Intel Arc 独立显卡），低端 Intel 集成显卡可能无法使用。\n请确认系统至少有一个音频输出设备。",
                 |_| (),
             ),
             Page::SoftwareRequirements => page_content(

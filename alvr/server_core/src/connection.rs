@@ -160,6 +160,7 @@ pub fn contruct_openvr_config(session: &SessionConfig) -> OpenvrConfig {
 
     let nvenc_overrides = settings.video.encoder_config.nvenc;
     let amf_controls = settings.video.encoder_config.amf;
+    let intel_controls = settings.video.encoder_config.intel;
     let hdr_controls = settings.video.encoder_config.hdr;
 
     OpenvrConfig {
@@ -180,6 +181,11 @@ pub fn contruct_openvr_config(session: &SessionConfig) -> OpenvrConfig {
         use_amf_preproc: amf_controls.use_preproc,
         amf_preproc_sigma: amf_controls.preproc_sigma,
         amf_preproc_tor: amf_controls.preproc_tor,
+        intel_low_power_mode: intel_controls.low_power_mode,
+        intel_quality_preset: intel_controls.quality_preset as u32,
+        intel_async_depth: intel_controls.async_depth,
+        intel_enable_intra_refresh: intel_controls.enable_intra_refresh,
+        intel_intra_refresh_cycle_size: intel_controls.intra_refresh_cycle_size,
         nvenc_quality_preset: nvenc_overrides.quality_preset as u32,
         encoder_quality_preset: settings.video.encoder_config.quality_preset as u32,
         force_sw_encoding: settings

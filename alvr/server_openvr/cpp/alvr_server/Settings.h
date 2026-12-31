@@ -53,6 +53,11 @@ public:
     bool m_useAmfPreproc;
     uint32_t m_amfPreProcSigma;
     uint32_t m_amfPreProcTor;
+    bool m_intelLowPowerMode = true;
+    uint32_t m_intelQualityPreset = 7;
+    uint32_t m_intelAsyncDepth = 1;
+    bool m_intelEnableIntraRefresh = false;
+    uint32_t m_intelIntraRefreshCycleSize = 16;
     uint32_t m_encoderQualityPreset;
     bool m_amdBitrateCorruptionFix;
     uint32_t m_nvencQualityPreset;
