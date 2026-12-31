@@ -403,18 +403,27 @@ impl StreamContext {
         };
 
         if let Some(config) = maybe_config {
-            let (mut sink, source) = video_decoder::create_decoder(config.clone(), {
+            match video_decoder::create_decoder(config.clone(), {
                 let ctx = Arc::clone(&self.core_context);
                 move |maybe_timestamp: Result<Duration>| match maybe_timestamp {
                     Ok(timestamp) => ctx.report_frame_decoded(timestamp),
                     Err(e) => ctx.report_fatal_decoder_error(&e.to_string()),
                 }
-            });
-            self.decoder = Some((config, source));
+            }) {
+                Ok((mut sink, source)) => {
+                    self.decoder = Some((config, source));
 
-            self.core_context.set_decoder_input_callback(Box::new(
-                move |timestamp, buffer| -> bool { sink.push_nal(timestamp, buffer) },
-            ));
+                    self.core_context.set_decoder_input_callback(Box::new(
+                        move |timestamp, buffer| -> bool { sink.push_nal(timestamp, buffer) },
+                    ));
+                }
+                Err(e) => {
+                    self.decoder = None;
+                    self.core_context.report_fatal_decoder_error(&format!(
+                        "Failed to initialize video decoder: {e:#}"
+                    ));
+                }
+            }
         }
     }
 
@@ -458,16 +467,29 @@ impl StreamContext {
             }
         }
 
-        let (timestamp, view_params, buffer_ptr) =
-            if let Some((timestamp, buffer_ptr)) = frame_result {
-                let view_params = self.core_context.report_compositor_start(timestamp);
-
-                self.last_good_view_params = view_params;
-
-                (timestamp, view_params, buffer_ptr)
+        let (timestamp, view_params, buffer_ptr, is_reused) = if let Some(frame) = frame_result {
+            let view_params = if frame.is_reused {
+                self.core_context.view_params_for_timestamp(frame.timestamp)
             } else {
-                (vsync_time, self.last_good_view_params, ptr::null_mut())
+                self.core_context.report_compositor_start(frame.timestamp)
             };
+
+            self.last_good_view_params = view_params;
+
+            (
+                frame.timestamp,
+                view_params,
+                frame.buffer_ptr,
+                frame.is_reused,
+            )
+        } else {
+            (
+                vsync_time,
+                self.last_good_view_params,
+                ptr::null_mut(),
+                false,
+            )
+        };
 
         let (flags, maybe_views) = self
             .xr_session
@@ -575,7 +597,7 @@ impl StreamContext {
             }
         }
 
-        if !buffer_ptr.is_null() {
+        if !buffer_ptr.is_null() && !is_reused {
             if let Some(xr_now) = crate::xr_runtime_now(self.xr_session.instance()) {
                 self.core_context.report_submit(
                     timestamp,

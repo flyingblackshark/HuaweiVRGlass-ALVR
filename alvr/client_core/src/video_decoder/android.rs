@@ -1,8 +1,12 @@
-use super::VideoDecoderConfig;
+use super::{
+    resolve_immediate_render_timestamp, ActiveDecoderBackend, ActiveDecoderParams,
+    DecoderStartupNotifier, DequeuedFrame, StartupFailureGuard, VideoDecoderConfig,
+    SOFTWARE_FALLBACK_IMAGE_READER_MAX_IMAGES,
+};
 use alvr_common::{
     anyhow::{anyhow, bail, Context, Result},
     error, info,
-    parking_lot::{Condvar, Mutex},
+    parking_lot::Mutex,
     warn, RelaxedAtomic, ToAny,
 };
 use alvr_session::{CodecType, MediacodecPropType};
@@ -18,7 +22,7 @@ use ndk::{
 };
 use std::{
     collections::VecDeque,
-    ffi::c_void,
+    mem,
     ops::Deref,
     ptr,
     sync::{Arc, Weak},
@@ -161,7 +165,7 @@ unsafe impl Send for VideoDecoderSource {}
 
 impl VideoDecoderSource {
     // The application MUST finish using the returned buffer before calling this function again
-    pub fn dequeue_frame(&mut self) -> Option<(Duration, *mut c_void)> {
+    pub fn dequeue_frame(&mut self) -> Option<DequeuedFrame> {
         let mut image_queue_lock = self.image_queue.lock();
 
         if self.config.retain_last_frame {
@@ -169,20 +173,23 @@ impl VideoDecoderSource {
                 * self.config.buffering_history_weight
                 + image_queue_lock.len() as f32 * (1. - self.config.buffering_history_weight);
 
-            if let Some(mut newest_frame) = image_queue_lock.pop_back() {
+            let is_reused = if let Some(mut newest_frame) = image_queue_lock.pop_back() {
                 newest_frame.in_use = true;
                 image_queue_lock.clear();
                 self.retained_frame = Some(newest_frame);
-            } else if self.retained_frame.is_some() && !self.logged_retained_frame_reuse {
-                warn!("[HVR-DIAG] Reusing the last decoded frame during decoder underflow");
-                self.logged_retained_frame_reuse = true;
-            }
+                false
+            } else {
+                if self.retained_frame.is_some() && !self.logged_retained_frame_reuse {
+                    warn!("[HVR-DIAG] Reusing the last decoded frame during decoder underflow");
+                    self.logged_retained_frame_reuse = true;
+                }
+                true
+            };
 
-            return self.retained_frame.as_mut().map(|frame| {
-                (
-                    frame.timestamp,
-                    frame.image.hardware_buffer().unwrap().as_ptr().cast(),
-                )
+            return self.retained_frame.as_mut().map(|frame| DequeuedFrame {
+                timestamp: frame.timestamp,
+                buffer_ptr: frame.image.hardware_buffer().unwrap().as_ptr().cast(),
+                is_reused,
             });
         }
 
@@ -204,15 +211,16 @@ impl VideoDecoderSource {
         if let Some(queued_image) = image_queue_lock.front_mut() {
             queued_image.in_use = true;
 
-            Some((
-                queued_image.timestamp,
-                queued_image
+            Some(DequeuedFrame {
+                timestamp: queued_image.timestamp,
+                buffer_ptr: queued_image
                     .image
                     .hardware_buffer()
                     .unwrap()
                     .as_ptr()
                     .cast(),
-            ))
+                is_reused: false,
+            })
         } else {
             // TODO: add back when implementing proper phase sync
             //warn!("Video frame queue underflow!");
@@ -304,126 +312,31 @@ fn create_base_media_format(config: &VideoDecoderConfig, csd_0: &[u8]) -> MediaF
     format
 }
 
+fn create_image_reader(max_images: usize) -> Result<ImageReader> {
+    info!("[HVR-DIAG] Creating adaptive decoder ImageReader: 1x1, max_images={max_images}");
+    ImageReader::new_with_usage(
+        1,
+        1,
+        ImageFormat::PRIVATE,
+        HardwareBufferUsage::GPU_SAMPLED_IMAGE,
+        max_images as i32,
+    )
+    .map_err(|e| anyhow!("{e}"))
+}
+
 // Since we leak the ImageReader, and we pass frame_result_callback to it which contains a reference
 // to ClientCoreContext, to avoid circular references we need to use a Weak reference.
+#[allow(clippy::too_many_arguments)]
 fn decoder_lifecycle(
     config: VideoDecoderConfig,
     csd_0: Vec<u8>,
     frame_result_callback: Weak<impl Fn(Result<Duration>) + Send + Sync + 'static>,
     running: Arc<RelaxedAtomic>,
     decoder_sink: Arc<Mutex<Option<SharedMediaCodec>>>,
-    decoder_ready_notifier: Arc<Condvar>,
+    startup_notifier: Arc<DecoderStartupNotifier>,
     image_queue: Arc<Mutex<VecDeque<QueuedImage>>>,
     image_reader: &mut ImageReader,
 ) -> Result<()> {
-    // 2x: keep the target buffering in the middle of the max amount of queuable frames
-    let available_buffering_frames = (2. * config.max_buffering_frames).ceil() as usize;
-    let queue_capacity = if config.prefer_latest_frame || config.retain_last_frame {
-        // acquireLatestImage needs at least two unacquired slots to discard stale frames.
-        config.image_reader_max_images.saturating_sub(2).max(1)
-    } else {
-        available_buffering_frames
-    };
-    // releaseOutputBuffer(render=true) lets MediaCodec convert its microsecond PTS to the
-    // Surface's nanosecond timestamp. ALVR intentionally stores a nanosecond value in that PTS
-    // field, so the Surface timestamp becomes 1000x too large. Keep the original ALVR value in
-    // output order and pair it with the corresponding ImageReader callback instead.
-    let immediate_render_timestamps = Arc::new(Mutex::new(VecDeque::<Duration>::new()));
-
-    image_reader.set_image_listener(Box::new({
-        let image_queue = Arc::clone(&image_queue);
-        let immediate_render_timestamps = Arc::clone(&immediate_render_timestamps);
-        let logged_first_image = Arc::new(RelaxedAtomic::new(false));
-        let logged_missing_timestamp = Arc::new(RelaxedAtomic::new(false));
-        let logged_timestamp_resync = Arc::new(RelaxedAtomic::new(false));
-        let render_output_immediately = config.render_output_immediately;
-        move |image_reader| {
-            let mut image_queue_lock = image_queue.lock();
-
-            while image_queue_lock.len() >= queue_capacity {
-                warn!("Video frame queue overflow!");
-                image_queue_lock.pop_front();
-            }
-
-            let acquire_result = if config.prefer_latest_frame {
-                image_reader.acquire_latest_image()
-            } else {
-                image_reader.acquire_next_image()
-            };
-            match acquire_result {
-                Ok(AcquireResult::Image(image)) => {
-                    let surface_timestamp =
-                        Duration::from_nanos(image.timestamp().unwrap() as u64);
-                    let timestamp = if render_output_immediately {
-                        let recovered_timestamp =
-                            Duration::from_nanos(surface_timestamp.as_nanos() as u64 / 1000);
-                        let mut timestamps = immediate_render_timestamps.lock();
-
-                        if let Some(index) = timestamps
-                            .iter()
-                            .position(|timestamp| *timestamp == recovered_timestamp)
-                        {
-                            if index > 0 && !logged_timestamp_resync.value() {
-                                warn!(
-                                    "Immediate decoder timestamp resynchronized after {index} skipped Surface frame(s)"
-                                );
-                                logged_timestamp_resync.set(true);
-                            }
-                            timestamps.drain(..=index);
-                            recovered_timestamp
-                        } else {
-                            timestamps.pop_front().unwrap_or_else(|| {
-                                if !logged_missing_timestamp.value() {
-                                    warn!(
-                                        "Immediate decoder frame has no queued ALVR timestamp; falling back to Surface timestamp"
-                                    );
-                                    logged_missing_timestamp.set(true);
-                                }
-                                surface_timestamp
-                            })
-                        }
-                    } else {
-                        surface_timestamp
-                    };
-
-                    if !logged_first_image.value() {
-                        info!(
-                            "[HVR-DIAG] ImageReader acquired first frame: timestamp_ns={}, surface_timestamp_ns={}, hardware_buffer={}",
-                            timestamp.as_nanos(),
-                            surface_timestamp.as_nanos(),
-                            image.hardware_buffer().is_ok()
-                        );
-                        logged_first_image.set(true);
-                    }
-
-                    if let Some(callback) = frame_result_callback.upgrade() {
-                        callback(Ok(timestamp));
-                    }
-
-                    image_queue_lock.push_back(QueuedImage {
-                        timestamp,
-                        image,
-                        in_use: false,
-                    });
-                }
-                Ok(e) => {
-                    error!("ImageReader error: {e:?}");
-
-                    image_queue_lock.pop_front();
-                }
-                Err(e) => {
-                    error!("ImageReader error: {e}");
-
-                    image_queue_lock.clear();
-                }
-            }
-        }
-    }))?;
-
-    // Documentation says that this call is necessary to properly dispose acquired buffers.
-    // todo: find out how to use it and avoid leaking the ImageReader
-    image_reader.set_buffer_removed_listener(Box::new(|_, _| ()))?;
-
     let mut format = create_base_media_format(&config, &csd_0);
 
     if config.use_hisi_decoder {
@@ -468,19 +381,32 @@ fn decoder_lifecycle(
 
     info!("Using AMediaCodec format:{} ", format);
 
-    let decoder = if config.force_software_decoder {
-        decoder_attempt_setup(config.codec, true, false, &format, &image_reader)?
+    let (decoder, active_backend) = if config.force_software_decoder {
+        (
+            decoder_attempt_setup(config.codec, true, false, &format, image_reader)?,
+            ActiveDecoderBackend::Software,
+        )
     } else if config.use_hisi_decoder {
-        match decoder_attempt_setup(config.codec, false, true, &format, &image_reader) {
+        match decoder_attempt_setup(config.codec, false, true, &format, image_reader) {
             Ok(decoder) => {
                 warn!("[HVR-HISI] Started {}", hisi::AVC_DECODER_NAME);
-                decoder
+                (decoder, ActiveDecoderBackend::HiSilicon)
             }
             Err(hisi_error) => {
                 error!(
                     "Attempting software fallback after HiSilicon decoder startup failed: {hisi_error:#}"
                 );
-                decoder_attempt_setup(config.codec, true, false, &format, &image_reader)?
+                let fallback_reader =
+                    create_image_reader(SOFTWARE_FALLBACK_IMAGE_READER_MAX_IMAGES)
+                        .context("Failed to create software fallback ImageReader")?;
+                let previous_reader = mem::replace(image_reader, fallback_reader);
+                error!("FIXME: Leaking replaced HiSilicon ImageReader!");
+                Box::leak(Box::new(previous_reader));
+
+                (
+                    decoder_attempt_setup(config.codec, true, false, &format, image_reader)?,
+                    ActiveDecoderBackend::Software,
+                )
             }
         }
     } else {
@@ -491,36 +417,131 @@ fn decoder_lifecycle(
             false,
             config.use_hisi_decoder,
             &format,
-            &image_reader,
+            image_reader,
         ) {
-            Ok(d) => d,
+            Ok(d) => (d, ActiveDecoderBackend::StandardHardware),
             Err(e) => {
                 // would be "warn!" but this is a severe caveat and a pretty major error.
                 error!("Attempting software fallback due to error in default decoder: {e:#}");
 
-                decoder_attempt_setup(config.codec, true, false, &format, &image_reader)?
+                (
+                    decoder_attempt_setup(config.codec, true, false, &format, image_reader)?,
+                    ActiveDecoderBackend::Software,
+                )
             }
         }
     };
+
+    let active_params =
+        ActiveDecoderParams::for_backend(&config, active_backend, hisi::OUTPUT_DEQUEUE_TIMEOUT);
+    let queue_capacity = active_params.queue_capacity(&config);
+
+    // releaseOutputBuffer(render=true) lets MediaCodec convert its microsecond PTS to the
+    // Surface's nanosecond timestamp. ALVR intentionally stores a nanosecond value in that PTS
+    // field, so the Surface timestamp becomes 1000x too large. Keep the original ALVR value in
+    // output order and pair it with the corresponding ImageReader callback instead.
+    let immediate_render_timestamps = Arc::new(Mutex::new(VecDeque::<Duration>::new()));
+
+    image_reader.set_image_listener(Box::new({
+        let image_queue = Arc::clone(&image_queue);
+        let immediate_render_timestamps = Arc::clone(&immediate_render_timestamps);
+        let logged_first_image = Arc::new(RelaxedAtomic::new(false));
+        let logged_missing_timestamp = Arc::new(RelaxedAtomic::new(false));
+        let logged_timestamp_resync = Arc::new(RelaxedAtomic::new(false));
+        let render_output_immediately = active_params.render_output_immediately;
+        let prefer_latest_frame = config.prefer_latest_frame;
+        move |image_reader| {
+            let mut image_queue_lock = image_queue.lock();
+
+            while image_queue_lock.len() >= queue_capacity {
+                warn!("Video frame queue overflow!");
+                image_queue_lock.pop_front();
+            }
+
+            let acquire_result = if prefer_latest_frame {
+                image_reader.acquire_latest_image()
+            } else {
+                image_reader.acquire_next_image()
+            };
+            match acquire_result {
+                Ok(AcquireResult::Image(image)) => {
+                    let surface_timestamp =
+                        Duration::from_nanos(image.timestamp().unwrap() as u64);
+                    let timestamp = if render_output_immediately {
+                        let mut timestamps = immediate_render_timestamps.lock();
+                        let resolution =
+                            resolve_immediate_render_timestamp(&mut timestamps, surface_timestamp);
+
+                        if resolution.skipped_frames > 0 && !logged_timestamp_resync.value() {
+                            warn!(
+                                "Immediate decoder timestamp resynchronized after {} skipped Surface frame(s)",
+                                resolution.skipped_frames
+                            );
+                            logged_timestamp_resync.set(true);
+                        }
+                        if resolution.missing_timestamp && !logged_missing_timestamp.value() {
+                            warn!(
+                                "Immediate decoder frame has no queued ALVR timestamp; falling back to Surface timestamp"
+                            );
+                            logged_missing_timestamp.set(true);
+                        }
+
+                        resolution.timestamp
+                    } else {
+                        surface_timestamp
+                    };
+
+                    if !logged_first_image.value() {
+                        info!(
+                            "[HVR-DIAG] ImageReader acquired first frame: timestamp_ns={}, surface_timestamp_ns={}, hardware_buffer={}",
+                            timestamp.as_nanos(),
+                            surface_timestamp.as_nanos(),
+                            image.hardware_buffer().is_ok()
+                        );
+                        logged_first_image.set(true);
+                    }
+
+                    if let Some(callback) = frame_result_callback.upgrade() {
+                        callback(Ok(timestamp));
+                    }
+
+                    image_queue_lock.push_back(QueuedImage {
+                        timestamp,
+                        image,
+                        in_use: false,
+                    });
+                }
+                Ok(e) => {
+                    error!("ImageReader error: {e:?}");
+
+                    image_queue_lock.pop_front();
+                }
+                Err(e) => {
+                    error!("ImageReader error: {e}");
+
+                    image_queue_lock.clear();
+                }
+            }
+        }
+    }))?;
+
+    // Documentation says that this call is necessary to properly dispose acquired buffers.
+    // todo: find out how to use it and avoid leaking the ImageReader
+    image_reader.set_buffer_removed_listener(Box::new(|_, _| ()))?;
 
     let decoder = Arc::new(FakeThreadSafe(decoder));
 
     {
         let mut decoder_lock = decoder_sink.lock();
-
         *decoder_lock = Some(Arc::clone(&decoder));
-
-        decoder_ready_notifier.notify_one();
     }
+    startup_notifier.mark_ready();
 
     let mut error_counter = 0;
     let mut logged_first_output_buffer = false;
     while running.value() {
-        let dequeue_timeout = if config.use_hisi_decoder {
-            hisi::OUTPUT_DEQUEUE_TIMEOUT
-        } else {
-            Duration::from_millis(1)
-        };
+        let dequeue_timeout = active_params.dequeue_timeout;
+        let render_output_immediately = active_params.render_output_immediately;
 
         match decoder.dequeue_output_buffer(dequeue_timeout) {
             Ok(DequeuedOutputBufferInfoResult::Buffer(buffer)) => {
@@ -530,25 +551,25 @@ fn decoder_lifecycle(
                 if !logged_first_output_buffer {
                     warn!(
                         "[HVR-DIAG] Decoder produced first output buffer: timestamp_ns={}, immediate_render={}",
-                        presentation_time_ns, config.render_output_immediately
+                        presentation_time_ns, render_output_immediately
                     );
                     logged_first_output_buffer = true;
                 }
 
-                if config.render_output_immediately {
+                if render_output_immediately {
                     immediate_render_timestamps
                         .lock()
                         .push_back(Duration::from_nanos(presentation_time_ns as u64));
                 }
 
-                let release_result = if config.render_output_immediately {
+                let release_result = if render_output_immediately {
                     decoder.release_output_buffer(buffer, true)
                 } else {
                     decoder.release_output_buffer_at_time(buffer, presentation_time_ns)
                 };
 
                 if let Err(e) = release_result {
-                    if config.render_output_immediately {
+                    if render_output_immediately {
                         immediate_render_timestamps.lock().pop_back();
                     }
                     error!("Decoder dequeue error: {e}");
@@ -590,30 +611,23 @@ pub fn video_decoder_split(
 ) -> Result<(VideoDecoderSink, VideoDecoderSource)> {
     let running = Arc::new(RelaxedAtomic::new(true));
     let decoder_sink = Arc::new(Mutex::new(None::<SharedMediaCodec>));
-    let decoder_ready_notifier = Arc::new(Condvar::new());
+    let startup_notifier = Arc::new(DecoderStartupNotifier::new());
     let image_queue = Arc::new(Mutex::new(VecDeque::<QueuedImage>::new()));
 
     let dequeue_thread = thread::spawn({
         let config = config.clone();
         let running = Arc::clone(&running);
         let decoder_sink = Arc::clone(&decoder_sink);
-        let decoder_ready_notifier = Arc::clone(&decoder_ready_notifier);
+        let startup_notifier = Arc::clone(&startup_notifier);
         let image_queue = Arc::clone(&image_queue);
         move || {
-            info!(
-                "[HVR-DIAG] Creating adaptive decoder ImageReader: 1x1, max_images={}",
-                config.image_reader_max_images
-            );
-            let mut image_reader = match ImageReader::new_with_usage(
-                1,
-                1,
-                ImageFormat::PRIVATE,
-                HardwareBufferUsage::GPU_SAMPLED_IMAGE,
-                config.image_reader_max_images as i32,
-            ) {
+            let _startup_guard = StartupFailureGuard::new(Arc::clone(&startup_notifier));
+
+            let mut image_reader = match create_image_reader(config.image_reader_max_images) {
                 Ok(reader) => reader,
                 Err(e) => {
-                    frame_result_callback(Err(anyhow!("{e}")));
+                    startup_notifier
+                        .mark_failed(format!("Failed to create decoder ImageReader: {e:#}"));
                     return;
                 }
             };
@@ -626,11 +640,13 @@ pub fn video_decoder_split(
                 Arc::downgrade(&frame_result_callback),
                 running,
                 decoder_sink,
-                decoder_ready_notifier,
+                Arc::clone(&startup_notifier),
                 Arc::clone(&image_queue),
                 &mut image_reader,
             ) {
-                frame_result_callback(Err(e));
+                if !startup_notifier.mark_failed(format!("{e:#}")) {
+                    frame_result_callback(Err(e));
+                }
             }
 
             image_queue.lock().clear();
@@ -641,13 +657,10 @@ pub fn video_decoder_split(
 
     // Make sure the decoder is ready: we don't want to try to enqueue frame and lose them, to avoid
     // image corruption.
-    {
-        let mut decoder_lock = decoder_sink.lock();
-
-        if decoder_lock.is_none() {
-            // No spurious wakeups
-            decoder_ready_notifier.wait(&mut decoder_lock);
-        }
+    if let Err(e) = startup_notifier.wait() {
+        running.set(false);
+        let _ = dequeue_thread.join();
+        return Err(e);
     }
 
     let sink = VideoDecoderSink {

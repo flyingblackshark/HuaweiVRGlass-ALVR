@@ -517,7 +517,7 @@ fn entry_point_with_window(_huawei_native_window: Option<*mut c_void>) {
             // foveated encoding inverse mapping. Keep the server on a linear stereo stream.
             foveated_encoding: platform != Platform::Unknown && !platform.is_huawei(),
             encoder_high_profile: platform != Platform::Unknown,
-            encoder_10_bits: platform != Platform::Unknown,
+            encoder_10_bits: platform != Platform::Unknown && !platform.is_huawei(),
             encoder_av1: matches!(
                 platform,
                 Platform::Quest3 | Platform::Quest3S | Platform::Pico4Ultra

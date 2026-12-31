@@ -9,6 +9,8 @@ struct HistoryFrame {
     input_acquired: Instant,
     video_packet_received: Instant,
     client_stats: ClientStatistics,
+    compositor_started: bool,
+    submitted: bool,
 }
 
 pub struct StatisticsManager {
@@ -53,6 +55,8 @@ impl StatisticsManager {
                     target_timestamp,
                     ..Default::default()
                 },
+                compositor_started: false,
+                submitted: false,
             });
         }
 
@@ -88,6 +92,11 @@ impl StatisticsManager {
             .iter_mut()
             .find(|frame| frame.client_stats.target_timestamp == target_timestamp)
         {
+            if frame.compositor_started || frame.submitted {
+                return;
+            }
+
+            frame.compositor_started = true;
             frame.client_stats.video_decoder_queue = Instant::now().saturating_duration_since(
                 frame.video_packet_received + frame.client_stats.video_decode,
             );
@@ -95,8 +104,9 @@ impl StatisticsManager {
     }
 
     // vsync_queue is the latency between this call and the vsync. it cannot be measured by ALVR and
-    // should be reported by the VR runtime
-    pub fn report_submit(&mut self, target_timestamp: Duration, vsync_queue: Duration) {
+    // should be reported by the VR runtime.
+    // Returns false if the timestamp was already submitted.
+    pub fn report_submit(&mut self, target_timestamp: Duration, vsync_queue: Duration) -> bool {
         let now = Instant::now();
 
         if let Some(frame) = self
@@ -104,6 +114,11 @@ impl StatisticsManager {
             .iter_mut()
             .find(|frame| frame.client_stats.target_timestamp == target_timestamp)
         {
+            if frame.submitted {
+                return false;
+            }
+
+            frame.submitted = true;
             frame.client_stats.rendering = now.saturating_duration_since(
                 frame.video_packet_received
                     + frame.client_stats.video_decode
@@ -119,6 +134,8 @@ impl StatisticsManager {
             frame.client_stats.frame_interval = vsync.saturating_duration_since(self.prev_vsync);
             self.prev_vsync = vsync;
         }
+
+        true
     }
 
     pub fn summary(&self, target_timestamp: Duration) -> Option<ClientStatistics> {
@@ -138,5 +155,52 @@ impl StatisticsManager {
         self.total_pipeline_latency_average
             .get_average()
             .saturating_sub(self.steamvr_pipeline_latency)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::thread;
+
+    #[test]
+    fn duplicate_compositor_start_and_submit_do_not_mutate_metrics() {
+        let mut stats = StatisticsManager::new(10, Duration::from_millis(14), 1.0);
+        let ts = Duration::from_millis(100);
+
+        stats.report_input_acquired(ts);
+        thread::sleep(Duration::from_millis(5));
+        stats.report_video_packet_received(ts);
+        thread::sleep(Duration::from_millis(5));
+        stats.report_frame_decoded(ts);
+        thread::sleep(Duration::from_millis(5));
+        stats.report_compositor_start(ts);
+        thread::sleep(Duration::from_millis(5));
+
+        assert!(stats.report_submit(ts, Duration::from_millis(3)));
+
+        let first_summary = stats.summary(ts).expect("summary should exist");
+        let first_avg = stats.average_total_pipeline_latency();
+
+        // Simulate decoder underflow reusing the same frame much later
+        thread::sleep(Duration::from_millis(25));
+        stats.report_compositor_start(ts);
+        assert!(!stats.report_submit(ts, Duration::from_millis(12)));
+
+        let second_summary = stats.summary(ts).expect("summary should still exist");
+        let second_avg = stats.average_total_pipeline_latency();
+
+        assert_eq!(second_avg, first_avg);
+        assert_eq!(
+            second_summary.video_decoder_queue,
+            first_summary.video_decoder_queue
+        );
+        assert_eq!(second_summary.rendering, first_summary.rendering);
+        assert_eq!(second_summary.vsync_queue, first_summary.vsync_queue);
+        assert_eq!(
+            second_summary.total_pipeline_latency,
+            first_summary.total_pipeline_latency
+        );
+        assert_eq!(second_summary.frame_interval, first_summary.frame_interval);
     }
 }
