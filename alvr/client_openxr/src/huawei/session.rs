@@ -106,6 +106,10 @@ pub fn run(native_window: *mut c_void) {
         views_config[0].recommended_image_rect_width,
         views_config[0].recommended_image_rect_height,
     );
+    let max_view_resolution = UVec2::new(
+        views_config[0].max_image_rect_width,
+        views_config[0].max_image_rect_height,
+    );
 
     let interaction_context = Arc::new(RwLock::new(InteractionContext::new(
         xr_session.clone(),
@@ -114,18 +118,22 @@ pub fn run(native_window: *mut c_void) {
         Platform::HuaweiVrGlass,
     )));
 
-    let core_ctx = Arc::new(ClientCoreContext::new(ClientCapabilities {
-        default_view_resolution,
-        supported_refresh_rates: vec![HUAWEI_REFRESH_RATE_HZ],
-        foveated_encoding: false,
-        encoder_high_profile: true,
-        encoder_10_bits: false,
-        encoder_av1: false,
-        prefer_10bit: false,
-        prefer_full_range: true,
-        preferred_encoding_gamma: 1.0,
-        prefer_hdr: false,
-    }));
+    let core_ctx = Arc::new(ClientCoreContext::new(
+        ClientCapabilities {
+            platform: Platform::HuaweiVrGlass,
+            default_view_resolution,
+            max_view_resolution,
+            refresh_rates: vec![HUAWEI_REFRESH_RATE_HZ],
+            foveated_encoding: false,
+            encoder_high_profile: true,
+            encoder_10_bits: false,
+            encoder_av1: false,
+            prefer_10bit: false,
+            preferred_encoding_gamma: 1.0,
+            prefer_hdr: false,
+        },
+        vec![],
+    ));
 
     let view_space = xr_session
         .create_reference_space(xr::ReferenceSpaceType::VIEW, xr::Posef::IDENTITY)
@@ -146,7 +154,7 @@ pub fn run(native_window: *mut c_void) {
     let mut stream_config: Option<ParsedStreamConfig> = None;
     let mut session_running = false;
     let mut event_storage = xr::EventDataBuffer::new();
-    let mut last_view_params = [ViewParams::default(); 2];
+    let mut last_view_params = [ViewParams::DUMMY; 2];
     let mut last_controller_poses = [Pose::default(); 2];
     let mut last_palm_poses = [Pose::default(); 2];
     let mut raw_left_stick = (0.5_f32, 0.5_f32);
@@ -233,30 +241,30 @@ pub fn run(native_window: *mut c_void) {
                                 .duration(xr::Duration::from_nanos(duration.as_nanos() as i64)),
                         );
                 }
-                ClientCoreEvent::DecoderConfig {
-                    codec,
-                    config_buffer,
-                } => {
+                ClientCoreEvent::DecoderConfig { codec, config_nal } => {
                     if let Some(cfg) = &stream_config {
-                        let (sink, source) = video_decoder::create_decoder(
+                        let (mut sink, source) = video_decoder::create_decoder(
                             VideoDecoderConfig {
                                 codec,
                                 force_software_decoder: cfg.force_software_decoder,
                                 max_buffering_frames: cfg.max_buffering_frames,
                                 buffering_history_weight: cfg.buffering_history_weight,
                                 options: cfg.decoder_options.clone(),
-                                config_buffer,
+                                config_buffer: config_nal,
                             },
                             {
                                 let core_ctx = Arc::clone(&core_ctx);
-                                move |res| {
-                                    if let Ok(ts) = res {
-                                        core_ctx.report_frame_decoded(ts);
+                                move |res| match res {
+                                    Ok(ts) => core_ctx.report_frame_decoded(ts),
+                                    Err(err) => {
+                                        core_ctx.report_fatal_decoder_error(&err.to_string())
                                     }
                                 }
                             },
                         );
-                        core_ctx.set_decoder_sink(sink);
+                        core_ctx.set_decoder_input_callback(Box::new(
+                            move |timestamp, buffer| -> bool { sink.push_nal(timestamp, buffer) },
+                        ));
                         decoder_source = Some(source);
                     }
                 }
@@ -370,6 +378,7 @@ pub fn run(native_window: *mut c_void) {
                 device_motions,
                 hand_skeletons: [None, None],
                 face: Default::default(),
+                body: None,
             });
         }
 
@@ -378,15 +387,15 @@ pub fn run(native_window: *mut c_void) {
             .map(|c| alvr_graphics::compute_target_view_resolution(c.view_resolution, &c.upscaling))
             .unwrap_or(default_view_resolution);
 
-        for eye in 0..2 {
-            swapchains[eye].acquire_image().unwrap();
-            swapchains[eye].wait_image(xr::Duration::INFINITE).unwrap();
+        for (eye, swapchain) in swapchains.iter_mut().enumerate() {
+            swapchain.acquire_image().unwrap();
+            swapchain.wait_image(xr::Duration::INFINITE).unwrap();
             if let Some(renderer) = &stream_renderer {
                 unsafe { renderer.render_view(hardware_buffer, eye) };
             } else {
                 lobby_renderer.render_view(eye);
             }
-            swapchains[eye].release_image().unwrap();
+            swapchain.release_image().unwrap();
         }
 
         let rect = xr::Rect2Di {

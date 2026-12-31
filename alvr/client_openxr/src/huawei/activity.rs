@@ -119,9 +119,7 @@ pub extern "system" fn Java_com_lht_huaweivr_alvr_HuaweiVrActivity_nativeStart<'
         }
         Ok(())
     });
-    if let Err(error) = outcome.resolve::<jni::errors::ThrowRuntimeExAndDefault>() {
-        error!("Huawei Java Activity JNI error: {error}");
-    }
+    outcome.resolve::<jni::errors::ThrowRuntimeExAndDefault>();
 }
 
 #[unsafe(no_mangle)]

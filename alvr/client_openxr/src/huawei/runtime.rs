@@ -1,7 +1,7 @@
 use jni::{
-    JavaVM,
-    objects::{JClass, JObject, JValue},
-    strings::JNIString,
+    JavaVM, jni_sig, jni_str,
+    objects::{JClass, JObject},
+    refs::Reference,
 };
 use openxr as xr;
 use std::path::Path;
@@ -31,54 +31,60 @@ pub fn initialize() -> Result<(), String> {
     let android_context = ndk_context::android_context();
     let vm = unsafe { JavaVM::from_raw(android_context.vm().cast()) };
 
-    vm.attach_current_thread(|env| -> Result<(), String> {
-        let activity = unsafe { JObject::from_raw(env, android_context.context().cast()) };
-        let class_loader = env
+    let result: jni::errors::Result<Result<(), String>> = vm.attach_current_thread(|env| {
+        let activity = unsafe { JObject::global_kind_from_raw(android_context.context().cast()) };
+        let class_loader = match env
             .call_method(
                 &activity,
-                JNIString::from("getClassLoader"),
-                JNIString::from("()Ljava/lang/ClassLoader;"),
+                jni_str!("getClassLoader"),
+                jni_sig!("()Ljava/lang/ClassLoader;"),
                 &[],
             )
             .and_then(|value| value.l())
-            .map_err(|error| format!("无法取得应用 ClassLoader：{error}"))?;
-        let class_name = env
-            .new_string("com.huawei.hvr.LibUpdateClient")
-            .map_err(|error| format!("无法创建 bridge 类名：{error}"))?;
-        let class_name_object = JObject::from(class_name);
-        let client_class_object = env
+        {
+            Ok(loader) => loader,
+            Err(error) => return Ok(Err(format!("无法取得应用 ClassLoader：{error}"))),
+        };
+        let class_name = match env.new_string("com.huawei.hvr.LibUpdateClient") {
+            Ok(name) => name,
+            Err(error) => return Ok(Err(format!("无法创建 bridge 类名：{error}"))),
+        };
+        let client_class_object = match env
             .call_method(
                 &class_loader,
-                JNIString::from("loadClass"),
-                JNIString::from("(Ljava/lang/String;)Ljava/lang/Class;"),
-                &[JValue::Object(&class_name_object)],
+                jni_str!("loadClass"),
+                jni_sig!("(Ljava/lang/String;)Ljava/lang/Class;"),
+                &[(&class_name).into()],
             )
             .and_then(|value| value.l())
-            .map_err(|error| format!("APK 缺少华为 hvrbridge：{error}"))?;
-        let client_class = JClass::from(client_class_object);
-        let client = env
-            .new_object(
-                &client_class,
-                JNIString::from("(Landroid/content/Context;)V"),
-                &[JValue::Object(&activity)],
-            )
-            .map_err(|error| format!("无法创建华为运行时更新客户端：{error}"))?;
-        let initialized = env
-            .call_method(
-                &client,
-                JNIString::from("runUpdate"),
-                JNIString::from("()Z"),
-                &[],
-            )
+        {
+            Ok(obj) => obj,
+            Err(error) => return Ok(Err(format!("APK 缺少华为 hvrbridge：{error}"))),
+        };
+        let client_class = match env.cast_local::<JClass>(client_class_object) {
+            Ok(cls) => cls,
+            Err(error) => return Ok(Err(format!("无法转换 hvrbridge 类型：{error}"))),
+        };
+        let client = match env.new_object(
+            &client_class,
+            jni_sig!("(Landroid/content/Context;)V"),
+            &[(&activity).into()],
+        ) {
+            Ok(obj) => obj,
+            Err(error) => return Ok(Err(format!("无法创建华为运行时更新客户端：{error}"))),
+        };
+        let initialized = match env
+            .call_method(&client, jni_str!("runUpdate"), jni_sig!("()Z"), &[])
             .and_then(|value| value.z())
-            .map_err(|error| format!("华为运行时更新调用失败：{error}"))?;
+        {
+            Ok(ok) => ok,
+            Err(error) => return Ok(Err(format!("华为运行时更新调用失败：{error}"))),
+        };
 
-        // android-activity owns this global reference; avoid deleting it as a local ref.
-        let _ = activity.into_raw();
-
-        initialized
+        Ok(initialized
             .then_some(())
-            .ok_or_else(|| "华为 VR SDK Service 初始化返回失败".into())
-    })
-    .map_err(|error| format!("无法附加 Java 线程：{error}"))?
+            .ok_or_else(|| "华为 VR SDK Service 初始化返回失败".into()))
+    });
+
+    result.map_err(|error| format!("无法附加 Java 线程：{error}"))?
 }
