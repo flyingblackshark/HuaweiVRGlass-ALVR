@@ -216,7 +216,9 @@ impl StreamContext {
             let _ = swapchain_textures;
             StreamRendererBackend::Huawei(HuaweiStreamRenderer::new(
                 gfx_ctx,
+                config.view_resolution,
                 target_view_resolution,
+                config.foveated_encoding_config.clone(),
                 config.use_full_range && !config.enable_hdr,
             ))
         } else {

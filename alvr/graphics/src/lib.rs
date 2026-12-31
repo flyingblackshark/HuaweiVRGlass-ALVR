@@ -1,5 +1,6 @@
 #[cfg(target_os = "android")]
 mod huawei;
+mod huawei_ffe;
 #[cfg(target_os = "android")]
 mod huawei_lobby;
 mod lobby;

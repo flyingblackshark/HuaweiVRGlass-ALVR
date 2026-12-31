@@ -1,10 +1,12 @@
 use super::{
     ck,
+    huawei_ffe::build_huawei_stream_fragment_shader,
     huawei_lobby::{render_huawei_lobby_texture, HUAWEI_LOBBY_TEXTURE_SIDE},
     staging::create_program,
     GraphicsContext, ImportedHardwareBuffer, GL_TEXTURE_EXTERNAL_OES,
 };
 use alvr_common::{glam::UVec2, info};
+use alvr_session::FoveatedEncodingConfig;
 use glow::{self as gl, HasContext};
 use std::{
     cell::{Cell, RefCell},
@@ -170,7 +172,9 @@ struct HuaweiStreamResources {
 /// `new()` must not attempt to make the graphics context current while the runtime owns it.
 pub struct HuaweiStreamRenderer {
     context: Rc<GraphicsContext>,
+    base_view_resolution: UVec2,
     view_resolution: UVec2,
+    foveated_encoding: Option<FoveatedEncodingConfig>,
     fix_limited_range: bool,
     resources: std::cell::RefCell<Option<HuaweiStreamResources>>,
     imported_frame: std::cell::RefCell<Option<ImportedHardwareBuffer>>,
@@ -182,12 +186,16 @@ pub struct HuaweiStreamRenderer {
 impl HuaweiStreamRenderer {
     pub fn new(
         context: Rc<GraphicsContext>,
-        view_resolution: UVec2,
+        base_view_resolution: UVec2,
+        target_view_resolution: UVec2,
+        foveated_encoding: Option<FoveatedEncodingConfig>,
         fix_limited_range: bool,
     ) -> Self {
         Self {
             context,
-            view_resolution,
+            base_view_resolution,
+            view_resolution: target_view_resolution,
+            foveated_encoding,
             fix_limited_range,
             resources: std::cell::RefCell::new(None),
             imported_frame: std::cell::RefCell::new(None),
@@ -204,21 +212,47 @@ impl HuaweiStreamRenderer {
 
         let gl = &self.context.gl_context;
 
-        let mut fragment_lines: Vec<&str> = include_str!("../resources/staging_fragment.glsl")
-            .lines()
-            .collect();
-        if self.fix_limited_range {
-            fragment_lines.insert(1, "#line 0 1\n#define FIX_LIMITED_RANGE");
-        }
+        let fragment_source = build_huawei_stream_fragment_shader(
+            self.base_view_resolution,
+            self.foveated_encoding.clone(),
+            self.fix_limited_range,
+        );
 
         let program = create_program(
             gl,
             include_str!("../resources/huawei_stream_vertex.glsl"),
-            &fragment_lines.join("\n"),
+            &fragment_source,
         );
 
         unsafe {
             let surface_texture = ck!(gl.create_texture().unwrap());
+            ck!(gl.active_texture(gl::TEXTURE0));
+            ck!(gl.bind_texture(GL_TEXTURE_EXTERNAL_OES, Some(surface_texture)));
+            ck!(gl.tex_parameter_i32(
+                GL_TEXTURE_EXTERNAL_OES,
+                gl::TEXTURE_MIN_FILTER,
+                gl::LINEAR as i32,
+            ));
+            ck!(gl.tex_parameter_i32(
+                GL_TEXTURE_EXTERNAL_OES,
+                gl::TEXTURE_MAG_FILTER,
+                gl::LINEAR as i32,
+            ));
+            ck!(gl.tex_parameter_i32(
+                GL_TEXTURE_EXTERNAL_OES,
+                gl::TEXTURE_WRAP_S,
+                gl::CLAMP_TO_EDGE as i32,
+            ));
+            ck!(gl.tex_parameter_i32(
+                GL_TEXTURE_EXTERNAL_OES,
+                gl::TEXTURE_WRAP_T,
+                gl::CLAMP_TO_EDGE as i32,
+            ));
+
+            ck!(gl.use_program(Some(program)));
+            if let Some(tex_uloc) = ck!(gl.get_uniform_location(program, "tex")) {
+                ck!(gl.uniform_1_i32(Some(&tex_uloc), 0));
+            }
             let view_idx_uloc = ck!(gl.get_uniform_location(program, "view_idx")).unwrap();
 
             self.resources.replace(Some(HuaweiStreamResources {
