@@ -7,30 +7,27 @@ pub use face::*;
 pub use vmc::*;
 
 use crate::{
+    ConnectionContext, SESSION_MANAGER, ServerCoreEvent,
     connection::STREAMING_RECV_TIMEOUT,
-    hand_gestures::{self, HandGestureManager, HAND_GESTURE_BUTTON_SET},
+    hand_gestures::{self, HAND_GESTURE_BUTTON_SET, HandGestureManager},
     input_mapping::ButtonMappingManager,
-    ConnectionContext, ServerCoreEvent, SESSION_MANAGER,
 };
 use alvr_common::{
-    glam::{EulerRot, Quat, Vec3},
-    parking_lot::Mutex,
-    ConnectionError, DeviceMotion, Pose, BODY_CHEST_ID, BODY_HIPS_ID, BODY_LEFT_ELBOW_ID,
-    BODY_LEFT_FOOT_ID, BODY_LEFT_KNEE_ID, BODY_RIGHT_ELBOW_ID, BODY_RIGHT_FOOT_ID,
-    BODY_RIGHT_KNEE_ID, DEVICE_ID_TO_PATH, HAND_LEFT_ID, HAND_RIGHT_ID, HEAD_ID,
+    ConnectionError, DEVICE_ID_TO_PATH, DeviceMotion, Pose, ViewParams,
+    glam::{Quat, Vec3},
+    inputs as inp,
 };
 use alvr_events::{EventType, TrackingEvent};
-use alvr_packets::{FaceData, Tracking};
+use alvr_packets::TrackingData;
 use alvr_session::{
-    settings_schema::Switch, BodyTrackingConfig, HeadsetConfig, PositionRecenteringMode,
-    RotationRecenteringMode, Settings, VMCConfig,
+    BodyTrackingConfig, HeadsetConfig, RecenteringMode, Settings, VMCConfig,
+    settings_schema::Switch,
 };
 use alvr_sockets::StreamReceiver;
 use std::{
     cmp::Ordering,
     collections::{HashMap, VecDeque},
     f32::consts::PI,
-    sync::Arc,
     time::Duration,
 };
 
@@ -56,44 +53,39 @@ pub struct TrackingManager {
     inverse_recentering_origin: Pose, // client's reference space
     device_motions_history: HashMap<u64, VecDeque<(Duration, DeviceMotion)>>,
     hand_skeletons_history: [VecDeque<(Duration, [Pose; 26])>; 2],
-    last_face_data: FaceData,
+    combined_eye_gaze_history: VecDeque<(Duration, Option<Quat>)>,
     max_history_size: usize,
 }
 
 impl TrackingManager {
     pub fn new(max_history_size: usize) -> TrackingManager {
         TrackingManager {
-            last_head_pose: Pose::default(),
-            inverse_recentering_origin: Pose::default(),
+            last_head_pose: Pose::IDENTITY,
+            inverse_recentering_origin: Pose::IDENTITY,
             device_motions_history: HashMap::new(),
             hand_skeletons_history: [VecDeque::new(), VecDeque::new()],
-            last_face_data: FaceData::default(),
+            combined_eye_gaze_history: VecDeque::new(),
             max_history_size,
         }
     }
 
-    pub fn recenter(
-        &mut self,
-        position_recentering_mode: PositionRecenteringMode,
-        rotation_recentering_mode: RotationRecenteringMode,
-    ) {
-        let position = match position_recentering_mode {
-            PositionRecenteringMode::Disabled => Vec3::ZERO,
-            PositionRecenteringMode::LocalFloor => {
+    pub fn recenter(&mut self, recentering_mode: &RecenteringMode) {
+        let position = match recentering_mode {
+            RecenteringMode::Stage => Vec3::ZERO,
+            RecenteringMode::LocalFloor => {
                 let mut pos = self.last_head_pose.position;
                 pos.y = 0.0;
 
                 pos
             }
-            PositionRecenteringMode::Local { view_height } => {
-                self.last_head_pose.position
-                    - self.last_head_pose.orientation * Vec3::new(0.0, view_height, 0.0)
+            RecenteringMode::Local { view_height } | RecenteringMode::Tilted { view_height } => {
+                self.last_head_pose.position - Vec3::new(0.0, *view_height, 0.0)
             }
         };
 
-        let orientation = match rotation_recentering_mode {
-            RotationRecenteringMode::Disabled => Quat::IDENTITY,
-            RotationRecenteringMode::Yaw => {
+        let orientation = match recentering_mode {
+            RecenteringMode::Stage => Quat::IDENTITY,
+            RecenteringMode::LocalFloor | RecenteringMode::Local { .. } => {
                 let mut rot = self.last_head_pose.orientation;
                 // extract yaw rotation
                 rot.x = 0.0;
@@ -102,7 +94,7 @@ impl TrackingManager {
 
                 rot
             }
-            RotationRecenteringMode::Tilted => self.last_head_pose.orientation,
+            RecenteringMode::Tilted { .. } => self.last_head_pose.orientation,
         };
 
         self.inverse_recentering_origin = Pose {
@@ -128,51 +120,32 @@ impl TrackingManager {
         device_motions: &[(u64, DeviceMotion)],
     ) {
         let mut device_motion_configs = HashMap::new();
-        device_motion_configs.insert(*HEAD_ID, MotionConfig::default());
+        device_motion_configs.insert(*inp::HEAD_ID, MotionConfig::default());
         device_motion_configs.extend([
-            (*BODY_CHEST_ID, MotionConfig::default()),
-            (*BODY_HIPS_ID, MotionConfig::default()),
-            (*BODY_LEFT_ELBOW_ID, MotionConfig::default()),
-            (*BODY_RIGHT_ELBOW_ID, MotionConfig::default()),
-            (*BODY_LEFT_KNEE_ID, MotionConfig::default()),
-            (*BODY_LEFT_FOOT_ID, MotionConfig::default()),
-            (*BODY_RIGHT_KNEE_ID, MotionConfig::default()),
-            (*BODY_RIGHT_FOOT_ID, MotionConfig::default()),
+            (*inp::BODY_CHEST_ID, MotionConfig::default()),
+            (*inp::BODY_HIPS_ID, MotionConfig::default()),
+            (*inp::BODY_LEFT_ELBOW_ID, MotionConfig::default()),
+            (*inp::BODY_RIGHT_ELBOW_ID, MotionConfig::default()),
+            (*inp::BODY_LEFT_KNEE_ID, MotionConfig::default()),
+            (*inp::BODY_LEFT_FOOT_ID, MotionConfig::default()),
+            (*inp::BODY_RIGHT_KNEE_ID, MotionConfig::default()),
+            (*inp::BODY_RIGHT_FOOT_ID, MotionConfig::default()),
         ]);
 
         if let Switch::Enabled(controllers) = &headset_config.controllers {
-            let t = controllers.left_controller_position_offset;
-            let r = controllers.left_controller_rotation_offset;
-
             device_motion_configs.insert(
-                *HAND_LEFT_ID,
+                *inp::HAND_LEFT_ID,
                 MotionConfig {
-                    pose_offset: Pose {
-                        orientation: Quat::from_euler(
-                            EulerRot::XYZ,
-                            r[0] * DEG_TO_RAD,
-                            r[1] * DEG_TO_RAD,
-                            r[2] * DEG_TO_RAD,
-                        ),
-                        position: Vec3::new(t[0], t[1], t[2]),
-                    },
+                    pose_offset: Pose::IDENTITY,
                     linear_velocity_cutoff: controllers.linear_velocity_cutoff,
                     angular_velocity_cutoff: controllers.angular_velocity_cutoff * DEG_TO_RAD,
                 },
             );
 
             device_motion_configs.insert(
-                *HAND_RIGHT_ID,
+                *inp::HAND_RIGHT_ID,
                 MotionConfig {
-                    pose_offset: Pose {
-                        orientation: Quat::from_euler(
-                            EulerRot::XYZ,
-                            r[0] * DEG_TO_RAD,
-                            -r[1] * DEG_TO_RAD,
-                            -r[2] * DEG_TO_RAD,
-                        ),
-                        position: Vec3::new(-t[0], t[1], t[2]),
-                    },
+                    pose_offset: Pose::IDENTITY,
                     linear_velocity_cutoff: controllers.linear_velocity_cutoff,
                     angular_velocity_cutoff: controllers.angular_velocity_cutoff * DEG_TO_RAD,
                 },
@@ -180,23 +153,14 @@ impl TrackingManager {
         }
 
         for &(device_id, mut motion) in device_motions {
-            if device_id == *HEAD_ID {
+            if device_id == *inp::HEAD_ID {
                 self.last_head_pose = motion.pose;
             }
 
             if let Some(config) = device_motion_configs.get(&device_id) {
-                // Recenter
                 motion = self.recenter_motion(motion);
 
-                // Apply custom transform
-                motion.pose.orientation *= config.pose_offset.orientation;
-                motion.pose.position += motion.pose.orientation * config.pose_offset.position;
-
-                motion.linear_velocity += motion
-                    .angular_velocity
-                    .cross(motion.pose.orientation * config.pose_offset.position);
-                motion.angular_velocity =
-                    motion.pose.orientation.conjugate() * motion.angular_velocity;
+                motion.pose = motion.pose * config.pose_offset;
 
                 fn cutoff(v: Vec3, threshold: f32) -> Vec3 {
                     if v.length_squared() > threshold * threshold {
@@ -292,29 +256,36 @@ impl TrackingManager {
             .map(|(_, skeleton)| skeleton)
     }
 
-    // todo: send eyes in head local space from client directly
-    pub fn report_face_data(&mut self, mut face_data: FaceData) {
-        face_data.eye_gazes = [
-            face_data.eye_gazes[0].map(|e| self.last_head_pose.inverse() * self.recenter_pose(e)),
-            face_data.eye_gazes[1].map(|e| self.last_head_pose.inverse() * self.recenter_pose(e)),
-        ];
+    pub fn report_combined_eye_gaze(&mut self, timestamp: Duration, gaze: Option<Quat>) {
+        self.combined_eye_gaze_history.push_back((timestamp, gaze));
 
-        self.last_face_data = face_data;
+        if self.combined_eye_gaze_history.len() > self.max_history_size {
+            self.combined_eye_gaze_history.pop_front();
+        }
     }
 
-    pub fn get_face_data(&self) -> &FaceData {
-        &self.last_face_data
+    pub fn get_combined_eye_gaze(&self, sample_timestamp: Duration) -> Option<Quat> {
+        self.combined_eye_gaze_history
+            .iter()
+            .find(|(timestamp, _)| *timestamp == sample_timestamp)
+            .and_then(|(_, gaze)| *gaze)
+    }
+
+    pub fn unrecenter_view_params(&self, view_params: &mut [ViewParams; 2]) {
+        for params in view_params {
+            params.pose = self.inverse_recentering_origin.inverse() * params.pose;
+        }
     }
 }
 
 pub fn tracking_loop(
     ctx: &ConnectionContext,
     initial_settings: Settings,
-    multimodal_protocol: bool,
-    hand_gesture_manager: Arc<Mutex<HandGestureManager>>,
-    mut tracking_receiver: StreamReceiver<Tracking>,
+    mut tracking_receiver: StreamReceiver<TrackingData>,
     is_streaming: impl Fn() -> bool,
 ) {
+    let mut hand_gesture_manager = HandGestureManager::new();
+
     let mut gestures_button_mapping_manager =
         initial_settings
             .headset
@@ -332,8 +303,9 @@ pub fn tracking_loop(
         .headset
         .face_tracking
         .into_option()
+        .and_then(|config| config.sink.social_presence.into_option())
         .and_then(|config| {
-            FaceTrackingSink::new(config.sink, initial_settings.connection.osc_local_port).ok()
+            FaceTrackingSink::new(config, initial_settings.connection.osc_local_port).ok()
         });
 
     let mut body_tracking_sink = initial_settings
@@ -360,24 +332,10 @@ pub fn tracking_loop(
             return;
         };
 
-        let timestamp = tracking.target_timestamp;
+        let timestamp = tracking.poll_timestamp;
 
         if let Some(stats) = &mut *ctx.statistics_manager.write() {
             stats.report_tracking_received(timestamp);
-        }
-
-        if !multimodal_protocol {
-            if tracking.hand_skeletons[0].is_some() {
-                tracking
-                    .device_motions
-                    .retain(|(id, _)| *id != *HAND_LEFT_ID);
-            }
-
-            if tracking.hand_skeletons[1].is_some() {
-                tracking
-                    .device_motions
-                    .retain(|(id, _)| *id != *HAND_RIGHT_ID);
-            }
         }
 
         let controllers_config = {
@@ -390,16 +348,37 @@ pub fn tracking_loop(
                 .into_option()
         };
 
-        let device_motion_keys = {
+        let device_motion_keys;
+        {
             let mut tracking_manager_lock = ctx.tracking_manager.write();
             let session_manager_lock = SESSION_MANAGER.read();
             let headset_config = &session_manager_lock.settings().headset;
 
-            let device_motion_keys = tracking
+            tracking.device_motions.extend_from_slice(
+                &body::get_default_body_trackers_from_detached_controllers(
+                    &tracking.device_motions,
+                ),
+            );
+            tracking.device_motions.extend_from_slice(
+                &body::get_default_body_trackers_from_motion_trackers_bd(&tracking.device_motions),
+            );
+            if let Some(skeleton) = &tracking.body {
+                tracking
+                    .device_motions
+                    .extend_from_slice(&body::extract_default_trackers(skeleton));
+            }
+
+            device_motion_keys = tracking
                 .device_motions
                 .iter()
                 .map(|(id, _)| *id)
                 .collect::<Vec<_>>();
+
+            let velocity_multiplier = session_manager_lock.settings().extra.velocities_multiplier;
+            tracking.device_motions.iter_mut().for_each(|(_, motion)| {
+                motion.linear_velocity *= velocity_multiplier;
+                motion.angular_velocity *= velocity_multiplier;
+            });
 
             tracking_manager_lock.report_device_motions(
                 headset_config,
@@ -414,14 +393,13 @@ pub fn tracking_loop(
                 tracking_manager_lock.report_hand_skeleton(HandType::Right, timestamp, skeleton);
             }
 
-            tracking_manager_lock.report_face_data(tracking.face_data);
+            tracking_manager_lock.report_combined_eye_gaze(timestamp, tracking.face.eyes_combined);
+
             if let Some(sink) = &mut face_tracking_sink {
-                sink.send_tracking(tracking_manager_lock.get_face_data().clone());
+                sink.send_tracking(&tracking.face);
             }
 
             if session_manager_lock.settings().extra.logging.log_tracking {
-                let face_data = tracking_manager_lock.get_face_data().clone();
-
                 let device_motions = device_motion_keys
                     .iter()
                     .filter_map(move |id| {
@@ -437,14 +415,9 @@ pub fn tracking_loop(
                 alvr_events::send_event(EventType::Tracking(Box::new(TrackingEvent {
                     device_motions,
                     hand_skeletons: tracking.hand_skeletons,
-                    eye_gazes: face_data.eye_gazes,
-                    fb_face_expression: face_data.fb_face_expression,
-                    htc_eye_expression: face_data.htc_eye_expression,
-                    htc_lip_expression: face_data.htc_lip_expression,
+                    face: tracking.face,
                 })))
             }
-
-            device_motion_keys
         };
 
         // Handle hand gestures
@@ -454,49 +427,47 @@ pub fn tracking_loop(
                 .and_then(|c| c.hand_tracking_interaction.as_option()),
             &mut gestures_button_mapping_manager,
         ) {
-            let mut hand_gesture_manager_lock = hand_gesture_manager.lock();
-
-            if !device_motion_keys.contains(&*HAND_LEFT_ID) {
-                if let Some(hand_skeleton) = tracking.hand_skeletons[0] {
-                    ctx.events_sender
-                        .send(ServerCoreEvent::Buttons(
-                            hand_gestures::trigger_hand_gesture_actions(
-                                gestures_button_mapping_manager,
-                                *HAND_LEFT_ID,
-                                &hand_gesture_manager_lock.get_active_gestures(
-                                    &hand_skeleton,
-                                    gestures_config,
-                                    *HAND_LEFT_ID,
-                                ),
-                                gestures_config.only_touch,
+            if !device_motion_keys.contains(&*inp::HAND_LEFT_ID)
+                && let Some(hand_skeleton) = tracking.hand_skeletons[0]
+            {
+                ctx.events_sender
+                    .send(ServerCoreEvent::Buttons(
+                        hand_gestures::trigger_hand_gesture_actions(
+                            gestures_button_mapping_manager,
+                            *inp::HAND_LEFT_ID,
+                            &hand_gesture_manager.get_active_gestures(
+                                &hand_skeleton,
+                                gestures_config,
+                                *inp::HAND_LEFT_ID,
                             ),
-                        ))
-                        .ok();
-                }
+                            gestures_config.only_touch,
+                        ),
+                    ))
+                    .ok();
             }
-            if !device_motion_keys.contains(&*HAND_RIGHT_ID) {
-                if let Some(hand_skeleton) = tracking.hand_skeletons[1] {
-                    ctx.events_sender
-                        .send(ServerCoreEvent::Buttons(
-                            hand_gestures::trigger_hand_gesture_actions(
-                                gestures_button_mapping_manager,
-                                *HAND_RIGHT_ID,
-                                &hand_gesture_manager_lock.get_active_gestures(
-                                    &hand_skeleton,
-                                    gestures_config,
-                                    *HAND_RIGHT_ID,
-                                ),
-                                gestures_config.only_touch,
+            if !device_motion_keys.contains(&*inp::HAND_RIGHT_ID)
+                && let Some(hand_skeleton) = tracking.hand_skeletons[1]
+            {
+                ctx.events_sender
+                    .send(ServerCoreEvent::Buttons(
+                        hand_gestures::trigger_hand_gesture_actions(
+                            gestures_button_mapping_manager,
+                            *inp::HAND_RIGHT_ID,
+                            &hand_gesture_manager.get_active_gestures(
+                                &hand_skeleton,
+                                gestures_config,
+                                *inp::HAND_RIGHT_ID,
                             ),
-                        ))
-                        .ok();
-                }
+                            gestures_config.only_touch,
+                        ),
+                    ))
+                    .ok();
             }
         }
 
         ctx.events_sender
             .send(ServerCoreEvent::Tracking {
-                sample_timestamp: tracking.target_timestamp,
+                poll_timestamp: tracking.poll_timestamp,
             })
             .ok();
 
@@ -541,22 +512,20 @@ pub fn tracking_loop(
             SESSION_MANAGER.read().settings().headset.body_tracking,
             Switch::Enabled(BodyTrackingConfig { tracked: true, .. })
         );
-        if track_body {
-            if let Some(sink) = &mut body_tracking_sink {
-                let tracking_manager_lock = ctx.tracking_manager.read();
-                let device_motions = device_motion_keys
-                    .iter()
-                    .map(move |id| {
-                        (
-                            *id,
-                            tracking_manager_lock
-                                .get_device_motion(*id, timestamp)
-                                .unwrap(),
-                        )
-                    })
-                    .collect::<Vec<_>>();
-                sink.send_tracking(&device_motions);
-            }
+        if track_body && let Some(sink) = &mut body_tracking_sink {
+            let tracking_manager_lock = ctx.tracking_manager.read();
+            let device_motions = device_motion_keys
+                .iter()
+                .map(move |id| {
+                    (
+                        *id,
+                        tracking_manager_lock
+                            .get_device_motion(*id, timestamp)
+                            .unwrap(),
+                    )
+                })
+                .collect::<Vec<_>>();
+            sink.send_tracking(&device_motions);
         }
     }
 }

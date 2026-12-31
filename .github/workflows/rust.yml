@@ -1,24 +1,22 @@
 name: Rust
 
 on:
-  push:
-    branches: [master]
   pull_request:
-    branches: [master]
+    branches: [main]
+  merge_group:
 
 env:
   CARGO_TERM_COLOR: always
 
 jobs:
   check-windows:
+    if: github.event.sender.login != 'pre-commit-ci-lite[bot]'
     runs-on: windows-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           submodules: true
-      - uses: dtolnay/rust-toolchain@stable
-        with:
-          components: clippy
+
       - uses: Swatinem/rust-cache@v2
 
       - name: Prepare deps
@@ -28,15 +26,14 @@ jobs:
 
       - run: cargo xtask clippy --ci
 
-  check-linux-latest:
-    runs-on: ubuntu-latest
+  check-linux:
+    if: github.event.sender.login != 'pre-commit-ci-lite[bot]'
+    runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           submodules: true
-      - uses: dtolnay/rust-toolchain@stable
-        with:
-          components: clippy
+
       - uses: Swatinem/rust-cache@v2
 
       - name: Install dependencies
@@ -47,45 +44,18 @@ jobs:
       - name: Prepare deps
         env:
           RUST_BACKTRACE: 1
-        run:  cargo xtask prepare-deps --platform linux --no-nvidia
-
-      - run: cargo xtask clippy --ci
-
-  check-linux-old:
-    runs-on: ubuntu-22.04
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          submodules: true
-      - uses: dtolnay/rust-toolchain@stable
-        with:
-          components: clippy
-      - uses: Swatinem/rust-cache@v2
-
-      - name: Install dependencies
-        run: |
-          sudo apt-key adv --keyserver keyserver.ubuntu.com --recv-keys 25088A0359807596
-          echo "deb http://ppa.launchpad.net/pipewire-debian/pipewire-upstream/ubuntu $(lsb_release -cs) main" | sudo tee -a /etc/apt/sources.list.d/pipewire-upstream.list
-          sudo add-apt-repository universe
-          sudo apt-get update
-          sudo apt-get install libfuse2 build-essential pkg-config nasm libva-dev libdrm-dev libvulkan-dev libx264-dev libx265-dev cmake libasound2-dev libjack-jackd2-dev libxrandr-dev libunwind-dev libgtk-3-dev libpipewire-0.3-dev libspa-0.2-dev
-
-      - name: Prepare deps
-        env:
-          RUST_BACKTRACE: 1
-        run:  cargo xtask prepare-deps --platform linux --no-nvidia
+        run: cargo xtask prepare-deps --platform linux --no-nvidia
 
       - run: cargo xtask clippy --ci
 
   check-macos:
-    runs-on: macos-latest
+    if: github.event.sender.login != 'pre-commit-ci-lite[bot]'
+    runs-on: macos-26
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           submodules: true
-      - uses: dtolnay/rust-toolchain@stable
-        with:
-          components: clippy
+
       - uses: Swatinem/rust-cache@v2
 
       # This step currently does nothing on macos, but might in the future
@@ -93,30 +63,34 @@ jobs:
 
       - run: cargo clippy
 
-  build-android:
+  check-android:
+    if: github.event.sender.login != 'pre-commit-ci-lite[bot]'
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           submodules: true
-      - uses: dtolnay/rust-toolchain@stable
-        with:
-          targets: aarch64-linux-android
+
       - uses: Swatinem/rust-cache@v2
-      - uses: actions/setup-java@v2
+
+      - uses: actions/setup-java@v6
         with:
-          distribution: 'temurin'
-          java-version: '17'
-      - uses: android-actions/setup-android@v3
+          distribution: "temurin"
+          java-version: "17"
+
+      - uses: android-actions/setup-android@v4
         with:
-          packages: 'platforms;android-32'
+          packages: "platforms;android-32"
+
       - uses: nttld/setup-ndk@v1
         id: setup-ndk
         with:
           ndk-version: r26b
 
       - name: Install deps
-        run: cargo install cargo-apk
+        run: | 
+          cargo install cargo-apk
+          rustup target add aarch64-linux-android
 
         # Create folder without content to make the build succeed
       - run: mkdir -p deps/android_openxr/arm64-v8a
@@ -128,63 +102,50 @@ jobs:
         run: cargo xtask build-client
 
   tests:
+    if: github.event.sender.login != 'pre-commit-ci-lite[bot]'
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           submodules: true
-      - uses: dtolnay/rust-toolchain@stable
+
       - uses: Swatinem/rust-cache@v2
 
       - name: Run tests
         run: cargo test -p alvr_session
 
-  check-format:
+  check-licenses:
+    if: github.event.sender.login != 'pre-commit-ci-lite[bot]'
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
-        with:
-          components: rustfmt
-
-      - run: cargo xtask check-format
-
-  check-msrv-windows:
-    runs-on: windows-latest
-    steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           submodules: true
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
 
-      # Fix actions rust install and msrv both being stupid
-      - run: rustup update
+      - run: cargo xtask check-licenses
 
-      - name: Prepare deps
-        env:
-          RUST_BACKTRACE: 1
-        run: cargo xtask prepare-deps --platform windows
-
-      - run: cargo xtask check-msrv
-
-  check-msrv-linux:
+  autofix:
+    needs:
+      [
+        check-windows,
+        check-linux,
+        check-macos,
+        check-android,
+        tests,
+        check-licenses,
+      ]
+    # Run even if some jobs failed, so that formatting issues are still reported
+    if: ${{ !cancelled() && github.event.sender.login != 'pre-commit-ci-lite[bot]' }}
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
+
+      - run: cargo xtask format
+
+      - name: Fail if formatting fixes are needed
+        run: git diff --stat --exit-code
+
+      - uses: pre-commit-ci/lite-action@v1.2.0
+        if: ${{ always() && !contains(needs.*.result, 'failure') && !contains(needs.*.result, 'cancelled') }}
         with:
-          submodules: true
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
-
-      - name: Install dependencies
-        run: |
-          sudo apt update
-          sudo apt install build-essential pkg-config nasm libva-dev libdrm-dev libvulkan-dev libx264-dev libasound2-dev libxrandr-dev libunwind-dev libgtk-3-dev libpipewire-0.3-dev libspa-0.2-dev
-
-      - name: Prepare deps
-        env:
-          RUST_BACKTRACE: 1
-        run:  cargo xtask prepare-deps --platform linux --no-nvidia
-
-      - run: cargo xtask check-msrv
+          msg: "style: apply automatic formatting fixes"

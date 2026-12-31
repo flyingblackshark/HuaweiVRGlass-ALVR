@@ -1,6 +1,6 @@
 #pragma once
 
-#include "Settings.h"
+#include "bindings.h"
 #include <mutex>
 #include <stdint.h>
 
@@ -8,8 +8,6 @@ class IDRScheduler {
 public:
     IDRScheduler();
     ~IDRScheduler();
-
-    void OnPacketLoss();
 
     void OnStreamStart();
     void InsertIDR();

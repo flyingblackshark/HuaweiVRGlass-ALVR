@@ -1,10 +1,10 @@
-use crate::dashboard::{theme::graph_colors, ServerRequest};
+use crate::dashboard::{ServerRequest, theme::graph_colors};
 use alvr_events::{GraphStatistics, StatisticsSummary};
 use alvr_gui_common::theme;
 use eframe::{
     egui::{
-        popup, pos2, vec2, Align2, Color32, CornerRadius, FontId, Frame, Grid, Id, Painter, Rect,
-        RichText, ScrollArea, Shape, Stroke, Ui,
+        Align2, Color32, CornerRadius, FontId, Frame, Grid, Painter, Rect, RichText, ScrollArea,
+        Shape, Stroke, Ui, pos2, vec2,
     },
     emath::RectTransform,
     epaint::Pos2,
@@ -53,7 +53,10 @@ impl StatisticsTab {
                 self.draw_statistics_overview(ui, stats);
             });
         } else {
-            ui.heading("暂无统计数据。\n请启动 SteamVR 并连接设备以开始采集。");
+            ui.heading(
+                "No statistics available. 
+            Start SteamVR and connect to a device to gather statistics.",
+            );
         }
 
         None
@@ -114,12 +117,9 @@ impl StatisticsTab {
                 RectTransform::from_to(canvas_response.response.rect, canvas_response.inner) * pos;
             let history_index = (graph_pos.x as usize).clamp(0, GRAPH_HISTORY_SIZE - 1);
 
-            popup::show_tooltip(
-                ui.ctx(),
-                ui.layer_id(),
-                Id::new(format!("{title}_popup")),
-                |ui| tooltip_content(ui, &self.history[history_index]),
-            );
+            canvas_response
+                .response
+                .on_hover_ui_at_pointer(|ui| tooltip_content(ui, &self.history[history_index]));
         }
     }
 
@@ -134,11 +134,10 @@ impl StatisticsTab {
         self.draw_graph(
             ui,
             available_width,
-            "延迟",
+            "Latency",
             0.0..=(data.quantile(UPPER_QUANTILE) * 1.2) as f32 * 1000.0,
             |painter, to_screen_trans| {
-                for i in 0..GRAPH_HISTORY_SIZE {
-                    let stats = &self.history[i];
+                for (i, stats) in self.history.iter().enumerate() {
                     let mut offset = 0.0;
                     for (value, color) in &[
                         (stats.game_time_s, graph_colors::RENDER_EXTERNAL),
@@ -181,31 +180,31 @@ impl StatisticsTab {
 
                     label(
                         ui,
-                        "运动到画面延迟",
+                        "Motion to Photon Latency",
                         stats.total_pipeline_latency_s,
-                        theme::palette(ui.ctx()).foreground,
+                        theme::FG,
                     );
+                    label(ui, "ALVR Latency", transmission_total_latency_s, theme::FG);
                     label(
                         ui,
-                        "ALVR 传输延迟",
-                        transmission_total_latency_s,
-                        theme::palette(ui.ctx()).foreground,
-                    );
-                    label(
-                        ui,
-                        "客户端系统（不计入 ALVR 延迟）",
+                        "Client System (not ALVR latency)",
                         stats.vsync_queue_s,
                         RENDER_EXTERNAL_LABEL,
                     );
-                    label(ui, "客户端应用合成器", stats.client_compositor_s, RENDER);
-                    label(ui, "帧缓冲", stats.decoder_queue_s, IDLE);
-                    label(ui, "解码", stats.decoder_s, TRANSCODE);
-                    label(ui, "网络", stats.network_s, NETWORK);
-                    label(ui, "编码", stats.encoder_s, TRANSCODE);
-                    label(ui, "串流端合成器", stats.server_compositor_s, RENDER);
                     label(
                         ui,
-                        "游戏渲染（不计入 ALVR 延迟）",
+                        "Client App Compositor",
+                        stats.client_compositor_s,
+                        RENDER,
+                    );
+                    label(ui, "Frame Buffering", stats.decoder_queue_s, IDLE);
+                    label(ui, "Decode", stats.decoder_s, TRANSCODE);
+                    label(ui, "Network", stats.network_s, NETWORK);
+                    label(ui, "Encode", stats.encoder_s, TRANSCODE);
+                    label(ui, "Streamer Compositor", stats.server_compositor_s, RENDER);
+                    label(
+                        ui,
+                        "Game Render (not ALVR latency)",
                         stats.game_time_s,
                         RENDER_EXTERNAL_LABEL,
                     );
@@ -232,7 +231,7 @@ impl StatisticsTab {
         self.draw_graph(
             ui,
             available_width,
-            "帧率",
+            "Framerate",
             min as f32..=max as f32,
             |painter, to_screen_trans| {
                 let (server_fps_points, client_fps_points) = (0..GRAPH_HISTORY_SIZE)
@@ -255,15 +254,14 @@ impl StatisticsTab {
                         ui.end_row();
                     }
 
-                    label(ui, "服务端帧率", stats.server_fps, graph_colors::SERVER_FPS);
-                    label(ui, "客户端帧率", stats.client_fps, graph_colors::CLIENT_FPS);
+                    label(ui, "Server FPS", stats.server_fps, graph_colors::SERVER_FPS);
+                    label(ui, "Client FPS", stats.client_fps, graph_colors::CLIENT_FPS);
                 });
             },
         );
     }
 
     fn draw_bitrate_graph(&self, ui: &mut Ui, available_width: f32) {
-        let foreground = theme::palette(ui.ctx()).foreground;
         let mut data = statistics::Data::new(
             self.history
                 .iter()
@@ -274,7 +272,7 @@ impl StatisticsTab {
         self.draw_graph(
             ui,
             available_width,
-            "码率与吞吐量",
+            "Bitrate and Throughput",
             0.0..=(data.quantile(UPPER_QUANTILE) * 1.2) as f32 / 1e6,
             |painter, to_screen_trans| {
                 let mut scaled_calculated = Vec::with_capacity(GRAPH_HISTORY_SIZE);
@@ -286,8 +284,8 @@ impl StatisticsTab {
                 let mut requested_bitrate = Vec::with_capacity(GRAPH_HISTORY_SIZE);
                 let mut recorded_throughput = Vec::with_capacity(GRAPH_HISTORY_SIZE);
                 let mut recorded_bitrate = Vec::with_capacity(GRAPH_HISTORY_SIZE);
-                for i in 0..GRAPH_HISTORY_SIZE {
-                    let d = &self.history[i].bitrate_directives;
+                for (i, stats) in self.history.iter().enumerate() {
+                    let d = &stats.bitrate_directives;
 
                     if let Some(value) = d.scaled_calculated_throughput_bps {
                         scaled_calculated.push(to_screen_trans * pos2(i as f32, value / 1e6))
@@ -309,11 +307,10 @@ impl StatisticsTab {
                     }
                     requested_bitrate
                         .push(to_screen_trans * pos2(i as f32, d.requested_bitrate_bps / 1e6));
-                    recorded_throughput.push(
-                        to_screen_trans * pos2(i as f32, self.history[i].throughput_bps / 1e6),
-                    );
+                    recorded_throughput
+                        .push(to_screen_trans * pos2(i as f32, stats.throughput_bps / 1e6));
                     recorded_bitrate
-                        .push(to_screen_trans * pos2(i as f32, self.history[i].bitrate_bps / 1e6));
+                        .push(to_screen_trans * pos2(i as f32, stats.bitrate_bps / 1e6));
                 }
 
                 draw_lines(
@@ -352,7 +349,7 @@ impl StatisticsTab {
                     recorded_throughput,
                     graph_colors::RECORDED_THROUGHPUT,
                 );
-                draw_lines(painter, recorded_bitrate, foreground);
+                draw_lines(painter, recorded_bitrate, theme::FG);
             },
             |ui, stats| {
                 Grid::new("bitrate_tooltip").num_columns(2).show(ui, |ui| {
@@ -373,62 +370,62 @@ impl StatisticsTab {
 
                     maybe_label(
                         ui,
-                        "初始计算吞吐量",
+                        "Initial calculated throughput",
                         td.scaled_calculated_throughput_bps,
                         graph_colors::INITIAL_CALCULATED_THROUGHPUT,
                     );
                     maybe_label(
                         ui,
-                        "编码延迟限制器",
+                        "Encoder latency limiter",
                         td.encoder_latency_limiter_bps,
                         graph_colors::ENCODER_DECODER_LATENCY_LIMITER,
                     );
                     maybe_label(
                         ui,
-                        "网络延迟限制器",
+                        "Network latency limiter",
                         td.network_latency_limiter_bps,
                         graph_colors::NETWORK_LATENCY_LIMITER,
                     );
                     maybe_label(
                         ui,
-                        "解码延迟限制器",
+                        "Decoder latency limiter",
                         td.decoder_latency_limiter_bps
                             .filter(|l| *l < stats.throughput_bps),
                         graph_colors::ENCODER_DECODER_LATENCY_LIMITER,
                     );
                     maybe_label(
                         ui,
-                        "手动最大吞吐量",
+                        "Manual max throughput",
                         td.manual_max_throughput_bps,
                         graph_colors::MIN_MAX_LATENCY_THROUGHPUT,
                     );
                     maybe_label(
                         ui,
-                        "手动最小吞吐量",
+                        "Manual min throughput",
                         td.manual_min_throughput_bps,
                         graph_colors::MIN_MAX_LATENCY_THROUGHPUT,
                     );
                     maybe_label(
                         ui,
-                        "请求码率",
+                        "Requested bitrate",
                         Some(td.requested_bitrate_bps),
                         graph_colors::REQUESTED_BITRATE,
                     );
                     maybe_label(
                         ui,
-                        "实际吞吐量",
+                        "Recorded throughput",
                         Some(stats.throughput_bps),
                         graph_colors::RECORDED_THROUGHPUT,
                     );
                     maybe_label(
                         ui,
-                        "实际码率",
+                        "Recorded bitrate",
                         Some(stats.bitrate_bps),
                         graph_colors::RECORDED_BITRATE,
                     );
                 });
 
-                ui.small("说明：吞吐量为峰值码率，即 数据包大小/网络延迟。");
+                ui.small("Note: throughput is the peak bitrate, packet_size/network_latency.");
             },
         )
     }
@@ -437,50 +434,44 @@ impl StatisticsTab {
         ui.add_space(10.0);
 
         ui.columns(2, |ui| {
-            ui[0].label("数据包总数：");
+            ui[0].label("Total packets:");
             ui[1].label(format!(
-                "{} 个（{} 个/秒）",
+                "{} packets ({} packets/s)",
                 statistics.video_packets_total, statistics.video_packets_per_sec
             ));
 
-            ui[0].label("发送总量：");
+            ui[0].label("Total sent:");
             ui[1].label(format!("{} MB", statistics.video_mbytes_total));
 
-            ui[0].label("码率：");
+            ui[0].label("Bitrate:");
             ui[1].label(format!("{:.1} Mbps", statistics.video_mbits_per_sec));
 
-            ui[0].label("总延迟：");
+            ui[0].label("Total latency:");
             ui[1].label(format!("{:.0} ms", statistics.total_latency_ms));
 
-            ui[0].label("编码延迟：");
+            ui[0].label("Encoder latency:");
             ui[1].label(format!("{:.2} ms", statistics.encode_latency_ms));
 
-            ui[0].label("传输延迟：");
+            ui[0].label("Transport latency:");
             ui[1].label(format!("{:.2} ms", statistics.network_latency_ms));
 
-            ui[0].label("解码延迟：");
+            ui[0].label("Decoder latency:");
             ui[1].label(format!("{:.2} ms", statistics.decode_latency_ms));
 
-            ui[0].label("丢包总数：");
-            ui[1].label(format!(
-                "{} 个（{} 个/秒）",
-                statistics.packets_lost_total, statistics.packets_lost_per_sec
-            ));
-
-            ui[0].label("客户端帧率：");
+            ui[0].label("Client FPS:");
             ui[1].label(format!("{} FPS", statistics.client_fps));
 
-            ui[0].label("串流端帧率：");
+            ui[0].label("Streamer FPS:");
             ui[1].label(format!("{} FPS", statistics.server_fps));
 
-            ui[0].label("头显电量：");
+            ui[0].label("Headset battery");
             ui[1].label(format!(
                 "{}% ({})",
                 statistics.battery_hmd,
                 if statistics.hmd_plugged {
-                    "充电中"
+                    "plugged"
                 } else {
-                    "未充电"
+                    "unplugged"
                 }
             ));
         });

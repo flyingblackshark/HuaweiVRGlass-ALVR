@@ -1,15 +1,12 @@
-use super::{reset, NestingInfo, SettingControl, INDENTATION_STEP};
-use crate::{
-    dashboard::components::{
-        collapsible,
-        up_down::{self, UpDownResult},
-    },
-    icons,
+use super::{INDENTATION_STEP, NestingInfo, SettingControl, reset};
+use crate::dashboard::components::{
+    collapsible,
+    up_down::{self, UpDownResult},
 };
 use alvr_packets::PathValuePair;
 use alvr_session::settings_schema::SchemaNode;
 use eframe::{
-    egui::{Button, Layout, Ui},
+    egui::{Layout, Ui},
     emath::Align,
 };
 use serde_json as json;
@@ -60,7 +57,7 @@ impl Control {
                     &mut request,
                 );
 
-                if reset::reset_button(ui, true, "默认列表").clicked() {
+                if reset::reset_button(ui, true, "default list").clicked() {
                     request = get_content_request(&self.nesting_info, self.default.clone())
                 }
 
@@ -93,10 +90,7 @@ impl Control {
                     .horizontal(|ui| {
                         ui.add_space(INDENTATION_STEP * self.nesting_info.indentation_level as f32);
 
-                        let delete_element = ui
-                            .add(Button::new(icons::symbol_auto(icons::DELETE, 17.0)))
-                            .on_hover_text("删除此项")
-                            .clicked();
+                        let delete_element = ui.button("❌").clicked();
 
                         let up_down_result = up_down::up_down_buttons(ui, idx, self.controls.len());
 
@@ -132,7 +126,7 @@ impl Control {
             }
 
             ui.label(" ");
-            if ui.button("添加元素").clicked() {
+            if ui.button("Add element").clicked() {
                 let mut session_content =
                     session_fragment["content"].as_array_mut().unwrap().clone();
                 session_content.push(session_fragment["element"].clone());

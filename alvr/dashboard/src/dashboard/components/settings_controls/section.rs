@@ -1,11 +1,10 @@
-use super::{collapsible, notice, NestingInfo, SettingControl, INDENTATION_STEP};
-use crate::icons;
+use super::{INDENTATION_STEP, NestingInfo, SettingControl, collapsible, notice};
 use alvr_gui_common::{
+    DisplayString,
     theme::{
-        self,
+        OK_GREEN,
         log_colors::{INFO_LIGHT, WARNING_LIGHT},
     },
-    DisplayString,
 };
 use alvr_packets::PathValuePair;
 use alvr_session::settings_schema::{SchemaEntry, SchemaNode};
@@ -41,14 +40,8 @@ impl Control {
             .map(|entry| {
                 let id = entry.name;
                 let display = super::get_display_name(&id, &entry.strings);
-                let help = entry
-                    .strings
-                    .get("help")
-                    .map(|text| crate::localization::schema_help(text));
-                let notice = entry
-                    .strings
-                    .get("notice")
-                    .map(|text| crate::localization::ui_text(text));
+                let help = entry.strings.get("help").cloned();
+                let notice = entry.strings.get("notice").cloned();
                 let hidden = entry.flags.contains("hidden");
                 let steamvr_restart_flag = entry.flags.contains("steamvr-restart");
                 let real_time_flag = entry.flags.contains("real-time");
@@ -118,46 +111,24 @@ impl Control {
                     ui.add_space(INDENTATION_STEP * self.nesting_info.indentation_level as f32);
                     let label_res = ui.label(&entry.id.display);
                     if cfg!(debug_assertions) {
-                        label_res.on_hover_text(&*entry.id);
+                        label_res.on_hover_text_at_pointer(&*entry.id);
                     }
 
                     if let Some(string) = &entry.help {
-                        if ui
-                            .label(icons::symbol(icons::HELP, 17.0, INFO_LIGHT))
-                            .hovered()
-                        {
-                            alvr_gui_common::tooltip(
-                                ui,
-                                &format!("{}_help_tooltip", entry.id.display),
-                                string,
+                        ui.colored_label(INFO_LIGHT, "❓")
+                            .on_hover_text_at_pointer(string);
+                    }
+                    if entry.steamvr_restart_flag {
+                        ui.colored_label(WARNING_LIGHT, "⚠")
+                            .on_hover_text_at_pointer(
+                                "Changing this setting will make SteamVR restart!\n\
+                                Please save your in-game progress first",
                             );
-                        }
                     }
-                    if entry.steamvr_restart_flag
-                        && ui
-                            .label(icons::symbol(icons::WARNING, 17.0, WARNING_LIGHT))
-                            .hovered()
-                    {
-                        alvr_gui_common::tooltip(
-                            ui,
-                            "steamvr_restart_tooltip",
-                            &format!("更改此设置将使 SteamVR 重启！\n{}", "请先保存游戏进度"),
-                        );
-                    }
-
-                    if entry.real_time_flag
-                        && ui
-                            .label(icons::symbol(
-                                icons::RADIO_BUTTON_CHECKED,
-                                15.0,
-                                theme::palette(ui.ctx()).ok,
-                            ))
-                            .hovered()
-                    {
-                        alvr_gui_common::tooltip(
-                            ui,
-                            "real_time_tooltip",
-                            "此设置可在串流期间实时更改！",
+                    if entry.real_time_flag {
+                        // The emoji is blue but it will be green in the UI
+                        ui.colored_label(OK_GREEN, "🔵").on_hover_text_at_pointer(
+                            "This setting can be changed in real-time during streaming!",
                         );
                     }
                 });

@@ -1,11 +1,11 @@
 use crate::dashboard::ServerRequest;
 use alvr_common::ConnectionState;
 use alvr_gui_common::theme::{self, log_colors};
-use alvr_packets::ClientListAction;
+use alvr_packets::ClientConnectionsAction;
 use alvr_session::{ClientConnectionConfig, SessionConfig};
 use alvr_sockets::WIRED_CLIENT_HOSTNAME;
 use eframe::{
-    egui::{self, Grid, Layout, ProgressBar, RichText, TextEdit, Ui, Window},
+    egui::{self, Frame, Grid, Layout, ProgressBar, RichText, TextEdit, Ui, Window},
     emath::{Align, Align2},
     epaint::Color32,
 };
@@ -57,17 +57,18 @@ impl DevicesTab {
         }
 
         if !connected_to_server {
-            theme::card_frame(ui.ctx())
+            Frame::group(ui.style())
+                .inner_margin(theme::FRAME_PADDING)
                 .fill(log_colors::WARNING_LIGHT)
                 .show(ui, |ui| {
                     Grid::new(0).num_columns(2).show(ui, |ui| {
                         ui.horizontal(|ui| {
-                            ui.add_space(10.0);
+                            ui.add_space(theme::FRAME_TEXT_SPACING);
                             ui.heading(
-                                RichText::new(format!(
-                                    "ALVR 需要 SteamVR 正在运行！{}",
-                                    "设备暂时无法被发现或连接"
-                                ))
+                                RichText::new(
+                                    "ALVR requires running SteamVR! \
+                                    Devices will not be discovered or connected.",
+                                )
                                 .color(Color32::BLACK)
                                 .size(16.0),
                             );
@@ -75,7 +76,7 @@ impl DevicesTab {
 
                         #[cfg(not(target_arch = "wasm32"))]
                         ui.with_layout(Layout::right_to_left(eframe::emath::Align::Center), |ui| {
-                            if ui.button("启动 SteamVR").clicked() {
+                            if ui.button("Launch SteamVR").clicked() {
                                 crate::steamvr_launcher::LAUNCHER.lock().launch_steamvr();
                             }
                         });
@@ -84,44 +85,45 @@ impl DevicesTab {
         }
 
         ui.vertical_centered_justified(|ui| {
-            if let Some(clients) = &mut self.trusted_devices {
-                let wired_client = clients
-                    .iter()
-                    .find(|(hostname, _)| hostname == WIRED_CLIENT_HOSTNAME);
-                if let Some(request) =
-                    wired_client_section(ui, wired_client, self.adb_download_progress)
-                {
-                    requests.push(request);
-                }
-            }
-
-            ui.add_space(10.0);
-
-            if let Some(clients) = &self.new_devices {
-                if let Some(request) = new_clients_section(ui, clients) {
-                    requests.push(request);
-                }
-            }
-
-            ui.add_space(10.0);
-
-            if let Some(clients) = &mut self.trusted_devices {
-                let wireless_clients: Vec<&(String, ClientConnectionConfig)> = clients
-                    .iter()
-                    .filter(|(hostname, _)| hostname != WIRED_CLIENT_HOSTNAME)
-                    .collect();
-                if let Some(request) = trusted_clients_section(
+            if let Some(clients) = &mut self.trusted_devices
+                && let Some(request) = wired_client_section(
                     ui,
-                    wireless_clients.as_slice(),
+                    clients
+                        .iter()
+                        .find(|(hostname, _)| hostname == WIRED_CLIENT_HOSTNAME),
+                    self.adb_download_progress,
+                )
+            {
+                requests.push(request);
+            }
+
+            ui.add_space(theme::FRAME_PADDING);
+
+            if let Some(clients) = &self.new_devices
+                && let Some(request) = new_clients_section(ui, clients)
+            {
+                requests.push(request);
+            }
+
+            ui.add_space(theme::FRAME_PADDING);
+
+            if let Some(clients) = &mut self.trusted_devices
+                && let Some(request) = trusted_clients_section(
+                    ui,
+                    clients
+                        .iter()
+                        .filter(|(hostname, _)| hostname != WIRED_CLIENT_HOSTNAME)
+                        .collect::<Vec<_>>()
+                        .as_slice(),
                     &mut self.edit_popup_state,
-                ) {
-                    requests.push(request);
-                }
+                )
+            {
+                requests.push(request);
             }
         });
 
         if let Some(mut state) = self.edit_popup_state.take() {
-            Window::new("编辑连接")
+            Window::new("Edit connection")
                 .anchor(Align2::CENTER_CENTER, (0.0, 0.0))
                 .resizable(false)
                 .collapsible(false)
@@ -131,7 +133,7 @@ impl DevicesTab {
                     ui.columns(2, |ui| {
                         ui[0].horizontal(|ui| {
                             ui.add_space(5.0);
-                            ui.label("主机名：");
+                            ui.label("Hostname:");
                         });
                         ui[1].add_enabled(
                             state.new_devices,
@@ -140,29 +142,29 @@ impl DevicesTab {
 
                         ui[0].horizontal(|ui| {
                             ui.add_space(5.0);
-                            ui.label("IP 地址：");
+                            ui.label("IP Addresses:");
                         });
                         for address in &mut state.ips {
                             ui[1].text_edit_singleline(address);
                         }
-                        if ui[1].button("新增").clicked() {
+                        if ui[1].button("Add new").clicked() {
                             state.ips.push("192.168.X.X".into());
                         }
                     });
 
                     ui.columns(2, |ui| {
-                        if ui[0].button("取消").clicked() {
+                        if ui[0].button("Cancel").clicked() {
                             return;
                         }
 
-                        if ui[1].button("保存").clicked() {
+                        if ui[1].button("Save").clicked() {
                             let manual_ips =
                                 state.ips.iter().filter_map(|s| s.parse().ok()).collect();
 
                             if state.new_devices {
                                 requests.push(ServerRequest::UpdateClientList {
                                     hostname: state.hostname,
-                                    action: ClientListAction::AddIfMissing {
+                                    action: ClientConnectionsAction::AddIfMissing {
                                         trusted: true,
                                         manual_ips,
                                     },
@@ -170,7 +172,7 @@ impl DevicesTab {
                             } else {
                                 requests.push(ServerRequest::UpdateClientList {
                                     hostname: state.hostname,
-                                    action: ClientListAction::SetManualIps(manual_ips),
+                                    action: ClientConnectionsAction::SetManualIps(manual_ips),
                                 });
                             }
                         } else {
@@ -191,54 +193,63 @@ fn wired_client_section(
 ) -> Option<ServerRequest> {
     let mut request = None;
 
-    theme::card_frame(ui.ctx())
-        .fill(theme::palette(ui.ctx()).surface)
-        .inner_margin(egui::vec2(15.0, 12.0))
+    Frame::group(ui.style())
+        .fill(theme::SECTION_BG)
+        .inner_margin(egui::vec2(
+            theme::FRAME_PADDING + theme::FRAME_TEXT_SPACING,
+            theme::FRAME_PADDING,
+        ))
         .show(ui, |ui| {
-            Grid::new("wired-client")
-                .num_columns(2)
-                .spacing(egui::vec2(8.0, 8.0))
-                .show(ui, |ui| {
-                    ui.heading("有线连接");
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        let mut wired = maybe_client.is_some();
-                        if alvr_gui_common::switch(ui, &mut wired).changed() {
-                            if wired {
-                                request = Some(ServerRequest::UpdateClientList {
-                                    hostname: WIRED_CLIENT_HOSTNAME.to_owned(),
-                                    action: ClientListAction::AddIfMissing {
-                                        trusted: true,
-                                        manual_ips: Vec::new(),
-                                    },
-                                });
-                            } else {
-                                request = Some(ServerRequest::UpdateClientList {
-                                    hostname: WIRED_CLIENT_HOSTNAME.to_owned(),
-                                    action: ClientListAction::RemoveEntry,
-                                });
+            ui.horizontal(|ui| {
+                Grid::new("wired-client")
+                    .num_columns(2)
+                    .spacing(egui::vec2(8.0, 8.0))
+                    .show(ui, |ui| {
+                        ui.heading("Wired Connection");
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            let mut wired = maybe_client.is_some();
+
+                            if alvr_gui_common::switch(ui, &mut wired).changed() {
+                                if wired {
+                                    request = Some(ServerRequest::UpdateClientList {
+                                        hostname: WIRED_CLIENT_HOSTNAME.to_owned(),
+                                        action: ClientConnectionsAction::AddIfMissing {
+                                            trusted: true,
+                                            manual_ips: Vec::new(),
+                                        },
+                                    });
+                                } else {
+                                    request = Some(ServerRequest::UpdateClientList {
+                                        hostname: WIRED_CLIENT_HOSTNAME.to_owned(),
+                                        action: ClientConnectionsAction::RemoveEntry,
+                                    });
+                                }
                             }
+                            ui.horizontal(|ui| {
+                                ui.add_space(theme::FRAME_TEXT_SPACING);
+                            });
+                        });
+                        ui.end_row();
+
+                        if let Some(progress) = adb_download_progress.filter(|p| *p < 1.0) {
+                            ui.horizontal(|ui| {
+                                ui.label("ADB download progress");
+                            });
+                            ui.horizontal(|ui| {
+                                ui.add(ProgressBar::new(progress).animate(true).show_percentage());
+                            });
+                            ui.end_row();
+                        } else if let Some((_, data)) = maybe_client {
+                            ui.horizontal(|ui| {
+                                ui.label(&data.display_name);
+                            });
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                connection_label(ui, &data.connection_state);
+                            });
+                            ui.end_row();
                         }
                     });
-                    ui.end_row();
-
-                    if let Some(progress) = adb_download_progress.filter(|p| *p < 1.0) {
-                        ui.horizontal(|ui| {
-                            ui.label("ADB 下载进度");
-                        });
-                        ui.horizontal(|ui| {
-                            ui.add(ProgressBar::new(progress).animate(true).show_percentage());
-                        });
-                        ui.end_row();
-                    } else if let Some((_, data)) = maybe_client {
-                        ui.horizontal(|ui| {
-                            ui.label(&data.display_name);
-                        });
-                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            connection_label(ui, &data.connection_state);
-                        });
-                        ui.end_row();
-                    }
-                });
+            });
         });
 
     request
@@ -250,27 +261,22 @@ fn new_clients_section(
 ) -> Option<ServerRequest> {
     let mut request = None;
 
-    theme::card_frame(ui.ctx())
-        .fill(theme::palette(ui.ctx()).surface)
+    Frame::group(ui.style())
+        .inner_margin(theme::FRAME_PADDING)
+        .fill(theme::SECTION_BG)
         .show(ui, |ui| {
             ui.vertical_centered_justified(|ui| {
-                ui.add_space(5.0);
                 ui.horizontal(|ui| {
-                    ui.add_space(10.0);
-                    ui.heading("新发现的无线设备");
+                    ui.add_space(theme::FRAME_TEXT_SPACING);
+                    ui.heading("New Wireless Devices");
 
                     // Extend to the right
                     ui.with_layout(Layout::right_to_left(Align::Center), |_| ());
                 });
-
-                if clients.is_empty() {
-                    // for some reson any positive value adds too much space
-                    ui.add_space(-10.0);
-                }
             });
             for (hostname, _) in clients {
-                theme::card_frame(ui.ctx())
-                    .fill(theme::palette(ui.ctx()).inset_surface)
+                Frame::group(ui.style())
+                    .fill(theme::DARKER_BG)
                     .inner_margin(egui::vec2(15.0, 12.0))
                     .show(ui, |ui| {
                         Grid::new(format!("{hostname}-new-clients"))
@@ -281,10 +287,10 @@ fn new_clients_section(
                                     ui.label(hostname);
                                 });
                                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                    if ui.button("信任").clicked() {
+                                    if ui.button("Trust").clicked() {
                                         request = Some(ServerRequest::UpdateClientList {
                                             hostname: hostname.clone(),
-                                            action: ClientListAction::Trust,
+                                            action: ClientConnectionsAction::Trust,
                                         });
                                     };
                                 });
@@ -304,17 +310,18 @@ fn trusted_clients_section(
 ) -> Option<ServerRequest> {
     let mut request = None;
 
-    theme::card_frame(ui.ctx())
-        .fill(theme::palette(ui.ctx()).surface)
+    Frame::group(ui.style())
+        .fill(theme::SECTION_BG)
+        .inner_margin(theme::FRAME_PADDING)
         .show(ui, |ui| {
             Grid::new(0).num_columns(2).show(ui, |ui| {
                 ui.horizontal(|ui| {
-                    ui.add_space(10.0);
-                    ui.heading("已信任的无线设备");
+                    ui.add_space(theme::FRAME_TEXT_SPACING);
+                    ui.heading("Trusted Wireless Devices");
                 });
 
                 ui.with_layout(Layout::right_to_left(eframe::emath::Align::Center), |ui| {
-                    if ui.button("手动添加设备").clicked() {
+                    if ui.button("Add device manually").clicked() {
                         *edit_popup_state = Some(EditPopupState {
                             hostname: "XXXX.client.local.".into(),
                             new_devices: true,
@@ -325,8 +332,8 @@ fn trusted_clients_section(
             });
 
             for (hostname, data) in clients {
-                theme::card_frame(ui.ctx())
-                    .fill(theme::palette(ui.ctx()).inset_surface)
+                Frame::group(ui.style())
+                    .fill(theme::DARKER_BG)
                     .inner_margin(egui::vec2(15.0, 12.0))
                     .show(ui, |ui| {
                         Grid::new(format!("{hostname}-clients"))
@@ -345,16 +352,16 @@ fn trusted_clients_section(
                                 ui.label(format!(
                                     "{hostname}: {}",
                                     data.current_ip
-                                        .map_or_else(|| "未知 IP".into(), |ip| ip.to_string()),
+                                        .map_or_else(|| "Unknown IP".into(), |ip| ip.to_string()),
                                 ));
                                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                    if ui.button("移除").clicked() {
+                                    if ui.button("Remove").clicked() {
                                         request = Some(ServerRequest::UpdateClientList {
                                             hostname: hostname.clone(),
-                                            action: ClientListAction::RemoveEntry,
+                                            action: ClientConnectionsAction::RemoveEntry,
                                         });
                                     }
-                                    if ui.button("编辑").clicked() {
+                                    if ui.button("Edit").clicked() {
                                         *edit_popup_state = Some(EditPopupState {
                                             new_devices: false,
                                             hostname: hostname.to_owned(),
@@ -376,10 +383,12 @@ fn trusted_clients_section(
 
 fn connection_label(ui: &mut Ui, connection_state: &ConnectionState) {
     match connection_state {
-        ConnectionState::Disconnected => ui.colored_label(Color32::GRAY, "未连接"),
-        ConnectionState::Connecting => ui.colored_label(log_colors::WARNING_LIGHT, "连接中"),
-        ConnectionState::Connected => ui.colored_label(theme::palette(ui.ctx()).ok, "已连接"),
-        ConnectionState::Streaming => ui.colored_label(theme::palette(ui.ctx()).ok, "串流中"),
-        ConnectionState::Disconnecting => ui.colored_label(log_colors::WARNING_LIGHT, "正在断开"),
+        ConnectionState::Disconnected => ui.colored_label(Color32::GRAY, "Disconnected"),
+        ConnectionState::Connecting => ui.colored_label(log_colors::WARNING_LIGHT, "Connecting"),
+        ConnectionState::Connected => ui.colored_label(theme::OK_GREEN, "Connected"),
+        ConnectionState::Streaming => ui.colored_label(theme::OK_GREEN, "Streaming"),
+        ConnectionState::Disconnecting => {
+            ui.colored_label(log_colors::WARNING_LIGHT, "Disconnecting")
+        }
     };
 }

@@ -1,5 +1,4 @@
-use crate::icons;
-use alvr_packets::{FirewallRulesAction, ServerRequest};
+use crate::dashboard::ServerRequest;
 use eframe::{
     egui::{Button, Label, Layout, RichText, Ui},
     emath::Align,
@@ -73,16 +72,12 @@ impl SetupWizard {
             ui.add_space(60.0);
             ui.vertical(|ui| {
                 ui.add_space(30.0);
-                ui.heading(RichText::new("欢迎使用 ALVR 华为专版").size(30.0));
+                ui.heading(RichText::new("Welcome to ALVR").size(30.0));
                 ui.add_space(5.0);
             });
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 ui.add_space(15.0);
-                if ui
-                    .add(Button::new(icons::symbol_auto(icons::CLOSE, 19.0)))
-                    .on_hover_text("关闭设置向导")
-                    .clicked()
-                {
+                if ui.button("❌").clicked() {
                     request = Some(SetupWizardRequest::Close { finished: false });
                 }
             })
@@ -91,16 +86,16 @@ impl SetupWizard {
         match &self.page {
             Page::Welcome => page_content(
                 ui,
-                "此向导将帮助你完成 ALVR 的基础设置。",
+                "This setup wizard will help you setup ALVR.",
                 "",
                 |_| (),
             ),
             Page::ResetSettings => page_content(
                 ui,
-                "重置设置",
-                "更新 ALVR 后建议重置一次设置。",
+                "Reset settings",
+                "It is recommended to reset your settings everytime you update ALVR.",
                 |ui| {
-                    if ui.button("重置设置").clicked() {
+                    if ui.button("Reset settings").clicked() {
                         request = Some(SetupWizardRequest::ServerRequest(
                             ServerRequest::UpdateSession(Box::default()),
                         ));
@@ -109,24 +104,25 @@ impl SetupWizard {
             ),
             Page::HardwareRequirements => page_content(
                 ui,
-                "硬件要求",
-                "ALVR 需要较新的独立显卡，低端 Intel 集成显卡可能无法使用。\n请确认系统至少有一个音频输出设备。",
+                "Hardware requirements",
+                r"ALVR requires a dedicated and recent graphics card. Low-end Intel integrated graphics may fail to work.
+Make sure you have at least one output audio device.",
                 |_| (),
             ),
             Page::SoftwareRequirements => page_content(
                 ui,
-                "软件要求",
+                "Software requirements",
                 if cfg!(windows) {
-                    "要在 Windows 上传输头显麦克风声音，需要安装 Virtual Audio Cable、VB-Cable 或 Voicemeeter。"
+                    r"To stream the headset microphone on Windows you need to install Virtual Audio Cable, VB-Cable, Voicemeeter"
                 } else if cfg!(target_os = "linux") {
-                    "需要 PipeWire 0.3.49 或更高版本才能串流音频并使用麦克风。"
+                    r"You need the PipeWire (0.3.49+ version) audio system to be able to stream audio and use microphone."
                 } else {
-                    "不支持的操作系统"
+                    r"Unsupported OS"
                 },
                 #[allow(unused_variables)]
                 |ui| {
                     #[cfg(windows)]
-                    if ui.button("下载 Virtual Audio Cable（精简版）").clicked() {
+                    if ui.button("Download Virtual Audio Cable (Lite)").clicked() {
                         ui.ctx().open_url(eframe::egui::OpenUrl::same_tab(
                             "https://software.muzychenko.net/freeware/vac470lite.zip",
                         ));
@@ -135,26 +131,27 @@ impl SetupWizard {
             ),
             Page::Firewall => page_content(
                 ui,
-                "防火墙",
-                "与头显通信需要配置防火墙规则。\n此操作需要管理员权限！",
+                "Firewall",
+                r"To communicate with the headset, some firewall rules need to be set.
+This requires administrator rights!",
                 |ui| {
-                    if ui.button("添加防火墙规则").clicked() {
+                    if ui.button("Add firewall rules").clicked() {
                         request = Some(SetupWizardRequest::ServerRequest(
-                            ServerRequest::FirewallRules(FirewallRulesAction::Add),
+                            ServerRequest::AddFirewallRules,
                         ));
                     }
                 },
             ),
             Page::Recommendations => page_content(
                 ui,
-                "建议",
-                "ALVR 支持多种 PC 硬件和头显，但默认设置不一定适合所有设备。若体验不理想，请尝试调整分辨率、码率、编码器等选项。",
+                "Recommendations",
+                r"ALVR supports multiple types of PC hardware and headsets but not all might work correctly with default settings. Please try tweaking different settings like resolution, bitrate, encoder and others if your ALVR experience is not optimal.",
                 |_| (),
             ),
             Page::Finished => page_content(
                 ui,
-                "完成",
-                "以后可随时从左侧“安装”页重新运行此设置向导。",
+                "Finished",
+                r#"You can always restart this setup wizard from the "Installation" tab on the left."#,
                 |_| (),
             ),
         };
@@ -164,14 +161,14 @@ impl SetupWizard {
             ui.horizontal(|ui| {
                 ui.add_space(15.0);
                 if self.page == Page::Finished {
-                    if ui.button("完成").clicked() {
+                    if ui.button("Finish").clicked() {
                         request = Some(SetupWizardRequest::Close { finished: true });
                     }
-                } else if ui.button("下一步").clicked() {
+                } else if ui.button("Next").clicked() {
                     self.page = index_to_page(self.page as usize + 1);
                 }
                 if ui
-                    .add_visible(self.page != Page::Welcome, Button::new("上一步"))
+                    .add_visible(self.page != Page::Welcome, Button::new("Back"))
                     .clicked()
                 {
                     self.page = index_to_page(self.page as usize - 1);

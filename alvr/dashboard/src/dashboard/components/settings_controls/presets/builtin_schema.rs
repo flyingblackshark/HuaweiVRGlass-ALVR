@@ -31,7 +31,7 @@ fn bool_modifier(target_path: &str, value: bool) -> PresetModifier {
 
 pub fn resolution_schema() -> PresetSchemaNode {
     PresetSchemaNode::HigherOrderChoice(HigherOrderChoiceSchema {
-        name: "resolution".into(),
+        name: "Resolution".into(),
         strings: [(
             "help".into(),
             "Choosing too high resolution (commonly 'High (width: 5184)') may result in high latency or black screen.".into(),
@@ -88,7 +88,7 @@ pub fn resolution_schema() -> PresetSchemaNode {
 
 pub fn framerate_schema() -> PresetSchemaNode {
     PresetSchemaNode::HigherOrderChoice(HigherOrderChoiceSchema {
-        name: "preferred_framerate".into(),
+        name: "Preferred framerate".into(),
         strings: HashMap::new(),
         flags: ["steamvr-restart".into()].into_iter().collect(),
         options: [60, 72, 80, 90, 120]
@@ -111,12 +111,16 @@ pub fn framerate_schema() -> PresetSchemaNode {
 
 pub fn codec_preset_schema() -> PresetSchemaNode {
     PresetSchemaNode::HigherOrderChoice(HigherOrderChoiceSchema {
-        name: "codec_preset".into(),
-        strings: [(
-            "help".into(),
-            "AV1 is only supported on newer gpus (AMD RX 7xxx+ , NVIDIA RTX 30xx+, Intel ARC)!"
+        name: "Codec preset".into(),
+        strings: [
+            (
+            "notice".into(),
+            "AV1 encoding is only supported on RDNA3, Ada Lovelace, Intel ARC or newer GPUs (AMD RX 7xxx+ , NVIDIA RTX 40xx+, Intel ARC)
+and on headsets that have XR2 Gen 2 onboard (Quest 3, Pico 4 Ultra).\n
+H264 encoding is currently NOT supported on Intel ARC GPUs on Windows."
                 .into(),
-        )]
+            ),
+        ]
         .into_iter()
         .collect(),
         flags: ["steamvr-restart".into()].into_iter().collect(),
@@ -140,7 +144,7 @@ pub fn codec_preset_schema() -> PresetSchemaNode {
 
 pub fn encoder_preset_schema() -> PresetSchemaNode {
     PresetSchemaNode::HigherOrderChoice(HigherOrderChoiceSchema {
-        name: "encoder_preset".into(),
+        name: "Encoder preset".into(),
         strings: [(
             "help".into(),
             "Selecting a quality too high may result in stuttering or still image!".into(),
@@ -179,7 +183,7 @@ pub fn encoder_preset_schema() -> PresetSchemaNode {
 pub fn foveation_preset_schema() -> PresetSchemaNode {
     const PREFIX: &str = "session_settings.video.foveated_encoding";
     PresetSchemaNode::HigherOrderChoice(HigherOrderChoiceSchema {
-        name: "foveation_preset".into(),
+        name: "Foveation preset".into(),
         strings: [(
             "help".into(),
             "Foveation affects pixelation on the edges of \
@@ -192,38 +196,41 @@ shutterring and high encode/decode latency!"
         .collect(),
         flags: ["steamvr-restart".into()].into_iter().collect(),
         options: [
-            ("Light", 0.80, 0.80, 8.0, 8.0),
-            ("Medium", 0.66, 0.60, 6.0, 6.0),
-            ("High", 0.45, 0.40, 4.0, 5.0),
+            ("Light", [0.80, 0.80], [8.0, 8.0]),
+            ("Medium", [0.66, 0.60], [6.0, 6.0]),
+            ("High", [0.45, 0.40], [4.0, 5.0]),
         ]
         .into_iter()
-        .map(
-            |(key, val_size_x, val_size_y, val_edge_x, val_edge_y)| HigherOrderChoiceOption {
+        .map(|(key, center_size, edge_ratio)| {
+            let [center_size_x, center_size_y] = center_size;
+            let [edge_ratio_x, edge_ratio_y] = edge_ratio;
+
+            HigherOrderChoiceOption {
                 display_name: key.into(),
                 modifiers: [
                     bool_modifier(&format!("{PREFIX}.enabled"), true),
                     num_modifier(
-                        &format!("{PREFIX}.content.center_size_x"),
-                        &val_size_x.to_string(),
+                        &format!("{PREFIX}.content.center_size.content[0]"),
+                        &center_size_x.to_string(),
                     ),
                     num_modifier(
-                        &format!("{PREFIX}.content.center_size_y"),
-                        &val_size_y.to_string(),
+                        &format!("{PREFIX}.content.center_size.content[1]"),
+                        &center_size_y.to_string(),
                     ),
                     num_modifier(
-                        &format!("{PREFIX}.content.edge_ratio_x"),
-                        &val_edge_x.to_string(),
+                        &format!("{PREFIX}.content.edge_ratio.content[0]"),
+                        &edge_ratio_x.to_string(),
                     ),
                     num_modifier(
-                        &format!("{PREFIX}.content.edge_ratio_y"),
-                        &val_edge_y.to_string(),
+                        &format!("{PREFIX}.content.edge_ratio.content[1]"),
+                        &edge_ratio_y.to_string(),
                     ),
                 ]
                 .into_iter()
                 .collect(),
                 content: None,
-            },
-        )
+            }
+        })
         .collect(),
         default_option_display_name: "High".into(),
         gui: ChoiceControlType::ButtonGroup,
@@ -458,8 +465,12 @@ pub fn eye_face_tracking_schema() -> PresetSchemaNode {
                 display_name: "VRChat Eye OSC".into(),
                 modifiers: vec![
                     bool_modifier("session_settings.headset.face_tracking.enabled", true),
+                    bool_modifier(
+                        "session_settings.headset.face_tracking.content.sink.social_presence.enabled",
+                        true,
+                    ),
                     string_modifier(
-                        "session_settings.headset.face_tracking.content.sink.variant",
+                        "session_settings.headset.face_tracking.content.sink.social_presence.content.variant",
                         "VrchatEyeOsc",
                     ),
                 ],
@@ -469,8 +480,12 @@ pub fn eye_face_tracking_schema() -> PresetSchemaNode {
                 display_name: "VRCFaceTracking".into(),
                 modifiers: vec![
                     bool_modifier("session_settings.headset.face_tracking.enabled", true),
+                    bool_modifier(
+                        "session_settings.headset.face_tracking.content.sink.social_presence.enabled",
+                        true,
+                    ),
                     string_modifier(
-                        "session_settings.headset.face_tracking.content.sink.variant",
+                        "session_settings.headset.face_tracking.content.sink.social_presence.content.variant",
                         "VrcFaceTracking",
                     ),
                 ],

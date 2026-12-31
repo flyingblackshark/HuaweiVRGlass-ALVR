@@ -1,8 +1,8 @@
-use std::{path::PathBuf, process::Command};
-
+use crate::dashboard::ServerRequest;
 use alvr_gui_common::ModalButton;
-use alvr_packets::{PathValuePair, ServerRequest};
+use alvr_packets::PathValuePair;
 use eframe::egui::{self, Context, OpenUrl, Ui};
+use std::{path::PathBuf, process::Command};
 
 pub enum CloseAction {
     Close,
@@ -20,10 +20,10 @@ impl NewVersionPopup {
         let mut launcher_path = None;
 
         let layout = crate::get_filesystem_layout();
-        if let Some(path) = layout.launcher_exe() {
-            if path.exists() {
-                launcher_path = Some(path);
-            }
+        if let Some(path) = layout.launcher_exe()
+            && path.exists()
+        {
+            launcher_path = Some(path);
         }
 
         Self {
@@ -34,11 +34,12 @@ impl NewVersionPopup {
     }
 
     pub fn ui(&self, context: &Context, shutdown_alvr_cb: impl Fn()) -> Option<CloseAction> {
-        let no_remind_button = ModalButton::Custom("此版本不再提醒".to_string());
+        let no_remind_button =
+            ModalButton::Custom("Don't remind me again for this version".to_string());
 
         let result = alvr_gui_common::modal(
             context,
-            "发现新的 ALVR 上游版本",
+            "New ALVR version available",
             Some(|ui: &mut Ui| {
                 ui.horizontal(|ui| {
                     ui.add_space(10.0);
@@ -50,15 +51,15 @@ impl NewVersionPopup {
                             ui.spacing_mut().item_spacing.x = 5.0;
                             ui.style_mut().spacing.button_padding = egui::vec2(10.0, 4.0);
 
-                            ui.heading("可使用启动器下载此版本：");
+                            ui.heading("You can download this version using the launcher:");
 
                             if let Some(path) = &self.launcher_path {
-                                if ui.button("打开启动器").clicked()
+                                if ui.button("Open Launcher").clicked()
                                     && Command::new(path).spawn().is_ok()
                                 {
                                     shutdown_alvr_cb();
                                 }
-                            } else if ui.button("下载启动器").clicked() {
+                            } else if ui.button("Download Launcher").clicked() {
                                 let base_url =
                                     "https://github.com/alvr-org/ALVR/releases/latest/download/";
                                 let file = if cfg!(windows) {
@@ -74,7 +75,10 @@ impl NewVersionPopup {
                         ui.add_space(10.0);
 
                         ui.label(&self.message);
-                        ui.hyperlink_to("版本发布页", "https://github.com/alvr-org/ALVR/releases");
+                        ui.hyperlink_to(
+                            "Releases page",
+                            "https://github.com/alvr-org/ALVR/releases",
+                        );
                     });
 
                     ui.add_space(10.0);
@@ -86,19 +90,20 @@ impl NewVersionPopup {
 
         if let Some(button) = result {
             if button == no_remind_button {
-                return Some(CloseAction::CloseWithRequest(ServerRequest::SetValues(
-                    vec![PathValuePair {
+                Some(CloseAction::CloseWithRequest(
+                    ServerRequest::SetSessionValues(vec![PathValuePair {
                         path: alvr_packets::parse_path(
                             "session_settings.extra.new_version_popup.content.hide_while_version",
-                        ),
+                        )
+                        .unwrap(),
                         value: serde_json::Value::String(self.version.clone()),
-                    }],
-                )));
+                    }]),
+                ))
             } else {
-                return Some(CloseAction::Close);
+                Some(CloseAction::Close)
             }
+        } else {
+            None
         }
-
-        None
     }
 }

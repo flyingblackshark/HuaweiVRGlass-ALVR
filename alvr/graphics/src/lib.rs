@@ -1,166 +1,26 @@
-#[cfg(target_os = "android")]
-mod huawei;
-#[cfg(target_os = "android")]
-mod huawei_lobby;
 mod lobby;
 mod staging;
 mod stream;
 
-#[cfg(target_os = "android")]
-pub use huawei::*;
 pub use lobby::*;
 pub use stream::*;
 
 use alvr_common::{
+    DeviceMotion, Fov, Pose,
     glam::{Mat4, UVec2, Vec4},
-    Fov,
 };
 use glow::{self as gl, HasContext};
 use khronos_egl as egl;
-use std::{ffi::c_void, num::NonZeroU32, ptr};
+use std::{ffi::c_void, ptr};
 use wgpu::{
-    hal::{self, api, MemoryFlags, TextureUses},
-    Adapter, Device, Extent3d, Instance, Queue, Texture, TextureDescriptor, TextureDimension,
-    TextureFormat, TextureUsages, TextureView,
+    Device, Extent3d, Instance, Queue, Texture, TextureDescriptor, TextureDimension, TextureFormat,
+    TextureUsages, TextureView,
 };
-
-#[cfg(target_os = "android")]
-#[link(name = "EGL")]
-unsafe extern "C" {
-    fn eglGetCurrentDisplay() -> *mut c_void;
-    fn eglGetCurrentContext() -> *mut c_void;
-    fn eglGetCurrentSurface(readdraw: i32) -> *mut c_void;
-}
-
-#[cfg(target_os = "android")]
-#[link(name = "GLESv2")]
-unsafe extern "C" {
-    fn glBindTexture(target: u32, texture: u32);
-    fn glGenTextures(count: i32, textures: *mut u32);
-    fn glGetError() -> u32;
-    fn glTexImage2D(
-        target: u32,
-        level: i32,
-        internal_format: i32,
-        width: i32,
-        height: i32,
-        border: i32,
-        format: u32,
-        pixel_type: u32,
-        pixels: *const c_void,
-    );
-    fn glTexParameteri(target: u32, parameter: u32, value: i32);
-}
 
 pub const SDR_FORMAT: TextureFormat = TextureFormat::Rgba8Unorm;
 pub const SDR_FORMAT_GL: u32 = gl::RGBA8;
 pub const GL_TEXTURE_EXTERNAL_OES: u32 = 0x8D65;
-pub const MAX_PUSH_CONSTANTS_SIZE: u32 = 128;
-
-#[cfg(target_os = "android")]
-pub struct HuaweiEglContext {
-    egl: egl::DynamicInstance<egl::EGL1_4>,
-    pub display: egl::Display,
-    pub config: egl::Config,
-    pub context: egl::Context,
-    pub surface: egl::Surface,
-}
-
-#[cfg(target_os = "android")]
-impl HuaweiEglContext {
-    pub fn new(native_window: *mut c_void) -> Self {
-        let egl = unsafe {
-            egl::DynamicInstance::<egl::EGL1_4>::load_required()
-                .expect("failed to load the Android EGL 1.4 API")
-        };
-        let display = unsafe { egl.get_display(egl::DEFAULT_DISPLAY) }
-            .expect("failed to acquire the default EGL display");
-        let version = egl
-            .initialize(display)
-            .expect("failed to initialize the default EGL display");
-
-        let mut configs = Vec::with_capacity(
-            egl.get_config_count(display)
-                .expect("failed to query EGL config count"),
-        );
-        egl.get_configs(display, &mut configs)
-            .expect("failed to enumerate EGL configs");
-
-        // Match Huawei's egl_environment.cpp exactly: first GLES 3 config that supports both
-        // window and pbuffer surfaces, with RGB8, depth24 and no multisampling.
-        let config = configs
-            .into_iter()
-            .find(|&config| {
-                let attr = |name| egl.get_config_attrib(display, config, name).unwrap_or(-1);
-                attr(egl::RENDERABLE_TYPE) & egl::OPENGL_ES3_BIT == egl::OPENGL_ES3_BIT
-                    && attr(egl::SURFACE_TYPE) & (egl::WINDOW_BIT | egl::PBUFFER_BIT)
-                        == egl::WINDOW_BIT | egl::PBUFFER_BIT
-                    && attr(egl::RED_SIZE) == 8
-                    && attr(egl::GREEN_SIZE) == 8
-                    && attr(egl::BLUE_SIZE) == 8
-                    && attr(egl::DEPTH_SIZE) == 24
-                    && attr(egl::SAMPLES) == 0
-            })
-            .expect("Huawei-compatible EGL config not found");
-
-        let context_attributes = [egl::CONTEXT_CLIENT_VERSION, 3, egl::NONE];
-        let context = egl
-            .create_context(display, config, None, &context_attributes)
-            .expect("failed to create the official-style Huawei GLES 3 context");
-        let surface = unsafe {
-            egl.create_window_surface(display, config, native_window.cast(), None)
-                .expect("failed to create the Huawei EGL window surface")
-        };
-        egl.make_current(display, Some(surface), Some(surface), Some(context))
-            .expect("failed to make the Huawei EGL context current");
-
-        let attr = |name| egl.get_config_attrib(display, config, name).unwrap_or(-1);
-        alvr_common::info!(
-            "[HVR-DIAG] official-first EGL ready: version={}.{}, id={}, rgba={}/{}/{}/{}, depth={}, samples={}, surface=0x{:X}, renderable=0x{:X}, conformant=0x{:X}, display={:p}, config={:p}, context={:p}, window={:p}",
-            version.0,
-            version.1,
-            attr(egl::CONFIG_ID),
-            attr(egl::RED_SIZE),
-            attr(egl::GREEN_SIZE),
-            attr(egl::BLUE_SIZE),
-            attr(egl::ALPHA_SIZE),
-            attr(egl::DEPTH_SIZE),
-            attr(egl::SAMPLES),
-            attr(egl::SURFACE_TYPE),
-            attr(egl::RENDERABLE_TYPE),
-            attr(egl::CONFORMANT),
-            display.as_ptr(),
-            config.as_ptr(),
-            context.as_ptr(),
-            native_window,
-        );
-
-        Self {
-            egl,
-            display,
-            config,
-            context,
-            surface,
-        }
-    }
-
-    pub fn make_current(&self) {
-        self.egl
-            .make_current(
-                self.display,
-                Some(self.surface),
-                Some(self.surface),
-                Some(self.context),
-            )
-            .expect("failed to restore the Huawei EGL context");
-    }
-
-    pub fn get_proc_address(&self, name: &str) -> *const c_void {
-        self.egl
-            .get_proc_address(name)
-            .map_or(ptr::null(), |function| function as *const c_void)
-    }
-}
+pub const MAX_IMMEDIATE_SIZE: u32 = 128;
 
 type CreateImageFn = unsafe extern "C" fn(
     egl::EGLDisplay,
@@ -173,8 +33,10 @@ type DestroyImageFn = unsafe extern "C" fn(egl::EGLDisplay, egl::EGLImage) -> eg
 type GetNativeClientBufferFn = unsafe extern "C" fn(*const c_void) -> egl::EGLClientBuffer;
 type ImageTargetTexture2DFn = unsafe extern "C" fn(egl::Enum, egl::EGLImage);
 
-pub(crate) struct ImportedHardwareBuffer {
-    image: egl::EGLImage,
+pub struct HandData {
+    pub grip_motion: Option<DeviceMotion>,
+    pub detached_grip_motion: Option<DeviceMotion>,
+    pub skeleton_joints: Option<[Pose; 26]>,
 }
 
 pub fn check_error(gl: &gl::Context, message_context: &str) {
@@ -266,12 +128,19 @@ pub fn create_texture(device: &Device, resolution: UVec2, format: TextureFormat)
     })
 }
 
+#[cfg(not(any(target_os = "macos", target_os = "ios")))]
 fn create_texture_from_gles(
     device: &Device,
     texture: u32,
     resolution: UVec2,
     format: TextureFormat,
 ) -> Texture {
+    use std::num::NonZeroU32;
+    use wgpu::{
+        TextureUses,
+        hal::{self, MemoryFlags, api},
+    };
+
     let size = Extent3d {
         width: resolution.x,
         height: resolution.y,
@@ -279,23 +148,22 @@ fn create_texture_from_gles(
     };
 
     unsafe {
-        let hal_texture = device.as_hal::<api::Gles, _, _>(|device| {
-            device.unwrap().texture_from_raw(
-                NonZeroU32::new(texture).unwrap(),
-                &hal::TextureDescriptor {
-                    label: None,
-                    size,
-                    mip_level_count: 1,
-                    sample_count: 1,
-                    dimension: TextureDimension::D2,
-                    format,
-                    usage: TextureUses::COLOR_TARGET,
-                    memory_flags: MemoryFlags::empty(),
-                    view_formats: vec![],
-                },
-                Some(Box::new(|| ())),
-            )
-        });
+        let hal_device = device.as_hal::<hal::api::Gles>();
+        let hal_texture = hal_device.unwrap().texture_from_raw(
+            NonZeroU32::new(texture).unwrap(),
+            &hal::TextureDescriptor {
+                label: None,
+                size,
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: TextureDimension::D2,
+                format,
+                usage: TextureUses::COLOR_TARGET,
+                memory_flags: MemoryFlags::empty(),
+                view_formats: vec![],
+            },
+            Some(Box::new(|| ())),
+        );
 
         device.create_texture_from_hal::<api::Gles>(
             hal_texture,
@@ -311,6 +179,11 @@ fn create_texture_from_gles(
             },
         )
     }
+}
+
+#[cfg(any(target_os = "macos", target_os = "ios"))]
+fn create_texture_from_gles(_: &Device, _: u32, _: UVec2, _: TextureFormat) -> Texture {
+    unimplemented!()
 }
 
 // This is used to convert OpenXR swapchains to wgpu
@@ -332,8 +205,8 @@ pub fn create_gl_swapchain(
 pub struct GraphicsContext {
     _instance: Instance,
 
-    #[cfg_attr(windows, expect(dead_code))]
-    adapter: Adapter,
+    #[cfg(not(any(windows, target_os = "macos", target_os = "ios")))]
+    adapter: wgpu::Adapter,
 
     device: Device,
     queue: Queue,
@@ -342,11 +215,8 @@ pub struct GraphicsContext {
     pub egl_context: egl::Context,
     pub gl_context: gl::Context,
 
-    #[cfg(target_os = "android")]
-    huawei_egl: Option<HuaweiEglContext>,
-
-    #[cfg_attr(windows, expect(dead_code))]
-    render_surface: egl::Surface,
+    #[cfg(not(any(windows, target_os = "macos", target_os = "ios")))]
+    dummy_surface: egl::Surface,
 
     create_image: CreateImageFn,
     destroy_image: DestroyImageFn,
@@ -355,110 +225,12 @@ pub struct GraphicsContext {
 }
 
 impl GraphicsContext {
-    #[cfg(not(windows))]
+    #[cfg(not(any(windows, target_os = "macos", target_os = "ios")))]
     pub fn new_gl() -> Self {
-        Self::new_gl_internal(None)
-    }
-
-    #[cfg(target_os = "android")]
-    pub fn new_gl_with_window(native_window: *mut c_void) -> Self {
-        Self::new_gl_internal(Some(native_window))
-    }
-
-    #[cfg(target_os = "android")]
-    pub fn from_huawei_egl(huawei_egl: HuaweiEglContext) -> Self {
         use std::mem;
         use wgpu::{
             Backends, DeviceDescriptor, Features, InstanceDescriptor, InstanceFlags, Limits,
-            MemoryHints,
-        };
-
-        const CREATE_IMAGE_FN_STR: &str = "eglCreateImageKHR";
-        const DESTROY_IMAGE_FN_STR: &str = "eglDestroyImageKHR";
-        const GET_NATIVE_CLIENT_BUFFER_FN_STR: &str = "eglGetNativeClientBufferANDROID";
-        const IMAGE_TARGET_TEXTURE_2D_FN_STR: &str = "glEGLImageTargetTexture2DOES";
-
-        // OpenXR has already created and enumerated its images on this context. Only now create
-        // wgpu's bookkeeping instance, then restore and adopt the original context as an external
-        // GLES adapter. This prevents wgpu from initializing the context seen by Huawei Runtime.
-        let flags = if cfg!(debug_assertions) {
-            InstanceFlags::DEBUG | InstanceFlags::VALIDATION
-        } else {
-            InstanceFlags::empty()
-        };
-        let instance = Instance::new(&InstanceDescriptor {
-            backends: Backends::GL,
-            flags,
-            backend_options: Default::default(),
-        });
-        huawei_egl.make_current();
-
-        let exposed_adapter = unsafe {
-            <api::Gles as hal::Api>::Adapter::new_external(|name| huawei_egl.get_proc_address(name))
-        }
-        .expect("failed to adopt the Huawei GLES context in wgpu-hal");
-        let adapter = unsafe { instance.create_adapter_from_hal(exposed_adapter) };
-        let (device, queue) = pollster::block_on(adapter.request_device(
-            &DeviceDescriptor {
-                label: Some("Huawei VR external GLES device"),
-                required_features: Features::PUSH_CONSTANTS,
-                required_limits: Limits {
-                    max_push_constant_size: MAX_PUSH_CONSTANTS_SIZE,
-                    ..adapter.limits()
-                },
-                memory_hints: MemoryHints::Performance,
-            },
-            None,
-        ))
-        .expect("failed to create a wgpu device from the Huawei GLES context");
-        huawei_egl.make_current();
-
-        let gl_context =
-            unsafe { gl::Context::from_loader_function(|name| huawei_egl.get_proc_address(name)) };
-        unsafe {
-            alvr_common::info!(
-                "[HVR-DIAG] wgpu adopted official-first GLES context: adapter={:?}, version={}, vendor={}, renderer={}",
-                adapter.get_info(),
-                gl_context.get_parameter_string(gl::VERSION),
-                gl_context.get_parameter_string(gl::VENDOR),
-                gl_context.get_parameter_string(gl::RENDERER),
-            );
-        }
-
-        let get_fn_ptr = |name| huawei_egl.get_proc_address(name);
-        let create_image: CreateImageFn =
-            unsafe { mem::transmute(get_fn_ptr(CREATE_IMAGE_FN_STR)) };
-        let destroy_image: DestroyImageFn =
-            unsafe { mem::transmute(get_fn_ptr(DESTROY_IMAGE_FN_STR)) };
-        let get_native_client_buffer: GetNativeClientBufferFn =
-            unsafe { mem::transmute(get_fn_ptr(GET_NATIVE_CLIENT_BUFFER_FN_STR)) };
-        let image_target_texture_2d: ImageTargetTexture2DFn =
-            unsafe { mem::transmute(get_fn_ptr(IMAGE_TARGET_TEXTURE_2D_FN_STR)) };
-
-        Self {
-            _instance: instance,
-            adapter,
-            device,
-            queue,
-            egl_display: huawei_egl.display,
-            egl_config: huawei_egl.config,
-            egl_context: huawei_egl.context,
-            gl_context,
-            render_surface: huawei_egl.surface,
-            huawei_egl: Some(huawei_egl),
-            create_image,
-            destroy_image,
-            get_native_client_buffer,
-            image_target_texture_2d,
-        }
-    }
-
-    #[cfg(not(windows))]
-    fn new_gl_internal(native_window: Option<*mut c_void>) -> Self {
-        use std::mem;
-        use wgpu::{
-            Backends, DeviceDescriptor, Features, InstanceDescriptor, InstanceFlags, Limits,
-            MemoryHints,
+            MemoryHints, Trace, hal::api,
         };
 
         const CREATE_IMAGE_FN_STR: &str = "eglCreateImageKHR";
@@ -472,25 +244,26 @@ impl GraphicsContext {
             InstanceFlags::empty()
         };
 
-        let instance = Instance::new(&InstanceDescriptor {
+        let instance = Instance::new(InstanceDescriptor {
             backends: Backends::GL,
             flags,
+            memory_budget_thresholds: Default::default(),
             backend_options: Default::default(),
+            display: Default::default(),
         });
 
-        let adapter = instance.enumerate_adapters(Backends::GL).remove(0);
-        let (device, queue) = pollster::block_on(adapter.request_device(
-            &DeviceDescriptor {
-                label: None,
-                required_features: Features::PUSH_CONSTANTS,
-                required_limits: Limits {
-                    max_push_constant_size: MAX_PUSH_CONSTANTS_SIZE,
-                    ..adapter.limits()
-                },
-                memory_hints: MemoryHints::Performance,
+        let adapter = pollster::block_on(instance.enumerate_adapters(Backends::GL)).remove(0);
+        let (device, queue) = pollster::block_on(adapter.request_device(&DeviceDescriptor {
+            label: None,
+            required_features: Features::IMMEDIATES,
+            required_limits: Limits {
+                max_immediate_size: MAX_IMMEDIATE_SIZE,
+                ..adapter.limits()
             },
-            None,
-        ))
+            experimental_features: unsafe { wgpu::ExperimentalFeatures::enabled() }, // Vulkan Video, might need this???
+            memory_hints: MemoryHints::Performance,
+            trace: Trace::Off,
+        }))
         .unwrap();
 
         let raw_instance = unsafe { instance.as_hal::<api::Gles>() }.unwrap();
@@ -501,101 +274,60 @@ impl GraphicsContext {
         let (
             egl_context,
             gl_context,
-            render_surface,
+            dummy_surface,
             create_image,
             destroy_image,
             get_native_client_buffer,
             image_target_texture_2d,
         ) = unsafe {
-            adapter.as_hal::<api::Gles, _, _>(|raw_adapter| {
-                let adapter_context = raw_adapter.unwrap().adapter_context();
-                let egl_instance = adapter_context.egl_instance().unwrap();
+            let raw_adapter = adapter.as_hal::<api::Gles>().unwrap();
+            let adapter_context = raw_adapter.adapter_context();
+            let egl_instance = adapter_context.egl_instance().unwrap();
 
-                let egl_context = egl::Context::from_ptr(adapter_context.raw_context());
+            let egl_context = egl::Context::from_ptr(adapter_context.raw_context());
 
-                if native_window.is_some() {
-                    let config_attr = |attribute| {
-                        egl_instance
-                            .get_config_attrib(egl_display, egl_config, attribute)
-                            .unwrap_or(-1)
-                    };
-                    alvr_common::info!(
-                        "[HVR-DIAG] selected EGL config: id={}, rgba={}/{}/{}/{}, depth={}, samples={}, surface=0x{:X}, renderable=0x{:X}, conformant=0x{:X}, native={}",
-                        config_attr(egl::CONFIG_ID),
-                        config_attr(egl::RED_SIZE),
-                        config_attr(egl::GREEN_SIZE),
-                        config_attr(egl::BLUE_SIZE),
-                        config_attr(egl::ALPHA_SIZE),
-                        config_attr(egl::DEPTH_SIZE),
-                        config_attr(egl::SAMPLES),
-                        config_attr(egl::SURFACE_TYPE),
-                        config_attr(egl::RENDERABLE_TYPE),
-                        config_attr(egl::CONFORMANT),
-                        config_attr(egl::NATIVE_RENDERABLE),
-                    );
-                }
+            const PBUFFER_ATTRIBS: [i32; 5] = [egl::WIDTH, 16, egl::HEIGHT, 16, egl::NONE];
+            let dummy_surface = egl_instance
+                .create_pbuffer_surface(egl_display, egl_config, &PBUFFER_ATTRIBS)
+                .unwrap();
 
-                let render_surface = if let Some(native_window) = native_window {
-                    // Huawei's runtime only exports valid GLES swapchain textures when the
-                    // session context is current on the Activity's real window surface.
-                    egl_instance
-                        .create_window_surface(egl_display, egl_config, native_window.cast(), None)
-                        .unwrap()
-                } else {
-                    const PBUFFER_ATTRIBS: [i32; 5] = [egl::WIDTH, 16, egl::HEIGHT, 16, egl::NONE];
-                    egl_instance
-                        .create_pbuffer_surface(egl_display, egl_config, &PBUFFER_ATTRIBS)
-                        .unwrap()
-                };
-
-                egl_instance
-                    .make_current(
-                        egl_display,
-                        Some(render_surface),
-                        Some(render_surface),
-                        Some(egl_context),
-                    )
-                    .unwrap();
-
-                let gl_context = gl::Context::from_loader_function(|fn_name| {
-                    egl_instance
-                        .get_proc_address(fn_name)
-                        .map_or(ptr::null(), |f| f as *const c_void)
-                });
-
-                if native_window.is_some() {
-                    alvr_common::info!(
-                        "[HVR-DIAG] GLES context: version={}, vendor={}, renderer={}",
-                        gl_context.get_parameter_string(gl::VERSION),
-                        gl_context.get_parameter_string(gl::VENDOR),
-                        gl_context.get_parameter_string(gl::RENDERER),
-                    );
-                }
-
-                let get_fn_ptr = |fn_name| {
-                    egl_instance
-                        .get_proc_address(fn_name)
-                        .map_or(ptr::null(), |f| f as *const c_void)
-                };
-
-                let create_image: CreateImageFn = mem::transmute(get_fn_ptr(CREATE_IMAGE_FN_STR));
-                let destroy_image: DestroyImageFn =
-                    mem::transmute(get_fn_ptr(DESTROY_IMAGE_FN_STR));
-                let get_native_client_buffer: GetNativeClientBufferFn =
-                    mem::transmute(get_fn_ptr(GET_NATIVE_CLIENT_BUFFER_FN_STR));
-                let image_target_texture_2d: ImageTargetTexture2DFn =
-                    mem::transmute(get_fn_ptr(IMAGE_TARGET_TEXTURE_2D_FN_STR));
-
-                (
-                    egl_context,
-                    gl_context,
-                    render_surface,
-                    create_image,
-                    destroy_image,
-                    get_native_client_buffer,
-                    image_target_texture_2d,
+            egl_instance
+                .make_current(
+                    egl_display,
+                    Some(dummy_surface),
+                    Some(dummy_surface),
+                    Some(egl_context),
                 )
-            })
+                .unwrap();
+
+            let gl_context = gl::Context::from_loader_function(|fn_name| {
+                egl_instance
+                    .get_proc_address(fn_name)
+                    .map_or(ptr::null(), |f| f as *const c_void)
+            });
+
+            let get_fn_ptr = |fn_name| {
+                egl_instance
+                    .get_proc_address(fn_name)
+                    .map_or(ptr::null(), |f| f as *const c_void)
+            };
+
+            let create_image: CreateImageFn = mem::transmute(get_fn_ptr(CREATE_IMAGE_FN_STR));
+            let destroy_image: DestroyImageFn = mem::transmute(get_fn_ptr(DESTROY_IMAGE_FN_STR));
+            let get_native_client_buffer: GetNativeClientBufferFn =
+                mem::transmute(get_fn_ptr(GET_NATIVE_CLIENT_BUFFER_FN_STR));
+            let image_target_texture_2d: ImageTargetTexture2DFn =
+                mem::transmute(get_fn_ptr(IMAGE_TARGET_TEXTURE_2D_FN_STR));
+
+            (
+                egl_context,
+                gl_context,
+                dummy_surface,
+                create_image,
+                destroy_image,
+                get_native_client_buffer,
+                image_target_texture_2d,
+            )
         };
 
         Self {
@@ -607,9 +339,7 @@ impl GraphicsContext {
             egl_config,
             egl_context,
             gl_context,
-            #[cfg(target_os = "android")]
-            huawei_egl: None,
-            render_surface,
+            dummy_surface,
             create_image,
             destroy_image,
             get_native_client_buffer,
@@ -617,174 +347,26 @@ impl GraphicsContext {
         }
     }
 
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos", target_os = "ios"))]
     pub fn new_gl() -> Self {
         unimplemented!()
     }
 
     pub fn make_current(&self) {
-        #[cfg(target_os = "android")]
-        if let Some(huawei_egl) = &self.huawei_egl {
-            huawei_egl.make_current();
-            return;
-        }
-
-        #[cfg(not(windows))]
+        #[cfg(not(any(windows, target_os = "macos", target_os = "ios")))]
         unsafe {
-            self.adapter.as_hal::<api::Gles, _, _>(|raw_adapter| {
-                let egl_instance = raw_adapter
-                    .unwrap()
-                    .adapter_context()
-                    .egl_instance()
-                    .unwrap();
+            let raw_adapter = self.adapter.as_hal::<wgpu::hal::api::Gles>().unwrap();
+            let egl_instance = raw_adapter.adapter_context().egl_instance().unwrap();
 
-                egl_instance
-                    .make_current(
-                        self.egl_display,
-                        Some(self.render_surface),
-                        Some(self.render_surface),
-                        Some(self.egl_context),
-                    )
-                    .unwrap();
-            })
+            egl_instance
+                .make_current(
+                    self.egl_display,
+                    Some(self.dummy_surface),
+                    Some(self.dummy_surface),
+                    Some(self.egl_context),
+                )
+                .unwrap();
         };
-    }
-
-    #[cfg(not(windows))]
-    pub fn log_current_egl(&self, stage: &str) {
-        #[cfg(target_os = "android")]
-        if self.huawei_egl.is_some() {
-            unsafe {
-                alvr_common::info!(
-                    "[HVR-DIAG] official-first EGL current at {stage}: display={:?}, context={:?}, draw={:?}, read={:?}, gl_error=0x{:X}",
-                    eglGetCurrentDisplay(),
-                    eglGetCurrentContext(),
-                    eglGetCurrentSurface(egl::DRAW),
-                    eglGetCurrentSurface(egl::READ),
-                    glGetError(),
-                );
-            }
-            return;
-        }
-
-        unsafe {
-            self.adapter.as_hal::<api::Gles, _, _>(|raw_adapter| {
-                let egl_instance = raw_adapter
-                    .unwrap()
-                    .adapter_context()
-                    .egl_instance()
-                    .unwrap();
-                let current_display = egl_instance.get_current_display().map(|value| value.as_ptr());
-                let current_context = egl_instance.get_current_context().map(|value| value.as_ptr());
-                let draw_surface = egl_instance
-                    .get_current_surface(egl::DRAW)
-                    .map(|value| value.as_ptr());
-                let read_surface = egl_instance
-                    .get_current_surface(egl::READ)
-                    .map(|value| value.as_ptr());
-
-                alvr_common::info!(
-                    "[HVR-DIAG] EGL current at {stage}: display={current_display:?}, context={current_context:?}, draw={draw_surface:?}, read={read_surface:?}, gl_error=0x{:X}",
-                    self.gl_context.get_error()
-                );
-
-                #[cfg(target_os = "android")]
-                alvr_common::info!(
-                    "[HVR-DIAG] directly linked EGL/GLES at {stage}: display={:?}, context={:?}, draw={:?}, read={:?}, gl_error=0x{:X}",
-                    eglGetCurrentDisplay(),
-                    eglGetCurrentContext(),
-                    eglGetCurrentSurface(egl::DRAW),
-                    eglGetCurrentSurface(egl::READ),
-                    glGetError(),
-                );
-            });
-        }
-    }
-
-    #[cfg(target_os = "android")]
-    pub fn warm_up_huawei_gles(&self) -> u32 {
-        const GL_LINEAR: i32 = 0x2601;
-        const GL_RGBA: u32 = 0x1908;
-        const GL_TEXTURE_2D: u32 = 0x0DE1;
-        const GL_TEXTURE_MAG_FILTER: u32 = 0x2800;
-        const GL_TEXTURE_MIN_FILTER: u32 = 0x2801;
-        const GL_UNSIGNED_BYTE: u32 = 0x1401;
-
-        unsafe {
-            while glGetError() != gl::NO_ERROR {}
-
-            let mut texture = 0;
-            glGenTextures(1, &mut texture);
-            glBindTexture(GL_TEXTURE_2D, texture);
-            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
-            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
-            glTexImage2D(
-                GL_TEXTURE_2D,
-                0,
-                gl::RGBA8 as i32,
-                1,
-                1,
-                0,
-                GL_RGBA,
-                GL_UNSIGNED_BYTE,
-                ptr::null(),
-            );
-            glBindTexture(GL_TEXTURE_2D, 0);
-
-            alvr_common::info!(
-                "[HVR-DIAG] direct GLES warm-up texture before xrCreateSession: texture={texture}, gl_error=0x{:X}",
-                glGetError()
-            );
-
-            texture
-        }
-    }
-
-    /// # Safety
-    /// `buffer` must be a valid AHardwareBuffer.
-    /// `texture` must be a valid GL texture.
-    pub(crate) unsafe fn import_ahardwarebuffer_to_texture(
-        &self,
-        buffer: *const c_void,
-        texture: gl::Texture,
-    ) -> Option<ImportedHardwareBuffer> {
-        const EGL_NATIVE_BUFFER_ANDROID: u32 = 0x3140;
-
-        if buffer.is_null() {
-            return None;
-        }
-
-        let client_buffer = (self.get_native_client_buffer)(buffer);
-        check_error(&self.gl_context, "get_native_client_buffer");
-
-        let image = (self.create_image)(
-            self.egl_display.as_ptr(),
-            egl::NO_CONTEXT,
-            EGL_NATIVE_BUFFER_ANDROID,
-            client_buffer,
-            ptr::null(),
-        );
-        check_error(&self.gl_context, "create_image");
-
-        self.gl_context
-            .bind_texture(GL_TEXTURE_EXTERNAL_OES, Some(texture));
-        check_error(&self.gl_context, "bind texture OES");
-
-        (self.image_target_texture_2d)(GL_TEXTURE_EXTERNAL_OES, image);
-        check_error(&self.gl_context, "image_target_texture_2d");
-
-        Some(ImportedHardwareBuffer { image })
-    }
-
-    /// # Safety
-    /// `imported_buffer` must have been created by this graphics context. Rendering commands that
-    /// reference its texture must have been submitted before release.
-    pub(crate) unsafe fn release_imported_hardware_buffer(
-        &self,
-        imported_buffer: ImportedHardwareBuffer,
-    ) {
-        (self.destroy_image)(self.egl_display.as_ptr(), imported_buffer.image);
-        check_error(&self.gl_context, "destroy_image");
     }
 
     /// # Safety
@@ -796,9 +378,36 @@ impl GraphicsContext {
         texture: gl::Texture,
         render_cb: impl FnOnce(),
     ) {
-        if let Some(imported_buffer) = self.import_ahardwarebuffer_to_texture(buffer, texture) {
+        const EGL_NATIVE_BUFFER_ANDROID: u32 = 0x3140;
+
+        if !buffer.is_null() {
+            let client_buffer = unsafe { (self.get_native_client_buffer)(buffer) };
+            check_error(&self.gl_context, "get_native_client_buffer");
+
+            let image = unsafe {
+                (self.create_image)(
+                    self.egl_display.as_ptr(),
+                    egl::NO_CONTEXT,
+                    EGL_NATIVE_BUFFER_ANDROID,
+                    client_buffer,
+                    ptr::null(),
+                )
+            };
+            check_error(&self.gl_context, "create_image");
+
+            unsafe {
+                self.gl_context
+                    .bind_texture(GL_TEXTURE_EXTERNAL_OES, Some(texture))
+            };
+            check_error(&self.gl_context, "bind texture OES");
+
+            unsafe { (self.image_target_texture_2d)(GL_TEXTURE_EXTERNAL_OES, image) };
+            check_error(&self.gl_context, "image_target_texture_2d");
+
             render_cb();
-            self.release_imported_hardware_buffer(imported_buffer);
+
+            unsafe { (self.destroy_image)(self.egl_display.as_ptr(), image) };
+            check_error(&self.gl_context, "destroy_image");
         }
     }
 }

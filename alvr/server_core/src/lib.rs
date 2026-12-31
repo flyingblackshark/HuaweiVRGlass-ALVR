@@ -11,27 +11,27 @@ mod tracking;
 mod web_server;
 
 pub use c_api::*;
+pub use connection::align_foveation_center_shift;
 pub use logging_backend::init_logging;
 pub use tracking::HandType;
 
 use crate::connection::VideoPacket;
 use alvr_common::{
-    dbg_server_core, error,
-    glam::Vec2,
-    once_cell::sync::Lazy,
+    AlvrFoveatedEncodingParams, ConnectionState, DEVICE_ID_TO_PATH, DeviceMotion, LifecycleState,
+    Pose, ViewParams, dbg_server_core, error,
+    glam::{Quat, UVec2, Vec2},
     parking_lot::{Mutex, RwLock},
     settings_schema::Switch,
-    warn, ConnectionState, DeviceMotion, Fov, LifecycleState, Pose, RelaxedAtomic,
-    DEVICE_ID_TO_PATH,
+    warn,
 };
 use alvr_events::{EventType, HapticsEvent};
 use alvr_filesystem as afs;
 use alvr_packets::{
-    BatteryInfo, ButtonEntry, ClientListAction, DecoderInitializationConfig, Haptics,
+    BatteryInfo, ButtonEntry, ClientConnectionsAction, DecoderInitializationConfig, Haptics,
     VideoPacketHeader,
 };
 use alvr_server_io::ServerSessionManager;
-use alvr_session::{CodecType, OpenvrProperty, Settings};
+use alvr_session::{CodecType, H264Profile, OpenvrProperty, Settings, SteamvrHmdInitConfig};
 use alvr_sockets::StreamSender;
 use bitrate::{BitrateManager, DynamicEncoderParams};
 use statistics::StatisticsManager;
@@ -42,9 +42,9 @@ use std::{
     fs::File,
     io::Write,
     sync::{
-        atomic::{AtomicBool, AtomicUsize, Ordering},
+        Arc, LazyLock, OnceLock,
+        atomic::{AtomicBool, Ordering},
         mpsc::{self, SyncSender, TrySendError},
-        Arc, OnceLock,
     },
     thread::{self, JoinHandle},
     time::{Duration, Instant},
@@ -58,7 +58,7 @@ static FILESYSTEM_LAYOUT: OnceLock<afs::Layout> = OnceLock::new();
 // needs to be initialized first using initialize_environment().
 // NB: this must remain a global because only one instance should exist for the whole application
 // execution time.
-static SESSION_MANAGER: Lazy<RwLock<ServerSessionManager>> = Lazy::new(|| {
+static SESSION_MANAGER: LazyLock<RwLock<ServerSessionManager>> = LazyLock::new(|| {
     RwLock::new(ServerSessionManager::new(
         FILESYSTEM_LAYOUT.get().map(|l| l.session()),
     ))
@@ -71,11 +71,16 @@ pub fn initialize_environment(layout: afs::Layout) {
     SESSION_MANAGER.write().session_mut();
 }
 
-// todo: use this as the network packet
-pub struct ViewsConfig {
-    // transforms relative to the head
-    pub local_view_transforms: [Pose; 2],
-    pub fov: [Fov; 2],
+pub struct ServerNegotiatedStreamingConfig {
+    pub transcoding_view_resolution: UVec2,
+    pub emulated_headset_view_resolution: UVec2,
+    pub refresh_rate: f32,
+    pub foveated_encoding: Option<AlvrFoveatedEncodingParams>,
+    pub codec: CodecType,
+    pub h264_profile: H264Profile,
+    pub use_10bit_encoder: bool,
+    pub encoding_gamma: f32,
+    pub enable_hdr: bool,
 }
 
 pub enum ServerCoreEvent {
@@ -83,13 +88,13 @@ pub enum ServerCoreEvent {
         device_id: u64,
         prop: OpenvrProperty,
     },
-    ClientConnected,
+    ClientConnected(ServerNegotiatedStreamingConfig),
     ClientDisconnected,
     Battery(BatteryInfo),
     PlayspaceSync(Vec2),
-    ViewsConfig(ViewsConfig),
+    LocalViewParams([ViewParams; 2]), // In relation to head
     Tracking {
-        sample_timestamp: Duration,
+        poll_timestamp: Duration,
     },
     Buttons(Vec<ButtonEntry>), // Note: this is after mapping
     RequestIDR,
@@ -97,6 +102,7 @@ pub enum ServerCoreEvent {
     GameRenderLatencyFeedback(Duration), // only used for SteamVR
     ShutdownPending,
     RestartPending,
+    ProximityState(bool),
 }
 
 pub struct ConnectionContext {
@@ -161,6 +167,14 @@ pub fn settings() -> Settings {
     SESSION_MANAGER.read().settings().clone()
 }
 
+pub fn steamvr_hmd_init_config() -> SteamvrHmdInitConfig {
+    SESSION_MANAGER
+        .read()
+        .session()
+        .steamvr_hmd_init_config
+        .clone()
+}
+
 pub fn registered_button_set() -> HashSet<u64> {
     let session_manager = SESSION_MANAGER.read();
     if let Switch::Enabled(input_mapping) = &session_manager.settings().headset.controllers {
@@ -172,7 +186,6 @@ pub fn registered_button_set() -> HashSet<u64> {
 
 pub struct ServerCoreContext {
     lifecycle_state: Arc<RwLock<LifecycleState>>,
-    is_restarting: RelaxedAtomic,
     connection_context: Arc<ConnectionContext>,
     connection_thread: Arc<RwLock<Option<JoinHandle<()>>>>,
     webserver_runtime: Option<Runtime>,
@@ -189,7 +202,7 @@ impl ServerCoreContext {
             .logging
             .prefer_backtrace
         {
-            env::set_var("RUST_BACKTRACE", "1");
+            unsafe { env::set_var("RUST_BACKTRACE", "1") };
         }
 
         SESSION_MANAGER.write().clean_client_list();
@@ -233,9 +246,7 @@ impl ServerCoreContext {
         (
             Self {
                 lifecycle_state: Arc::new(RwLock::new(LifecycleState::StartingUp)),
-                is_restarting: RelaxedAtomic::new(false),
                 connection_context,
-
                 connection_thread: Arc::new(RwLock::new(None)),
                 webserver_runtime: Some(webserver_runtime),
             },
@@ -252,7 +263,7 @@ impl ServerCoreContext {
         let connection_context = Arc::clone(&self.connection_context);
         let lifecycle_state = Arc::clone(&self.lifecycle_state);
         *self.connection_thread.write() = Some(thread::spawn(move || {
-            connection::handshake_loop(connection_context, lifecycle_state);
+            connection::discovery_loop(connection_context, lifecycle_state);
         }));
     }
 
@@ -283,17 +294,36 @@ impl ServerCoreContext {
             .copied()
     }
 
+    pub fn get_combined_eye_gaze(&self, sample_timestamp: Duration) -> Option<Quat> {
+        dbg_server_core!("get_combined_eye_gaze: sample_ts={sample_timestamp:?}");
+
+        self.connection_context
+            .tracking_manager
+            .read()
+            .get_combined_eye_gaze(sample_timestamp)
+    }
+
     pub fn get_motion_to_photon_latency(&self) -> Duration {
-        dbg_server_core!("get_total_pipeline_latency");
+        dbg_server_core!("get_motion_to_photon_latency");
 
-        // self.connection_context
-        //     .statistics_manager
-        //     .read()
-        //     .as_ref()
-        //     .map(|stats| stats.motion_to_photon_latency_average())
-        //     .unwrap_or_default()
+        let latency = self
+            .connection_context
+            .statistics_manager
+            .read()
+            .as_ref()
+            .map(|stats| stats.motion_to_photon_latency_average())
+            .unwrap_or_default();
 
-        Duration::from_millis(0)
+        let max_prediction =
+            Duration::from_millis(SESSION_MANAGER.read().settings().headset.max_prediction_ms);
+
+        if latency > max_prediction {
+            warn!("Latency is too high. Clamping prediction");
+
+            max_prediction
+        } else {
+            latency
+        }
     }
 
     pub fn get_tracker_pose_time_offset(&self) -> Duration {
@@ -357,16 +387,24 @@ impl ServerCoreContext {
         *self.connection_context.decoder_config.lock() = Some(DecoderInitializationConfig {
             codec,
             config_buffer,
+            ext_str: String::new(),
         });
     }
 
-    pub fn send_video_nal(&self, target_timestamp: Duration, nal_buffer: Vec<u8>, is_idr: bool) {
+    pub fn send_video_nal(
+        &self,
+        timestamp: Duration,
+        global_view_params: [ViewParams; 2],
+        foveation_center_shifts: Option<[[f32; 2]; 2]>,
+        is_idr: bool,
+        nal_buffer: Vec<u8>,
+    ) {
         dbg_server_core!("send_video_nal");
 
         // start in the corrupts state, the client didn't receive the initial IDR yet.
         static STREAM_CORRUPTED: AtomicBool = AtomicBool::new(true);
-        static LAST_IDR_INSTANT: Lazy<Mutex<Instant>> = Lazy::new(|| Mutex::new(Instant::now()));
-        static LOGGED_VIDEO_ENQUEUE_COUNT: AtomicUsize = AtomicUsize::new(0);
+        static LAST_IDR_INSTANT: LazyLock<Mutex<Instant>> =
+            LazyLock::new(|| Mutex::new(Instant::now()));
 
         if let Some(sender) = &*self.connection_context.video_channel_sender.lock() {
             let buffer_size = nal_buffer.len();
@@ -381,22 +419,20 @@ impl ServerCoreContext {
                 .extra
                 .capture
                 .rolling_video_files
-            {
-                if Instant::now()
+                && Instant::now()
                     > *LAST_IDR_INSTANT.lock() + Duration::from_secs(config.duration_s)
-                {
-                    self.connection_context
-                        .events_sender
-                        .send(ServerCoreEvent::RequestIDR)
-                        .ok();
+            {
+                self.connection_context
+                    .events_sender
+                    .send(ServerCoreEvent::RequestIDR)
+                    .ok();
 
-                    if is_idr {
-                        create_recording_file(
-                            &self.connection_context,
-                            SESSION_MANAGER.read().settings(),
-                        );
-                        *LAST_IDR_INSTANT.lock() = Instant::now();
-                    }
+                if is_idr {
+                    create_recording_file(
+                        &self.connection_context,
+                        SESSION_MANAGER.read().settings(),
+                    );
+                    *LAST_IDR_INSTANT.lock() = Instant::now();
                 }
             }
 
@@ -415,55 +451,34 @@ impl ServerCoreContext {
                     file.write_all(&nal_buffer).ok();
                 }
 
-                let logged_index = LOGGED_VIDEO_ENQUEUE_COUNT.fetch_add(1, Ordering::Relaxed);
-                let payload_len = nal_buffer.len();
-                let enqueue_result = sender.try_send(VideoPacket {
+                let sender_result = sender.try_send(VideoPacket {
                     header: VideoPacketHeader {
-                        timestamp: target_timestamp,
+                        timestamp,
+                        global_view_params,
+                        foveation_center_shifts,
                         is_idr,
                     },
                     payload: nal_buffer,
                 });
-
-                if logged_index < 12 {
-                    warn!(
-                        "[HVR-DIAG] Server video enqueue #{}: bytes={}, idr={}, result={}",
-                        logged_index + 1,
-                        payload_len,
-                        is_idr,
-                        if enqueue_result.is_ok() {
-                            "ok"
-                        } else {
-                            "error"
-                        }
-                    );
-                }
-
-                match enqueue_result {
-                    Ok(()) => {}
-                    Err(TrySendError::Full(_)) => {
-                        STREAM_CORRUPTED.store(true, Ordering::SeqCst);
-                        self.connection_context
-                            .events_sender
-                            .send(ServerCoreEvent::RequestIDR)
-                            .ok();
-                        warn!("Dropping video packet. Reason: Can't push to network");
-                    }
-                    Err(TrySendError::Disconnected(_)) => {
-                        error!("Dropping video packet. Reason: Video send thread disconnected");
-                    }
+                if matches!(sender_result, Err(TrySendError::Full(_))) {
+                    STREAM_CORRUPTED.store(true, Ordering::SeqCst);
+                    self.connection_context
+                        .events_sender
+                        .send(ServerCoreEvent::RequestIDR)
+                        .ok();
+                    warn!("Dropping video packet. Reason: Can't push to network");
                 }
             } else {
                 warn!("Dropping video packet. Reason: Waiting for IDR frame");
             }
 
             if let Some(stats) = &mut *self.connection_context.statistics_manager.write() {
-                let encoder_latency = stats.report_frame_encoded(target_timestamp, buffer_size);
+                let encoder_latency = stats.report_frame_encoded(timestamp, buffer_size);
 
                 self.connection_context
                     .bitrate_manager
                     .lock()
-                    .report_frame_encoded(target_timestamp, encoder_latency, buffer_size);
+                    .report_frame_encoded(timestamp, encoder_latency, buffer_size);
             }
         }
     }
@@ -479,15 +494,12 @@ impl ServerCoreContext {
                 .get_encoder_params(&session_manager_lock.settings().video.bitrate)
         };
 
-        if let Some((params, stats)) = pair {
+        pair.map(|(params, stats)| {
             if let Some(stats_manager) = &mut *self.connection_context.statistics_manager.write() {
                 stats_manager.report_throughput_stats(stats);
             }
-
-            Some(params)
-        } else {
-            None
-        }
+            params
+        })
     }
 
     pub fn report_composed(&self, target_timestamp: Duration, offset: Duration) {
@@ -527,14 +539,6 @@ impl ServerCoreContext {
             .as_mut()
             .map(|stats| stats.duration_until_next_vsync())
     }
-
-    pub fn restart(self) {
-        dbg_server_core!("restart");
-
-        self.is_restarting.set(true);
-
-        // drop is called here for self
-    }
 }
 
 impl Drop for ServerCoreContext {
@@ -561,9 +565,9 @@ impl Drop for ServerCoreContext {
                 .collect::<Vec<_>>();
 
             for hostname in hostnames {
-                session_manager_lock.update_client_list(
+                session_manager_lock.update_client_connections(
                     hostname,
-                    ClientListAction::SetConnectionState(ConnectionState::Disconnecting),
+                    ClientConnectionsAction::SetConnectionState(ConnectionState::Disconnecting),
                 );
             }
         }
@@ -574,11 +578,19 @@ impl Drop for ServerCoreContext {
         }
 
         // apply openvr config for the next launch
-        dbg_server_core!("Setting restart settings chache");
+        dbg_server_core!("Setting restart settings cache");
         {
             let mut session_manager_lock = SESSION_MANAGER.write();
-            session_manager_lock.session_mut().openvr_config =
-                connection::contruct_openvr_config(session_manager_lock.session());
+            let new_steamvr_hmd_init_config = session_manager_lock
+                .session()
+                .steamvr_hmd_init_config
+                .clone();
+            let settings = session_manager_lock.session().to_settings();
+            let new_hash =
+                connection::compute_restart_settings_hash(&new_steamvr_hmd_init_config, &settings);
+            let mut session = session_manager_lock.session_mut();
+            session.steamvr_hmd_init_config = new_steamvr_hmd_init_config;
+            session.restart_settings_hash = new_hash;
         }
 
         // todo: check if this is still needed

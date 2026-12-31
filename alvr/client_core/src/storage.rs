@@ -1,6 +1,6 @@
 use alvr_common::{error, info};
 use app_dirs2::{AppDataType, AppInfo};
-use rand::Rng;
+use rand::RngExt;
 use serde::{Deserialize, Serialize};
 use std::{fs, path::PathBuf};
 
@@ -28,7 +28,7 @@ impl Default for Config {
 
         Self {
             hostname: format!(
-                "{}{}{}{}.client",
+                "{}{}{}{}.client.local.",
                 rng.random_range(0..10),
                 rng.random_range(0..10),
                 rng.random_range(0..10),

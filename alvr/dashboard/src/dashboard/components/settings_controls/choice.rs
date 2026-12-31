@@ -1,4 +1,4 @@
-use super::{reset, NestingInfo, SettingControl};
+use super::{NestingInfo, SettingControl, reset};
 use alvr_gui_common::DisplayString;
 use alvr_packets::PathValuePair;
 use alvr_session::settings_schema::{ChoiceControlType, SchemaEntry, SchemaNode};
@@ -10,7 +10,7 @@ use serde_json as json;
 use std::collections::HashMap;
 
 fn get_display_name(id: &str, strings: &HashMap<String, String>) -> String {
-    crate::localization::setting_name(id, strings, || {
+    strings.get("display_name").cloned().unwrap_or_else(|| {
         let mut chars = id.chars();
 
         let mut new_chars = vec![chars.next().unwrap()];
@@ -148,7 +148,7 @@ impl Control {
                     self.variant_labels.len() + 1,
                     |idx| {
                         if idx == 0 {
-                            crate::localization::ui_text("Preset not applied")
+                            "Preset not applied".into()
                         } else {
                             self.variant_labels[idx - 1].display.clone()
                         }
@@ -171,16 +171,16 @@ impl Control {
             }
         });
 
-        if let Some(control) = self.variant_controls.get_mut(&*variant_mut) {
-            if !matches!(control, SettingControl::None) {
-                ui.end_row();
+        if let Some(control) = self.variant_controls.get_mut(&*variant_mut)
+            && !matches!(control, SettingControl::None)
+        {
+            ui.end_row();
 
-                //fixes "cannot borrow `*session_variants` as mutable more than once at a time"
-                let variant = variant_mut.clone();
-                request = control
-                    .ui(ui, &mut session_variants_mut[&variant], false)
-                    .or(request);
-            }
+            //fixes "cannot borrow `*session_variants` as mutable more than once at a time"
+            let variant = variant_mut.clone();
+            request = control
+                .ui(ui, &mut session_variants_mut[&variant], false)
+                .or(request);
         }
 
         request

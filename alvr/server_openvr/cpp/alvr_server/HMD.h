@@ -28,12 +28,13 @@ public:
     void OnPoseUpdated(uint64_t targetTimestampNs, FfiDeviceMotion motion);
     void StartStreaming();
     void StopStreaming();
-    void SetViewsConfig(FfiViewsConfig config);
+    void SetViewParams(const FfiViewParams params[2]);
+    void SetProximityState(bool headsetIsWorn);
 
 private:
     vr::VRInputComponentHandle_t m_proximity;
 
-    FfiViewsConfig views_config;
+    FfiViewParams m_viewParams[2];
 
     bool m_baseComponentsInitialized;
     bool m_streamComponentsInitialized;
@@ -74,4 +75,7 @@ private:
     virtual void
     GetProjectionRaw(vr::EVREye eEye, float* pfLeft, float* pfRight, float* pfTop, float* pfBottom);
     virtual vr::DistortionCoordinates_t ComputeDistortion(vr::EVREye eEye, float fU, float fV);
+    virtual bool ComputeInverseDistortion(
+        vr::HmdVector2_t* pResult, vr::EVREye eEye, uint32_t unChannel, float fU, float fV
+    );
 };

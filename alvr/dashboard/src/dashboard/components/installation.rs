@@ -1,9 +1,6 @@
+use crate::dashboard::ServerRequest;
 use alvr_gui_common::theme;
-use alvr_packets::{FirewallRulesAction, ServerRequest};
-use eframe::{
-    egui::{Grid, Layout, RichText, Ui},
-    emath::Align,
-};
+use eframe::egui::{Frame, Grid, RichText, ScrollArea, Ui};
 use std::{
     path::PathBuf,
     time::{Duration, Instant},
@@ -46,48 +43,49 @@ impl InstallationTab {
         }
 
         ui.vertical_centered_justified(|ui| {
-            if ui.button("运行设置向导").clicked() {
+            if ui.button("Run setup wizard").clicked() {
                 requests.push(InstallationTabRequest::OpenSetupWizard);
             }
             ui.columns(2, |ui| {
-                if ui[0].button("添加防火墙规则").clicked() {
+                if ui[0].button("Add firewall rules").clicked() {
                     requests.push(InstallationTabRequest::ServerRequest(
-                        ServerRequest::FirewallRules(FirewallRulesAction::Add),
+                        ServerRequest::AddFirewallRules,
                     ));
                 }
-                if ui[1].button("移除防火墙规则").clicked() {
+                if ui[1].button("Remove firewall rules").clicked() {
                     requests.push(InstallationTabRequest::ServerRequest(
-                        ServerRequest::FirewallRules(FirewallRulesAction::Remove),
+                        ServerRequest::RemoveFirewallRules,
                     ));
                 }
             });
 
-            theme::card_frame(ui.ctx())
-                .fill(theme::palette(ui.ctx()).surface)
+            Frame::group(ui.style())
+                .fill(theme::SECTION_BG)
+                .inner_margin(theme::FRAME_PADDING)
                 .show(ui, |ui| {
-                    ui.vertical_centered(|ui| {
-                        ui.add_space(5.0);
-                        ui.label(RichText::new("已注册的 SteamVR 驱动").size(18.0));
+                    ui.vertical_centered_justified(|ui| {
+                        ui.label(RichText::new("Registered drivers").size(18.0));
                     });
 
                     Grid::new(0).num_columns(2).show(ui, |ui| {
                         for driver_path in &self.drivers {
-                            ui.horizontal(|ui| {
-                                ui.add_space(5.0);
-                                ui.label(driver_path.to_string_lossy());
-                            });
-                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                if ui.button("移除").clicked() {
-                                    requests.push(InstallationTabRequest::ServerRequest(
-                                        ServerRequest::UnregisterDriver(driver_path.clone()),
-                                    ));
-                                }
-                            });
+                            if ui.button("Remove").clicked() {
+                                requests.push(InstallationTabRequest::ServerRequest(
+                                    ServerRequest::UnregisterDriver(driver_path.clone()),
+                                ));
+                            }
+
+                            ScrollArea::new([true, false])
+                                .auto_shrink([false, false])
+                                .id_salt(driver_path)
+                                .show(ui, |ui| {
+                                    ui.label(driver_path.to_string_lossy());
+                                });
                             ui.end_row();
                         }
                     });
 
-                    if ui.button("注册 ALVR 驱动").clicked() {
+                    if ui.button("Register ALVR driver").clicked() {
                         requests.push(InstallationTabRequest::ServerRequest(
                             ServerRequest::RegisterAlvrDriver,
                         ));

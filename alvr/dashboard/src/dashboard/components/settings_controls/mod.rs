@@ -44,7 +44,7 @@ fn grid_flow_inline(ui: &mut Ui, allow_inline: bool) {
 }
 
 pub fn get_display_name(id: &str, strings: &HashMap<String, String>) -> String {
-    crate::localization::setting_name(id, strings, || {
+    strings.get("display_name").cloned().unwrap_or_else(|| {
         let mut chars = id.chars();
         chars.next().unwrap().to_uppercase().collect::<String>()
             + chars.as_str().replace('_', " ").as_str()
@@ -58,15 +58,17 @@ pub fn f64_eq(f1: f64, f2: f64) -> bool {
 }
 
 pub fn json_values_eq(a: &serde_json::Value, b: &serde_json::Value) -> bool {
-    if let (serde_json::Value::Number(n1), serde_json::Value::Number(n2)) = (a, b) {
-        // Note: is_f64() will exclude integers, while just as_f64() will silently do the conversion
-        if n1.is_f64() || n2.is_f64() {
-            if let (Some(f1), Some(f2)) = (n1.as_f64(), n2.as_f64()) {
-                return f64_eq(f1, f2);
-            }
-        }
+    // Note: is_f64() will exclude integers, while just as_f64() will silently do the conversion
+    if let serde_json::Value::Number(n1) = a
+        && let serde_json::Value::Number(n2) = b
+        && (n1.is_f64() || n2.is_f64())
+        && let Some(f1) = n1.as_f64()
+        && let Some(f2) = n2.as_f64()
+    {
+        f64_eq(f1, f2)
+    } else {
+        a == b
     }
-    a == b
 }
 
 #[derive(Clone)]
@@ -172,7 +174,7 @@ impl SettingControl {
             Self::Dictionary(control) => control.ui(ui, session_fragment, allow_inline),
             Self::None => {
                 grid_flow_inline(ui, allow_inline);
-                ui.add_enabled_ui(false, |ui| ui.label("尚未实现的界面"));
+                ui.add_enabled_ui(false, |ui| ui.label("Unimplemented UI"));
 
                 None
             }

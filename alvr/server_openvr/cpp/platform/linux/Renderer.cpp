@@ -74,8 +74,9 @@ Renderer::Renderer(
     d.haveCalibratedTimestamps = checkExtension(VK_EXT_CALIBRATED_TIMESTAMPS_EXTENSION_NAME);
 
     if (!checkExtension(VK_KHR_PUSH_DESCRIPTOR_EXTENSION_NAME)) {
-        throw std::runtime_error("Vulkan: Required extension " VK_KHR_PUSH_DESCRIPTOR_EXTENSION_NAME
-                                 " not available");
+        throw std::runtime_error(
+            "Vulkan: Required extension " VK_KHR_PUSH_DESCRIPTOR_EXTENSION_NAME " not available"
+        );
     }
 
 #define VK_LOAD_PFN(name) d.name = (PFN_##name)vkGetInstanceProcAddr(m_inst, #name)
@@ -1133,10 +1134,18 @@ void RenderPipeline::SetShader(const unsigned char* data, unsigned len) {
 }
 
 void RenderPipeline::Build() {
+    VkPushConstantRange pushConstantRange = {};
+    pushConstantRange.stageFlags = VK_SHADER_STAGE_COMPUTE_BIT;
+    pushConstantRange.size = m_pushConstantSize;
+
     VkPipelineLayoutCreateInfo pipelineLayoutInfo = {};
     pipelineLayoutInfo.sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO;
     pipelineLayoutInfo.setLayoutCount = 1;
     pipelineLayoutInfo.pSetLayouts = &r->m_descriptorLayout;
+    if (m_pushConstant) {
+        pipelineLayoutInfo.pushConstantRangeCount = 1;
+        pipelineLayoutInfo.pPushConstantRanges = &pushConstantRange;
+    }
     VK_CHECK(vkCreatePipelineLayout(r->m_dev, &pipelineLayoutInfo, nullptr, &m_pipelineLayout));
 
     VkSpecializationInfo specInfo = {};
@@ -1163,6 +1172,17 @@ void RenderPipeline::Build() {
 
 void RenderPipeline::Render(VkImageView in, VkImageView out, VkRect2D outSize) {
     vkCmdBindPipeline(r->m_commandBuffer, VK_PIPELINE_BIND_POINT_COMPUTE, m_pipeline);
+
+    if (m_pushConstant) {
+        vkCmdPushConstants(
+            r->m_commandBuffer,
+            m_pipelineLayout,
+            VK_SHADER_STAGE_COMPUTE_BIT,
+            0,
+            m_pushConstantSize,
+            m_pushConstant
+        );
+    }
 
     VkDescriptorImageInfo descriptorImageInfoIn = {};
     descriptorImageInfoIn.imageView = in;
