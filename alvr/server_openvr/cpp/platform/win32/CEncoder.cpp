@@ -32,6 +32,7 @@ void CEncoder::Initialize(std::shared_ptr<CD3DRender> d3dRender) {
             return;
         } catch (Exception e) {
             swException = e;
+            m_videoEncoder.reset();
         }
     }
 #endif
@@ -43,6 +44,7 @@ void CEncoder::Initialize(std::shared_ptr<CD3DRender> d3dRender) {
         return;
     } catch (Exception e) {
         vceException = e;
+        m_videoEncoder.reset();
     }
     try {
         Debug("Try to use VideoEncoderNVENC.\n");
@@ -52,6 +54,7 @@ void CEncoder::Initialize(std::shared_ptr<CD3DRender> d3dRender) {
         return;
     } catch (Exception e) {
         nvencException = e;
+        m_videoEncoder.reset();
     }
 #ifdef ALVR_GPL
     try {
@@ -61,6 +64,7 @@ void CEncoder::Initialize(std::shared_ptr<CD3DRender> d3dRender) {
         return;
     } catch (Exception e) {
         swException = e;
+        m_videoEncoder.reset();
     }
     throw MakeException(
         "All VideoEncoder are not available. VCE: %s, NVENC: %s, SW: %s",
@@ -116,7 +120,7 @@ void CEncoder::Run() {
         if (m_bExiting)
             break;
 
-        if (m_FrameRender->GetTexture()) {
+        if (m_videoEncoder && m_FrameRender && m_FrameRender->GetTexture()) {
             m_videoEncoder->Transmit(
                 m_FrameRender->GetTexture().Get(),
                 m_presentationTime,

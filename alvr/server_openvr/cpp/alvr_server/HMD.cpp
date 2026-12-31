@@ -249,12 +249,15 @@ void Hmd::StartStreaming() {
             m_encoder->Initialize(m_D3DRender);
         } catch (Exception e) {
             Error(
-                "Your GPU does not meet the requirements for video encoding. %s %s\n%s %s\n",
+                "Your GPU (%ls) does not meet the requirements for video encoding. %s %s\n%s %s\n",
+                m_adapterName.c_str(),
                 "If you get this error after changing some settings, you can revert them by",
                 "deleting the file \"session.json\" in the installation folder.",
                 "Failed to initialize CEncoder:",
                 e.what()
             );
+            m_encoder.reset();
+            return;
         }
         m_encoder->Start();
 

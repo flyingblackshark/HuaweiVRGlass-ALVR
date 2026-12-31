@@ -442,7 +442,7 @@ void SetTracking(
 }
 
 void VideoErrorReportReceive() {
-    if (g_driver_provider.hmd) {
+    if (g_driver_provider.hmd && g_driver_provider.hmd->m_encoder) {
         g_driver_provider.hmd->m_encoder->OnPacketLoss();
     }
 }
