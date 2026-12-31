@@ -1,13 +1,12 @@
 //===================== Copyright (c) Valve Corporation. All Rights Reserved. ======================
 #include "d3drender.h"
+#include "alvr_server/Logger.h"
 #include <D3d11_4.h>
 #include <Evntprov.h>
 
 #pragma comment( lib, "dxgi.lib" )
 #pragma comment( lib, "d3d11.lib" )
 #pragma comment( lib, "Rpcrt4.lib" )
-
-#define Log( ... )
 
 namespace
 {
@@ -45,7 +44,7 @@ namespace
 
 	bool CreateDevice( IDXGIAdapter *pDXGIAdapter, ID3D11Device **pD3D11Device, ID3D11DeviceContext **pD3D11Context )
 	{
-		UINT creationFlags = 0;
+		UINT creationFlags = D3D11_CREATE_DEVICE_VIDEO_SUPPORT;
 #if _DEBUG
 		creationFlags |= D3D11_CREATE_DEVICE_DEBUG;
 #endif
@@ -54,32 +53,48 @@ namespace
 		HRESULT hRes = D3D11CreateDevice( pDXGIAdapter, D3D_DRIVER_TYPE_UNKNOWN, NULL, creationFlags, NULL, 0, D3D11_SDK_VERSION, pD3D11Device, &eFeatureLevel, pD3D11Context );
 #if _DEBUG
 		// CreateDevice fails on Win10 in debug if the Win10 SDK isn't installed.
-		if ( pD3D11Device == NULL )
-		{
-			hRes = D3D11CreateDevice( pDXGIAdapter, D3D_DRIVER_TYPE_UNKNOWN, NULL, 0, NULL, 0, D3D11_SDK_VERSION, pD3D11Device, &eFeatureLevel, pD3D11Context );
-		}
-#endif
 		if ( FAILED( hRes ) )
 		{
-			Log( "Failed to create D3D11 device! (err=%u)", hRes );
+			Warn( "D3D11CreateDevice with D3D11_CREATE_DEVICE_DEBUG failed (hr=0x%08X), retrying without debug layer", (unsigned int)hRes );
+			creationFlags &= ~D3D11_CREATE_DEVICE_DEBUG;
+			hRes = D3D11CreateDevice( pDXGIAdapter, D3D_DRIVER_TYPE_UNKNOWN, NULL, creationFlags, NULL, 0, D3D11_SDK_VERSION, pD3D11Device, &eFeatureLevel, pD3D11Context );
+		}
+#endif
+		if ( FAILED( hRes ) && ( creationFlags & D3D11_CREATE_DEVICE_VIDEO_SUPPORT ) )
+		{
+			Warn( "D3D11CreateDevice with D3D11_CREATE_DEVICE_VIDEO_SUPPORT failed (hr=0x%08X), retrying without video support", (unsigned int)hRes );
+			creationFlags &= ~D3D11_CREATE_DEVICE_VIDEO_SUPPORT;
+			hRes = D3D11CreateDevice( pDXGIAdapter, D3D_DRIVER_TYPE_UNKNOWN, NULL, creationFlags, NULL, 0, D3D11_SDK_VERSION, pD3D11Device, &eFeatureLevel, pD3D11Context );
+		}
+		if ( FAILED( hRes ) )
+		{
+			Error( "Failed to create D3D11 device! (hr=0x%08X)", (unsigned int)hRes );
 			return false;
 		}
 
 		if ( eFeatureLevel < D3D_FEATURE_LEVEL_11_0 )
 		{
-			Log( "DX11 level hardware required!" );
+			Error( "DX11 level hardware required! (featureLevel=0x%x)", (unsigned int)eFeatureLevel );
+			SAFE_RELEASE( *pD3D11Context );
+			SAFE_RELEASE( *pD3D11Device );
 			return false;
 		}
+
+		Info(
+			"Created D3D11 device (featureLevel=0x%x, videoSupport=%s)",
+			(unsigned int)eFeatureLevel,
+			( creationFlags & D3D11_CREATE_DEVICE_VIDEO_SUPPORT ) ? "enabled" : "disabled"
+		);
 
 		ID3D11Multithread *D3D11Multithread = NULL;
 		HRESULT hr = (*pD3D11Context)->QueryInterface(__uuidof(ID3D11Multithread), (void **)&D3D11Multithread);
 		if (SUCCEEDED(hr)) {
-			Log("Successfully get ID3D11Multithread interface. We set SetMultithreadProtected(TRUE)");
+			Info("Successfully got ID3D11Multithread interface. Setting SetMultithreadProtected(TRUE)");
 			D3D11Multithread->SetMultithreadProtected(TRUE);
 			D3D11Multithread->Release();
 		}
 		else {
-			Log("Failed to get ID3D11Multithread interface. Ignore.");
+			Warn("Failed to get ID3D11Multithread interface (hr=0x%08X). Ignore.", (unsigned int)hr);
 		}
 
 		return true;
@@ -124,16 +139,18 @@ CD3DRender::CD3DRender()
 	// Initialize DXGI
 	{
 		// Need to use DXGI 1.1 for shared texture support.
-		IDXGIFactory1 *pDXGIFactory1;
-		if ( FAILED( CreateDXGIFactory1( __uuidof( IDXGIFactory1 ), ( void ** )&pDXGIFactory1 ) ) )
+		IDXGIFactory1 *pDXGIFactory1 = NULL;
+		HRESULT hr = CreateDXGIFactory1( __uuidof( IDXGIFactory1 ), ( void ** )&pDXGIFactory1 );
+		if ( FAILED( hr ) )
 		{
-			Log( "Failed to create DXGIFactory1!" );
+			Error( "Failed to create DXGIFactory1! (hr=0x%08X)", (unsigned int)hr );
 			return;
 		}
-		else if ( FAILED( pDXGIFactory1->QueryInterface( __uuidof( IDXGIFactory ), ( void ** )&m_pDXGIFactory ) ) )
+		hr = pDXGIFactory1->QueryInterface( __uuidof( IDXGIFactory ), ( void ** )&m_pDXGIFactory );
+		if ( FAILED( hr ) )
 		{
 			pDXGIFactory1->Release();
-			Log( "Failed to get DXGIFactory interface!" );
+			Error( "Failed to get DXGIFactory interface! (hr=0x%08X)", (unsigned int)hr );
 			return;
 		}
 		pDXGIFactory1->Release();
@@ -144,6 +161,7 @@ CD3DRender::CD3DRender()
 //--------------------------------------------------------------------------------------------------
 CD3DRender::~CD3DRender()
 {
+	Shutdown();
 	SAFE_RELEASE( m_pDXGIFactory );
 }
 
@@ -217,7 +235,7 @@ bool CD3DRender::GetAdapterInfo( int32_t *pAdapterIndex, std::wstring &adapterNa
 //--------------------------------------------------------------------------------------------------
 ID3D11Texture2D *CD3DRender::GetSharedTexture( HANDLE hSharedTexture )
 {
-	if ( !hSharedTexture )
+	if ( !hSharedTexture || !m_pD3D11Device )
 		return NULL;
 
 	for ( SharedTextures_t::iterator it = m_SharedTextureCache.begin();
@@ -229,15 +247,43 @@ ID3D11Texture2D *CD3DRender::GetSharedTexture( HANDLE hSharedTexture )
 		}
 	}
 
-	ID3D11Texture2D *pTexture;
-	if ( SUCCEEDED( m_pD3D11Device->OpenSharedResource(
-		hSharedTexture, __uuidof( ID3D11Texture2D ), ( void ** )&pTexture ) ) )
+	ID3D11Texture2D *pTexture = NULL;
+	HRESULT hr = m_pD3D11Device->OpenSharedResource(
+		hSharedTexture, __uuidof( ID3D11Texture2D ), ( void ** )&pTexture );
+	if ( FAILED( hr ) )
+	{
+		ID3D11Device1 *pDevice1 = NULL;
+		HRESULT qiHr = m_pD3D11Device->QueryInterface(
+			__uuidof( ID3D11Device1 ), ( void ** )&pDevice1 );
+		if ( SUCCEEDED( qiHr ) && pDevice1 )
+		{
+			hr = pDevice1->OpenSharedResource1(
+				hSharedTexture, __uuidof( ID3D11Texture2D ), ( void ** )&pTexture );
+			pDevice1->Release();
+		}
+		else
+		{
+			LogPeriod(
+				"GetSharedTexture",
+				"Failed to query ID3D11Device1 for OpenSharedResource1 fallback (hr=0x%08X)",
+				(unsigned int)qiHr
+			);
+		}
+	}
+
+	if ( SUCCEEDED( hr ) && pTexture )
 	{
 		SharedTextureEntry_t entry { hSharedTexture, pTexture };
 		m_SharedTextureCache.push_back( entry );
 		return pTexture;
 	}
 
+	LogPeriod(
+		"GetSharedTexture",
+		"Failed to open shared texture handle %p (hr=0x%08X)",
+		hSharedTexture,
+		(unsigned int)hr
+	);
 	return NULL;
 }
 
@@ -289,6 +335,11 @@ bool CD3DRender::Initialize( uint32_t nDisplayWidth, uint32_t nDisplayHeight )
 void CD3DRender::Shutdown()
 {
 	SetFullscreen( FALSE );
+	for ( auto &entry : m_SharedTextureCache )
+	{
+		SAFE_RELEASE( entry.m_pTexture );
+	}
+	m_SharedTextureCache.clear();
 	SAFE_RELEASE( m_pD3D11Context );
 	SAFE_RELEASE( m_pD3D11Device );
 	SAFE_RELEASE( m_pDXGISwapChain );
@@ -322,9 +373,10 @@ bool CD3DRender::CreateSwapChain( HWND hWnd, const DXGI_RATIONAL &refreshRate )
 
 	DXGI_MODE_DESC modeOut = modeDesc;
 
-	if ( FAILED( m_pDXGIOutput->FindClosestMatchingMode( &modeDesc, &modeOut, m_pD3D11Device ) ) )
+	HRESULT hr = m_pDXGIOutput->FindClosestMatchingMode( &modeDesc, &modeOut, m_pD3D11Device );
+	if ( FAILED( hr ) )
 	{
-		Log( "Failed to find closest matching mode!" );
+		Error( "Failed to find closest matching mode! (hr=0x%08X)", (unsigned int)hr );
 		return false;
 	}
 
@@ -342,9 +394,10 @@ bool CD3DRender::CreateSwapChain( HWND hWnd, const DXGI_RATIONAL &refreshRate )
 	swapChainDesc.SwapEffect = DXGI_SWAP_EFFECT_DISCARD;
 	swapChainDesc.Flags = DXGI_SWAP_CHAIN_FLAG_ALLOW_MODE_SWITCH;
 
-	if ( FAILED( m_pDXGIFactory->CreateSwapChain( m_pD3D11Device, &swapChainDesc, &m_pDXGISwapChain ) ) )
+	hr = m_pDXGIFactory->CreateSwapChain( m_pD3D11Device, &swapChainDesc, &m_pDXGISwapChain );
+	if ( FAILED( hr ) )
 	{
-		Log( "Failed to create swap chain!" );
+		Error( "Failed to create swap chain! (hr=0x%08X)", (unsigned int)hr );
 		return false;
 	}
 

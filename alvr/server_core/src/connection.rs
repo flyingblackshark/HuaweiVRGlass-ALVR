@@ -167,6 +167,7 @@ pub fn contruct_openvr_config(session: &SessionConfig) -> OpenvrConfig {
         enable_vive_tracker_proxy: settings.headset.enable_vive_tracker_proxy,
         minimum_idr_interval_ms: settings.connection.minimum_idr_interval_ms,
         adapter_index: settings.video.adapter_index,
+        acquire_sync_timeout_ms: settings.video.acquire_sync_timeout_ms,
         codec: settings.video.preferred_codec as _,
         h264_profile: settings.video.encoder_config.h264_profile as u32,
         rate_control_mode: settings.video.encoder_config.rate_control_mode as u32,

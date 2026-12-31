@@ -39,6 +39,7 @@ pub struct OpenvrConfig {
     pub enable_vive_tracker_proxy: bool,
     pub minimum_idr_interval_ms: u64,
     pub adapter_index: u32,
+    pub acquire_sync_timeout_ms: u32,
     pub codec: u8,
     pub h264_profile: u32,
     pub refresh_rate: u32,
@@ -146,6 +147,7 @@ impl Default for SessionConfig {
                 target_eye_resolution_width: 800,
                 target_eye_resolution_height: 900,
                 adapter_index: 0,
+                acquire_sync_timeout_ms: 50,
                 refresh_rate: 60,
                 controllers_enabled: false,
                 body_tracking_vive_enabled: false,
@@ -626,6 +628,13 @@ mod tests {
         }
 
         assert_eq!(settings.video.preferred_fps, 72.0);
+        assert_eq!(settings.video.acquire_sync_timeout_ms, 50);
+    }
+
+    #[test]
+    fn test_openvr_config_acquire_sync_timeout_default() {
+        let session = SessionConfig::default();
+        assert_eq!(session.openvr_config.acquire_sync_timeout_ms, 50);
     }
 
     #[test]

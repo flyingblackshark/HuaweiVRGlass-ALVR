@@ -802,6 +802,15 @@ If you want to reduce the amount of pixelation on the edges, increase the center
     #[schema(flag = "steamvr-restart")]
     pub adapter_index: u32,
 
+    #[cfg_attr(not(target_os = "windows"), schema(flag = "hidden"))]
+    #[schema(strings(
+        display_name = "AcquireSync timeout",
+        help = "Timeout in milliseconds when waiting for the SteamVR compositor keyed mutex before dropping a frame."
+    ))]
+    #[schema(gui(slider(min = 1, max = 1000)), suffix = "ms")]
+    #[schema(flag = "steamvr-restart")]
+    pub acquire_sync_timeout_ms: u32,
+
     pub clientside_foveation: Switch<ClientsideFoveationConfig>,
 
     #[schema(strings(
@@ -1667,6 +1676,7 @@ pub fn session_settings_default() -> SettingsDefault {
                 },
             },
             adapter_index: 0,
+            acquire_sync_timeout_ms: 50,
             transcoding_view_resolution: view_resolution.clone(),
             emulated_headset_view_resolution: view_resolution,
             preferred_fps: 72.,

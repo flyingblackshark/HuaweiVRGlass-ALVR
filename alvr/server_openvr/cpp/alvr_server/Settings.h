@@ -22,6 +22,7 @@ public:
     int32_t m_recommendedTargetWidth;
     int32_t m_recommendedTargetHeight;
     int32_t m_nAdapterIndex;
+    uint32_t m_acquireSyncTimeoutMs = 50;
     std::string m_captureFrameDir;
 
     bool m_enableFoveatedEncoding;

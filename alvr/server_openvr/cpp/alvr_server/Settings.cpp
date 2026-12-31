@@ -44,6 +44,13 @@ void Settings::Load() {
         m_recommendedTargetWidth = config.get("target_eye_resolution_width").get<int64_t>() * 2;
         m_recommendedTargetHeight = config.get("target_eye_resolution_height").get<int64_t>();
         m_nAdapterIndex = (int32_t)config.get("adapter_index").get<int64_t>();
+        const auto& acquireSyncTimeout = config.get("acquire_sync_timeout_ms");
+        if (acquireSyncTimeout.is<int64_t>()) {
+            int64_t timeoutMs = acquireSyncTimeout.get<int64_t>();
+            m_acquireSyncTimeoutMs = timeoutMs > 0 ? (uint32_t)timeoutMs : 50;
+        } else {
+            m_acquireSyncTimeoutMs = 50;
+        }
         m_captureFrameDir = config.get("capture_frame_dir").get<std::string>();
 
         m_enableFoveatedEncoding = config.get("enable_foveated_encoding").get<bool>();

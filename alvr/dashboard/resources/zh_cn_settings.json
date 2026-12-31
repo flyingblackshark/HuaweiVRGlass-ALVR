@@ -1,4 +1,5 @@
 {
+  "acquire_sync_timeout_ms": "AcquireSync 超时时长",
   "activation_delay": "激活延迟",
   "adapt_to_framerate": "适应帧率",
   "adapter_index": "显卡适配器索引",
