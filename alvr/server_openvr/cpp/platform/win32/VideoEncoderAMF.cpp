@@ -708,9 +708,9 @@ void VideoEncoderAMF::Shutdown() {
     delete m_pipeline;
 
     for (auto& component : m_amfComponents) {
-        component->Release();
-        delete component;
+        component->Terminate();
     }
+    m_amfComponents.clear();
 
     m_amfContext->Terminate();
     m_amfContext = NULL;
@@ -732,17 +732,32 @@ void VideoEncoderAMF::Transmit(
     auto params = GetDynamicEncoderParams();
     if (params.updated) {
         amf_int64 bitRateIn = params.bitrate_bps / params.framerate * m_refreshRate; // in bits
+        if (bitRateIn > 1'000'000'000) {
+            if (bitRateIn > 1'010'000'000) {
+                Warn(
+                    "Bitrate (%lld bps) exceeds AMF maximum of 1 Gbps. Clamping to 1 Gbps.",
+                    static_cast<long long>(bitRateIn)
+                );
+            }
+            bitRateIn = 1'000'000'000;
+        }
         if (m_codec == ALVR_CODEC_H264) {
             m_amfComponents.back()->SetProperty(AMF_VIDEO_ENCODER_TARGET_BITRATE, bitRateIn);
             m_amfComponents.back()->SetProperty(AMF_VIDEO_ENCODER_PEAK_BITRATE, bitRateIn);
             m_amfComponents.back()->SetProperty(
                 AMF_VIDEO_ENCODER_VBV_BUFFER_SIZE, bitRateIn / m_refreshRate * 1.1
             );
-        } else {
+        } else if (m_codec == ALVR_CODEC_HEVC) {
             m_amfComponents.back()->SetProperty(AMF_VIDEO_ENCODER_HEVC_TARGET_BITRATE, bitRateIn);
             m_amfComponents.back()->SetProperty(AMF_VIDEO_ENCODER_HEVC_PEAK_BITRATE, bitRateIn);
             m_amfComponents.back()->SetProperty(
                 AMF_VIDEO_ENCODER_HEVC_VBV_BUFFER_SIZE, bitRateIn / m_refreshRate * 1.1
+            );
+        } else {
+            m_amfComponents.back()->SetProperty(AMF_VIDEO_ENCODER_AV1_TARGET_BITRATE, bitRateIn);
+            m_amfComponents.back()->SetProperty(AMF_VIDEO_ENCODER_AV1_PEAK_BITRATE, bitRateIn);
+            m_amfComponents.back()->SetProperty(
+                AMF_VIDEO_ENCODER_AV1_VBV_BUFFER_SIZE, bitRateIn / m_refreshRate * 1.1
             );
         }
 
