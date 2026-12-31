@@ -157,6 +157,26 @@ impl HuaweiFramebufferRenderer {
     }
 }
 
+fn pre_draw_invalidation_attachments(framebuffer: i32) -> [u32; 3] {
+    if framebuffer == 0 {
+        [gl::COLOR, gl::DEPTH, gl::STENCIL]
+    } else {
+        [
+            gl::COLOR_ATTACHMENT0,
+            gl::DEPTH_ATTACHMENT,
+            gl::STENCIL_ATTACHMENT,
+        ]
+    }
+}
+
+fn post_draw_invalidation_attachments(framebuffer: i32) -> [u32; 2] {
+    if framebuffer == 0 {
+        [gl::DEPTH, gl::STENCIL]
+    } else {
+        [gl::DEPTH_ATTACHMENT, gl::STENCIL_ATTACHMENT]
+    }
+}
+
 struct HuaweiStreamResources {
     program: gl::Program,
     view_idx_uloc: gl::UniformLocation,
@@ -289,12 +309,20 @@ impl HuaweiStreamRenderer {
                 );
             }
 
+            ck!(gl.invalidate_framebuffer(
+                gl::DRAW_FRAMEBUFFER,
+                &pre_draw_invalidation_attachments(framebuffer),
+            ));
             ck!(gl.use_program(Some(resources.program)));
             ck!(gl.active_texture(gl::TEXTURE0));
             ck!(gl.bind_texture(GL_TEXTURE_EXTERNAL_OES, Some(resources.surface_texture)));
             ck!(gl.bind_sampler(0, None));
             ck!(gl.uniform_1_i32(Some(&resources.view_idx_uloc), eye as i32));
             ck!(gl.draw_arrays(gl::TRIANGLE_STRIP, 0, 4));
+            ck!(gl.invalidate_framebuffer(
+                gl::DRAW_FRAMEBUFFER,
+                &post_draw_invalidation_attachments(framebuffer),
+            ));
         }
 
         gl.flush();
@@ -314,5 +342,38 @@ impl HuaweiStreamRenderer {
             );
             self.logged_eyes.set(self.logged_eyes.get() | eye_bit);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn default_framebuffer_invalidation_attachments() {
+        assert_eq!(
+            pre_draw_invalidation_attachments(0),
+            [gl::COLOR, gl::DEPTH, gl::STENCIL]
+        );
+        assert_eq!(
+            post_draw_invalidation_attachments(0),
+            [gl::DEPTH, gl::STENCIL]
+        );
+    }
+
+    #[test]
+    fn fbo_invalidation_attachments() {
+        assert_eq!(
+            pre_draw_invalidation_attachments(7),
+            [
+                gl::COLOR_ATTACHMENT0,
+                gl::DEPTH_ATTACHMENT,
+                gl::STENCIL_ATTACHMENT,
+            ]
+        );
+        assert_eq!(
+            post_draw_invalidation_attachments(7),
+            [gl::DEPTH_ATTACHMENT, gl::STENCIL_ATTACHMENT]
+        );
     }
 }

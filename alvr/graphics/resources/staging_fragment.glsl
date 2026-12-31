@@ -1,7 +1,7 @@
 #version 300 es
 #extension GL_OES_EGL_image_external_essl3 : enable
 
-precision highp float;
+precision mediump float;
 precision highp int;
 
 uniform samplerExternalOES tex;
@@ -10,7 +10,7 @@ uniform samplerExternalOES tex;
 const float LIMITED_MIN = 16.0 / 255.0;
 const float LIMITED_MAX = 235.0 / 255.0;
 
-in vec2 uv;
+in highp vec2 uv;
 out vec4 out_color;
 
 void main() {
