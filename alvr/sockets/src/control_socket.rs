@@ -53,7 +53,7 @@ fn framed_recv<R: DeserializeOwned>(
         let mut payload_length_bytes = [0; FRAMED_PREFIX_LENGTH];
 
         loop {
-            let count = socket.peek(&mut payload_length_bytes).handle_try_again()?;
+            let count = TcpStream::peek(socket, &mut payload_length_bytes).handle_try_again()?;
             if count == FRAMED_PREFIX_LENGTH {
                 break;
             } else if Instant::now() > deadline {

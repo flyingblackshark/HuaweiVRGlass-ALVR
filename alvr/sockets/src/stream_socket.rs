@@ -24,7 +24,7 @@ use alvr_session::{DscpTos, SocketBufferSize, SocketProtocol};
 use serde::{de::DeserializeOwned, Serialize};
 use std::{
     cmp::Ordering,
-    collections::{HashMap, HashSet},
+    collections::HashMap,
     marker::PhantomData,
     mem,
     net::{IpAddr, TcpListener, UdpSocket},
@@ -311,7 +311,10 @@ impl StreamSocketBuilder {
                     let (send_socket, receive_socket) =
                         tcp::accept_from_server(&listener, Some(server_ip), timeout)?;
 
-                    (Box::new(send_socket), Box::new(receive_socket))
+                    (
+                        Box::new(send_socket),
+                        Box::new(tcp::BufferedTcpReader::new(receive_socket)),
+                    )
                 }
             };
 
@@ -358,7 +361,10 @@ impl StreamSocketBuilder {
                         recv_buffer_bytes,
                     )?;
 
-                    (Box::new(send_socket), Box::new(receive_socket))
+                    (
+                        Box::new(send_socket),
+                        Box::new(tcp::BufferedTcpReader::new(receive_socket)),
+                    )
                 }
             };
 
@@ -387,15 +393,52 @@ struct RecvState {
     should_discard: bool,
 }
 
+#[derive(Default)]
+struct ShardBitset {
+    words: Vec<u64>,
+    received_count: usize,
+}
+
+impl ShardBitset {
+    fn reset(&mut self, shards_count: usize) {
+        let word_count = shards_count.div_ceil(64);
+        self.words.clear();
+        self.words.resize(word_count, 0);
+        self.received_count = 0;
+    }
+
+    fn insert(&mut self, shard_index: usize) -> bool {
+        let word_idx = shard_index / 64;
+        if word_idx >= self.words.len() {
+            self.words.resize(word_idx + 1, 0);
+        }
+
+        let bit_mask = 1u64 << (shard_index % 64);
+        let word = &mut self.words[word_idx];
+        if (*word & bit_mask) == 0 {
+            *word |= bit_mask;
+            self.received_count += 1;
+            true
+        } else {
+            false
+        }
+    }
+
+    fn len(&self) -> usize {
+        self.received_count
+    }
+}
+
 struct InProgressPacket {
     buffer: Vec<u8>,
     buffer_length: usize,
-    received_shard_indices: HashSet<usize>,
+    received_shard_indices: ShardBitset,
 }
 
 struct StreamRecvComponents {
     used_buffer_sender: mpsc::Sender<Vec<u8>>,
     used_buffer_receiver: mpsc::Receiver<Vec<u8>>,
+    used_bitsets: Vec<ShardBitset>,
     packet_queue: mpsc::Sender<ReconstructedPacket>,
     in_progress_packets: HashMap<u32, InProgressPacket>,
     discarded_shards_sink: InProgressPacket,
@@ -445,12 +488,13 @@ impl StreamSocket {
             StreamRecvComponents {
                 used_buffer_sender: used_buffer_sender.clone(),
                 used_buffer_receiver,
+                used_bitsets: Vec::with_capacity(max_concurrent_buffers),
                 packet_queue: packet_sender,
                 in_progress_packets: HashMap::new(),
                 discarded_shards_sink: InProgressPacket {
                     buffer: vec![],
                     buffer_length: 0,
-                    received_shard_indices: HashSet::new(),
+                    received_shard_indices: ShardBitset::default(),
                 },
             },
         );
@@ -530,18 +574,19 @@ impl StreamSocket {
             // in progress packets, chances are these buffers are "dead" because one of their shards
             // has been dropped by the network.
             let idx = *components.in_progress_packets.iter().next()?.0;
-            Some(components.in_progress_packets.remove(&idx).unwrap().buffer)
+            let packet = components.in_progress_packets.remove(&idx).unwrap();
+            components.used_bitsets.push(packet.received_shard_indices);
+            Some(packet.buffer)
         }) {
             // NB: Can't use entry pattern because we want to allow bailing out on the line above
+            let mut received_shard_indices = components.used_bitsets.pop().unwrap_or_default();
+            received_shard_indices.reset(shard_recv_state_mut.shards_count);
             components.in_progress_packets.insert(
                 shard_recv_state_mut.packet_index,
                 InProgressPacket {
                     buffer,
                     buffer_length: 0,
-                    // todo: find a way to skipping this allocation
-                    received_shard_indices: HashSet::with_capacity(
-                        shard_recv_state_mut.shards_count,
-                    ),
+                    received_shard_indices,
                 },
             );
             components
@@ -610,7 +655,9 @@ impl StreamSocket {
         }
 
         // Check if packet is complete and send
-        if in_progress_packet.received_shard_indices.len() == shard_recv_state_mut.shards_count {
+        if !shard_recv_state_mut.should_discard
+            && in_progress_packet.received_shard_indices.len() == shard_recv_state_mut.shards_count
+        {
             let size = in_progress_packet.buffer_length;
             if self.logged_reconstructed_packets < 12 {
                 warn!(
@@ -623,15 +670,16 @@ impl StreamSocket {
                 );
                 self.logged_reconstructed_packets += 1;
             }
+            let packet = components
+                .in_progress_packets
+                .remove(&shard_recv_state_mut.packet_index)
+                .unwrap();
+            components.used_bitsets.push(packet.received_shard_indices);
             components
                 .packet_queue
                 .send(ReconstructedPacket {
                     index: shard_recv_state_mut.packet_index,
-                    buffer: components
-                        .in_progress_packets
-                        .remove(&shard_recv_state_mut.packet_index)
-                        .unwrap()
-                        .buffer,
+                    buffer: packet.buffer,
                     size,
                 })
                 .ok();
@@ -643,8 +691,9 @@ impl StreamSocket {
                 let idx = *idx; // fix borrow rule
                 let packet = components.in_progress_packets.remove(&idx).unwrap();
 
-                // Recycle buffer
+                // Recycle buffer and bitset
                 components.used_buffer_sender.send(packet.buffer).ok();
+                components.used_bitsets.push(packet.received_shard_indices);
             }
         }
 
@@ -652,5 +701,349 @@ impl StreamSocket {
         self.shard_recv_state = None;
 
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use alvr_common::ConnectionError;
+    use std::{net::Ipv4Addr, thread};
+
+    fn unwrap_con<T>(res: ConResult<T>) -> T {
+        res.unwrap_or_else(|e| panic!("unexpected ConnectionError: {e}"))
+    }
+
+    fn unwrap_con_err<T>(res: ConResult<T>) -> ConnectionError {
+        match res {
+            Err(e) => e,
+            Ok(_) => panic!("expected ConnectionError, got Ok"),
+        }
+    }
+
+    #[test]
+    fn shard_bitset_tracks_single_and_multi_hundred_shards_and_reuses_buffer() {
+        let mut bitset = ShardBitset::default();
+
+        // Single-shard packet
+        bitset.reset(1);
+        assert_eq!(bitset.len(), 0);
+        assert!(bitset.insert(0));
+        assert!(!bitset.insert(0)); // duplicate
+        assert_eq!(bitset.len(), 1);
+
+        // Multi-hundred-shard packet (300 shards -> 5 u64 words)
+        const SHARDS: usize = 300;
+        bitset.reset(SHARDS);
+        assert_eq!(bitset.len(), 0);
+        let initial_ptr = bitset.words.as_ptr();
+        let initial_cap = bitset.words.capacity();
+        assert!(initial_cap >= 5);
+
+        // Insert out-of-order: odd indices descending, then even indices ascending, with duplicates
+        for idx in (1..SHARDS).step_by(2).rev() {
+            assert!(bitset.insert(idx));
+        }
+        assert_eq!(bitset.len(), SHARDS / 2);
+
+        // Re-inserting existing indices must not change count
+        for idx in [1, 63, 65, 127, 129, 255, 299] {
+            assert!(!bitset.insert(idx));
+        }
+        assert_eq!(bitset.len(), SHARDS / 2);
+
+        for idx in (0..SHARDS).step_by(2) {
+            assert!(bitset.insert(idx));
+        }
+        assert_eq!(bitset.len(), SHARDS);
+
+        // Resetting for a packet of <= 300 shards must reuse the exact same Vec<u64> allocation
+        bitset.reset(200);
+        assert_eq!(bitset.len(), 0);
+        assert_eq!(bitset.words.as_ptr(), initial_ptr);
+        assert_eq!(bitset.words.capacity(), initial_cap);
+
+        // In-order insertion after reset
+        for idx in 0..200 {
+            assert!(bitset.insert(idx));
+        }
+        assert_eq!(bitset.len(), 200);
+        assert!(!bitset.insert(199));
+        assert_eq!(bitset.len(), 200);
+        assert_eq!(bitset.words.as_ptr(), initial_ptr);
+    }
+
+    #[test]
+    fn tcp_stream_socket_reconstructs_packets_reuses_bitsets_and_disconnects_cleanly() {
+        let timeout = Duration::from_secs(2);
+        let localhost = IpAddr::V4(Ipv4Addr::LOCALHOST);
+        let max_packet_size = 1400;
+
+        let builder = StreamSocketBuilder::listen_for_server(
+            timeout,
+            0,
+            SocketProtocol::Tcp,
+            None,
+            SocketBufferSize::Default,
+            SocketBufferSize::Default,
+        )
+        .unwrap();
+        let port = match &builder {
+            StreamSocketBuilder::Tcp(listener) => listener.local_addr().unwrap().port(),
+            _ => unreachable!(),
+        };
+
+        let server_handle = thread::spawn(move || {
+            unwrap_con(StreamSocketBuilder::connect_to_client(
+                timeout,
+                localhost,
+                port,
+                SocketProtocol::Tcp,
+                None,
+                SocketBufferSize::Default,
+                SocketBufferSize::Default,
+                max_packet_size,
+            ))
+        });
+
+        let mut client_socket =
+            unwrap_con(builder.accept_from_server(localhost, port, max_packet_size, timeout));
+        let server_socket = server_handle.join().unwrap();
+
+        let mut video_sender = server_socket.request_stream::<u64>(0);
+        let mut tracking_sender = server_socket.request_stream::<u32>(1);
+
+        let mut video_receiver = client_socket.subscribe_to_stream::<u64>(0, 4);
+        let mut tracking_receiver = client_socket.subscribe_to_stream::<u32>(1, 4);
+
+        // Send a multi-shard video packet (~20 KiB) and a single-shard tracking packet
+        let video_payload: Vec<u8> = (0..20_000).map(|i| (i % 251) as u8).collect();
+        let mut buf = video_sender.get_buffer(&42u64).unwrap();
+        buf.get_range_mut(0, video_payload.len())
+            .copy_from_slice(&video_payload);
+        video_sender.send(buf).unwrap();
+
+        tracking_sender.send_header(&7u32).unwrap();
+
+        // Drain shards until both packets are reconstructed
+        let video_data = loop {
+            unwrap_con(client_socket.recv());
+            if let Ok(data) = video_receiver.recv(Duration::from_millis(1)) {
+                break data;
+            }
+        };
+        let (video_header, video_bytes) = video_data.get().unwrap();
+        assert_eq!(video_header, 42u64);
+        assert_eq!(video_bytes, video_payload.as_slice());
+        drop(video_data);
+
+        let tracking_data = loop {
+            if let Ok(data) = tracking_receiver.recv(Duration::from_millis(1)) {
+                break data;
+            }
+            unwrap_con(client_socket.recv());
+        };
+        assert_eq!(tracking_data.get_header().unwrap(), 7u32);
+        drop(tracking_data);
+
+        // Verify the bitset for stream 0 was recycled into used_bitsets and is reused without realloc
+        let pooled_ptr = {
+            let comps = client_socket.stream_recv_components.get(&0).unwrap();
+            assert_eq!(comps.used_bitsets.len(), 1);
+            comps.used_bitsets[0].words.as_ptr()
+        };
+
+        // Send a second multi-shard video packet and verify the pooled bitset was reused
+        let mut buf2 = video_sender.get_buffer(&43u64).unwrap();
+        buf2.get_range_mut(0, video_payload.len())
+            .copy_from_slice(&video_payload);
+        video_sender.send(buf2).unwrap();
+
+        let video_data2 = loop {
+            unwrap_con(client_socket.recv());
+            if let Ok(data) = video_receiver.recv(Duration::from_millis(1)) {
+                break data;
+            }
+        };
+        assert_eq!(video_data2.get().unwrap().0, 43u64);
+        drop(video_data2);
+
+        {
+            let comps = client_socket.stream_recv_components.get(&0).unwrap();
+            assert_eq!(comps.used_bitsets.len(), 1);
+            assert_eq!(comps.used_bitsets[0].words.as_ptr(), pooled_ptr);
+        }
+
+        // Dropping the server socket and senders should produce a clean disconnect error (not TryAgain)
+        drop(video_sender);
+        drop(tracking_sender);
+        drop(server_socket);
+
+        let err = unwrap_con_err(client_socket.recv());
+        assert!(
+            matches!(err, ConnectionError::Other(_)),
+            "expected ConnectionError::Other on peer disconnect, got: {err}"
+        );
+    }
+
+    #[test]
+    fn udp_stream_socket_reconstructs_single_and_multi_shard_packets() {
+        let timeout = Duration::from_secs(2);
+        let localhost = IpAddr::V4(Ipv4Addr::LOCALHOST);
+        let max_packet_size = 1400;
+
+        let client_builder = StreamSocketBuilder::listen_for_server(
+            timeout,
+            0,
+            SocketProtocol::Udp,
+            None,
+            SocketBufferSize::Default,
+            SocketBufferSize::Default,
+        )
+        .unwrap();
+        let client_port = match &client_builder {
+            StreamSocketBuilder::Udp(sock) => sock.local_addr().unwrap().port(),
+            _ => unreachable!(),
+        };
+
+        let server_builder = StreamSocketBuilder::listen_for_server(
+            timeout,
+            0,
+            SocketProtocol::Udp,
+            None,
+            SocketBufferSize::Default,
+            SocketBufferSize::Default,
+        )
+        .unwrap();
+        let server_port = match &server_builder {
+            StreamSocketBuilder::Udp(sock) => sock.local_addr().unwrap().port(),
+            _ => unreachable!(),
+        };
+
+        let mut client_socket = unwrap_con(client_builder.accept_from_server(
+            localhost,
+            server_port,
+            max_packet_size,
+            timeout,
+        ));
+        let server_socket = unwrap_con(server_builder.accept_from_server(
+            localhost,
+            client_port,
+            max_packet_size,
+            timeout,
+        ));
+
+        let mut sender = server_socket.request_stream::<u32>(0);
+        let mut receiver = client_socket.subscribe_to_stream::<u32>(0, 4);
+
+        let payload: Vec<u8> = (0..5000).map(|i| (i % 199) as u8).collect();
+        let mut buf = sender.get_buffer(&99u32).unwrap();
+        buf.get_range_mut(0, payload.len())
+            .copy_from_slice(&payload);
+        sender.send(buf).unwrap();
+
+        let received = loop {
+            unwrap_con(client_socket.recv());
+            if let Ok(data) = receiver.recv(Duration::from_millis(1)) {
+                break data;
+            }
+        };
+        let (header, bytes) = received.get().unwrap();
+        assert_eq!(header, 99u32);
+        assert_eq!(bytes, payload.as_slice());
+    }
+
+    #[test]
+    fn abandoned_packets_recycle_bitsets_on_eviction_and_completion() {
+        let timeout = Duration::from_secs(2);
+        let localhost = IpAddr::V4(Ipv4Addr::LOCALHOST);
+        let max_packet_size = 100;
+
+        let builder = StreamSocketBuilder::listen_for_server(
+            timeout,
+            0,
+            SocketProtocol::Tcp,
+            None,
+            SocketBufferSize::Default,
+            SocketBufferSize::Default,
+        )
+        .unwrap();
+        let port = match &builder {
+            StreamSocketBuilder::Tcp(listener) => listener.local_addr().unwrap().port(),
+            _ => unreachable!(),
+        };
+
+        let server_handle = thread::spawn(move || {
+            unwrap_con(StreamSocketBuilder::connect_to_client(
+                timeout,
+                localhost,
+                port,
+                SocketProtocol::Tcp,
+                None,
+                SocketBufferSize::Default,
+                SocketBufferSize::Default,
+                max_packet_size,
+            ))
+        });
+
+        let mut client_socket =
+            unwrap_con(builder.accept_from_server(localhost, port, max_packet_size, timeout));
+        let server_socket = server_handle.join().unwrap();
+
+        // Allow 2 concurrent buffers so we can have an incomplete older packet alongside a newer complete packet
+        let mut receiver = client_socket.subscribe_to_stream::<u32>(0, 2);
+
+        // Manually craft raw shards using the exact 18-byte SHARD_PREFIX_SIZE wire layout
+        let make_shard = |packet_idx: u32, shards_count: u32, shard_idx: u32, payload: &[u8]| {
+            let packet_len = SHARD_PREFIX_SIZE + payload.len();
+            let mut shard = vec![0u8; packet_len];
+            shard[0..4].copy_from_slice(&((packet_len - 4) as u32).to_be_bytes());
+            shard[4..6].copy_from_slice(&0u16.to_be_bytes());
+            shard[6..10].copy_from_slice(&packet_idx.to_be_bytes());
+            shard[10..14].copy_from_slice(&shards_count.to_be_bytes());
+            shard[14..18].copy_from_slice(&shard_idx.to_be_bytes());
+            shard[18..].copy_from_slice(payload);
+            shard
+        };
+
+        // 1. Send only shard 0/2 of packet 0 (abandoned) and shard 0/2 of packet 1 (abandoned)
+        let header_bytes = bincode::serialize(&123u32).unwrap();
+        server_socket
+            .send_socket
+            .lock()
+            .send(&make_shard(0, 2, 0, &header_bytes))
+            .unwrap();
+        unwrap_con(client_socket.recv());
+
+        server_socket
+            .send_socket
+            .lock()
+            .send(&make_shard(1, 2, 0, &header_bytes))
+            .unwrap();
+        unwrap_con(client_socket.recv());
+
+        {
+            let comps = client_socket.stream_recv_components.get(&0).unwrap();
+            assert_eq!(comps.in_progress_packets.len(), 2);
+            assert_eq!(comps.used_bitsets.len(), 0);
+        }
+
+        // 2. Send a complete 1-shard packet 2:
+        //    - First evicts one of the 2 abandoned in-progress packets (recycling its bitset and reusing it)
+        //    - Then completes packet 2 (recycling its bitset)
+        //    - Then discards the remaining older packet (recycling its bitset too)
+        server_socket
+            .send_socket
+            .lock()
+            .send(&make_shard(2, 1, 0, &header_bytes))
+            .unwrap();
+        unwrap_con(client_socket.recv());
+
+        let data = unwrap_con(receiver.recv(Duration::from_millis(50)));
+        assert_eq!(data.get_header().unwrap(), 123u32);
+
+        let comps = client_socket.stream_recv_components.get(&0).unwrap();
+        assert!(comps.in_progress_packets.is_empty());
+        assert_eq!(comps.used_bitsets.len(), 2);
     }
 }

@@ -15,5 +15,5 @@ pub trait SocketReader: Send {
     // packet (size of MTU) otherwise data will be corrupted. The size of the data is
     fn recv(&mut self, buffer: &mut [u8]) -> ConResult<usize>;
 
-    fn peek(&self, buffer: &mut [u8]) -> ConResult<usize>;
+    fn peek(&mut self, buffer: &mut [u8]) -> ConResult<usize>;
 }
