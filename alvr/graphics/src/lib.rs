@@ -329,7 +329,7 @@ pub fn create_gl_swapchain(
         .collect()
 }
 
-pub struct GraphicsContext {
+struct WgpuState {
     _instance: Instance,
 
     #[cfg_attr(windows, expect(dead_code))]
@@ -337,6 +337,10 @@ pub struct GraphicsContext {
 
     device: Device,
     queue: Queue,
+}
+
+pub struct GraphicsContext {
+    wgpu: Option<WgpuState>,
     pub egl_display: egl::Display,
     pub egl_config: egl::Config,
     pub egl_context: egl::Context,
@@ -355,6 +359,25 @@ pub struct GraphicsContext {
 }
 
 impl GraphicsContext {
+    fn wgpu_state(&self) -> &WgpuState {
+        self.wgpu
+            .as_ref()
+            .expect("wgpu state is not initialized for this GraphicsContext")
+    }
+
+    pub(crate) fn device(&self) -> &Device {
+        &self.wgpu_state().device
+    }
+
+    pub(crate) fn queue(&self) -> &Queue {
+        &self.wgpu_state().queue
+    }
+
+    #[cfg(not(windows))]
+    pub(crate) fn adapter(&self) -> &Adapter {
+        &self.wgpu_state().adapter
+    }
+
     #[cfg(not(windows))]
     pub fn new_gl() -> Self {
         Self::new_gl_internal(None)
@@ -368,57 +391,22 @@ impl GraphicsContext {
     #[cfg(target_os = "android")]
     pub fn from_huawei_egl(huawei_egl: HuaweiEglContext) -> Self {
         use std::mem;
-        use wgpu::{
-            Backends, DeviceDescriptor, Features, InstanceDescriptor, InstanceFlags, Limits,
-            MemoryHints,
-        };
 
         const CREATE_IMAGE_FN_STR: &str = "eglCreateImageKHR";
         const DESTROY_IMAGE_FN_STR: &str = "eglDestroyImageKHR";
         const GET_NATIVE_CLIENT_BUFFER_FN_STR: &str = "eglGetNativeClientBufferANDROID";
         const IMAGE_TARGET_TEXTURE_2D_FN_STR: &str = "glEGLImageTargetTexture2DOES";
 
-        // OpenXR has already created and enumerated its images on this context. Only now create
-        // wgpu's bookkeeping instance, then restore and adopt the original context as an external
-        // GLES adapter. This prevents wgpu from initializing the context seen by Huawei Runtime.
-        let flags = if cfg!(debug_assertions) {
-            InstanceFlags::DEBUG | InstanceFlags::VALIDATION
-        } else {
-            InstanceFlags::empty()
-        };
-        let instance = Instance::new(&InstanceDescriptor {
-            backends: Backends::GL,
-            flags,
-            backend_options: Default::default(),
-        });
-        huawei_egl.make_current();
-
-        let exposed_adapter = unsafe {
-            <api::Gles as hal::Api>::Adapter::new_external(|name| huawei_egl.get_proc_address(name))
-        }
-        .expect("failed to adopt the Huawei GLES context in wgpu-hal");
-        let adapter = unsafe { instance.create_adapter_from_hal(exposed_adapter) };
-        let (device, queue) = pollster::block_on(adapter.request_device(
-            &DeviceDescriptor {
-                label: Some("Huawei VR external GLES device"),
-                required_features: Features::PUSH_CONSTANTS,
-                required_limits: Limits {
-                    max_push_constant_size: MAX_PUSH_CONSTANTS_SIZE,
-                    ..adapter.limits()
-                },
-                memory_hints: MemoryHints::Performance,
-            },
-            None,
-        ))
-        .expect("failed to create a wgpu device from the Huawei GLES context");
+        // OpenXR has already created and enumerated its images on this context. Huawei renderers
+        // draw directly through OpenGL ES (`gl_context`) and never use wgpu, so skip creating a
+        // wgpu instance, adapter, device, and queue.
         huawei_egl.make_current();
 
         let gl_context =
             unsafe { gl::Context::from_loader_function(|name| huawei_egl.get_proc_address(name)) };
         unsafe {
             alvr_common::info!(
-                "[HVR-DIAG] wgpu adopted official-first GLES context: adapter={:?}, version={}, vendor={}, renderer={}",
-                adapter.get_info(),
+                "[HVR-DIAG] direct GLES context ready without wgpu: version={}, vendor={}, renderer={}",
                 gl_context.get_parameter_string(gl::VERSION),
                 gl_context.get_parameter_string(gl::VENDOR),
                 gl_context.get_parameter_string(gl::RENDERER),
@@ -436,10 +424,7 @@ impl GraphicsContext {
             unsafe { mem::transmute(get_fn_ptr(IMAGE_TARGET_TEXTURE_2D_FN_STR)) };
 
         Self {
-            _instance: instance,
-            adapter,
-            device,
-            queue,
+            wgpu: None,
             egl_display: huawei_egl.display,
             egl_config: huawei_egl.config,
             egl_context: huawei_egl.context,
@@ -599,10 +584,12 @@ impl GraphicsContext {
         };
 
         Self {
-            _instance: instance,
-            adapter,
-            device,
-            queue,
+            wgpu: Some(WgpuState {
+                _instance: instance,
+                adapter,
+                device,
+                queue,
+            }),
             egl_display,
             egl_config,
             egl_context,
@@ -631,7 +618,7 @@ impl GraphicsContext {
 
         #[cfg(not(windows))]
         unsafe {
-            self.adapter.as_hal::<api::Gles, _, _>(|raw_adapter| {
+            self.adapter().as_hal::<api::Gles, _, _>(|raw_adapter| {
                 let egl_instance = raw_adapter
                     .unwrap()
                     .adapter_context()
@@ -668,7 +655,7 @@ impl GraphicsContext {
         }
 
         unsafe {
-            self.adapter.as_hal::<api::Gles, _, _>(|raw_adapter| {
+            self.adapter().as_hal::<api::Gles, _, _>(|raw_adapter| {
                 let egl_instance = raw_adapter
                     .unwrap()
                     .adapter_context()

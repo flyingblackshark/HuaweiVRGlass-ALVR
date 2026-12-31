@@ -68,7 +68,7 @@ impl StreamRenderer {
         encoding_gamma: f32,
         upscaling: Option<UpscalingConfig>,
     ) -> Self {
-        let device = &context.device;
+        let device = context.device();
 
         let target_format = super::gl_format_to_wgpu(target_format);
 
@@ -258,7 +258,7 @@ impl StreamRenderer {
 
         let mut encoder = self
             .context
-            .device
+            .device()
             .create_command_encoder(&Default::default());
 
         for (view_idx, view_params) in view_params.iter().enumerate() {
@@ -332,7 +332,7 @@ impl StreamRenderer {
             render_pass.draw(0..4, 0..1);
         }
 
-        self.context.queue.submit(iter::once(encoder.finish()));
+        self.context.queue().submit(iter::once(encoder.finish()));
     }
 }
 

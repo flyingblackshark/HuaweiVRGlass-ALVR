@@ -238,7 +238,7 @@ impl LobbyRenderer {
         swapchain_textures: [Vec<u32>; 2],
         initial_hud_message: &str,
     ) -> Self {
-        let device = &context.device;
+        let device = context.device();
 
         let hud_texture =
             super::create_texture(device, UVec2::ONE * HUD_TEXTURE_SIDE as u32, SDR_FORMAT);
@@ -384,7 +384,7 @@ impl LobbyRenderer {
             }
         }
 
-        self.context.queue.write_texture(
+        self.context.queue().write_texture(
             TexelCopyTextureInfo {
                 texture: &self.hud_texture,
                 mip_level: 0,
@@ -418,7 +418,7 @@ impl LobbyRenderer {
     ) {
         let mut encoder = self
             .context
-            .device
+            .device()
             .create_command_encoder(&CommandEncoderDescriptor {
                 label: Some("lobby_command_encoder"),
             });
@@ -625,6 +625,6 @@ impl LobbyRenderer {
             }
         }
 
-        self.context.queue.submit(Some(encoder.finish()));
+        self.context.queue().submit(Some(encoder.finish()));
     }
 }

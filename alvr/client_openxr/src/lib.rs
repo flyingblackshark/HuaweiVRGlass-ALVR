@@ -483,7 +483,7 @@ fn entry_point_with_window(_huawei_native_window: Option<*mut c_void>) {
         #[cfg(target_os = "android")]
         if huawei_official_first {
             info!(
-                "[HVR-DIAG] OpenXR swapchains enumerated; adopting the proven Huawei EGL context in wgpu"
+                "[HVR-DIAG] OpenXR swapchains enumerated; initializing direct GLES GraphicsContext from the Huawei EGL context"
             );
             graphics_context_slot = Some(Rc::new(GraphicsContext::from_huawei_egl(
                 huawei_egl.take().unwrap(),
