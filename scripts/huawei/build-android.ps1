@@ -41,7 +41,7 @@ try {
 
     $buildArguments = @('xtask', 'build-client')
     if ($Configuration -eq 'Release') {
-        $buildArguments += '--release'
+        $buildArguments += '--distribution'
     }
     cargo @buildArguments
 
@@ -65,7 +65,8 @@ try {
     }
 
     $keystore = Join-Path $repoRoot 'build\alvr_client_android\debug.keystore'
-    $nativeLibrary = Join-Path $repoRoot 'target\armv7-linux-androideabi\release\libalvr_client_openxr.so'
+    $cargoProfileDir = if ($Configuration -eq 'Release') { 'distribution' } else { 'debug' }
+    $nativeLibrary = Join-Path $repoRoot "target\armv7-linux-androideabi\$cargoProfileDir\libalvr_client_openxr.so"
     $loaderLibrary = Join-Path $repoRoot 'deps\android_openxr\armeabi-v7a\libopenxr_loader_huawei.so'
     & (Join-Path $PSScriptRoot 'package-huawei-activity.ps1') `
         -NativeLibrary $nativeLibrary `
@@ -74,6 +75,7 @@ try {
         -PromptAar $promptAar `
         -OutputApk $sourceApk `
         -AndroidSdk $androidSdk `
+        -NdkRoot $ndkRoot `
         -JavaHome $javaHome `
         -Keystore $keystore
 

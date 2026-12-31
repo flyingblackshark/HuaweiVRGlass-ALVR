@@ -13,6 +13,8 @@ param(
     [Parameter(Mandatory)]
     [string]$AndroidSdk,
     [Parameter(Mandatory)]
+    [string]$NdkRoot,
+    [Parameter(Mandatory)]
     [string]$JavaHome,
     [Parameter(Mandatory)]
     [string]$Keystore
@@ -39,6 +41,10 @@ foreach ($requiredFile in @($NativeLibrary, $LoaderLibrary, $BridgeJar, $PromptA
 
 $buildTools = Join-Path $AndroidSdk 'build-tools\34.0.0'
 $androidJar = Join-Path $AndroidSdk 'platforms\android-34\android.jar'
+$llvmStrip = Join-Path $NdkRoot 'toolchains\llvm\prebuilt\windows-x86_64\bin\llvm-strip.exe'
+if (-not (Test-Path -LiteralPath $llvmStrip -PathType Leaf)) {
+    throw "缺少 Android NDK llvm-strip 工具：$llvmStrip"
+}
 $manifest = Join-Path $clientRoot 'android_huawei\AndroidManifest.xml'
 $huaweiAssets = Join-Path $clientRoot 'android_huawei\assets'
 $javaSources = @(
@@ -104,7 +110,9 @@ $activityJar = Join-Path $workRoot 'huawei-activity.jar'
 & (Join-Path $JavaHome 'bin\jar.exe') cf $activityJar -C $classesRoot .
 & (Join-Path $buildTools 'd8.bat') --min-api 26 --output $dexRoot $activityJar $BridgeJar $promptClasses
 
-Copy-Item -LiteralPath $NativeLibrary -Destination (Join-Path $nativeRoot 'libalvr_client_openxr.so')
+$stagedNativeLibrary = Join-Path $nativeRoot 'libalvr_client_openxr.so'
+Copy-Item -LiteralPath $NativeLibrary -Destination $stagedNativeLibrary
+& $llvmStrip --strip-debug $stagedNativeLibrary
 Copy-Item -LiteralPath $LoaderLibrary -Destination (Join-Path $nativeRoot 'libxr_loader.so')
 & (Join-Path $JavaHome 'bin\jar.exe') uf $unsignedApk -C $dexRoot classes.dex -C $packageRoot lib
 & (Join-Path $buildTools 'zipalign.exe') -f 4 $unsignedApk $alignedApk

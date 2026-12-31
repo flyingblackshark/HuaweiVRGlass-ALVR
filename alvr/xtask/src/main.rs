@@ -48,6 +48,7 @@ FLAGS:
     --keep-config       Preserve the configuration file between rebuilds (session.json)
     --no-nvidia         Disables nVidia support on Linux. For prepare-deps subcommand
     --release           Optimized build with less debug checks. For build subcommands
+    --distribution      Distribution build with LTO. For build subcommands
     --profiling         Enable Profiling
     --gpl               Bundle GPL libraries (FFmpeg). Only for Windows
     --nightly           Append nightly tag to versions. For bump subcommand
@@ -161,6 +162,15 @@ pub fn kill_oculus_processes() {
     .unwrap();
 }
 
+fn select_profile(is_release: bool, is_distribution: bool) -> Result<Profile, &'static str> {
+    match (is_release, is_distribution) {
+        (true, true) => Err("Cannot specify both --release and --distribution."),
+        (false, true) => Ok(Profile::Distribution),
+        (true, false) => Ok(Profile::Release),
+        (false, false) => Ok(Profile::Debug),
+    }
+}
+
 fn main() {
     let begin_time = Instant::now();
 
@@ -171,10 +181,10 @@ fn main() {
     } else if let Ok(Some(subcommand)) = args.subcommand() {
         let no_nvidia = args.contains("--no-nvidia");
         let is_release = args.contains("--release");
-        let profile = if is_release {
-            Profile::Release
-        } else {
-            Profile::Debug
+        let is_distribution = args.contains("--distribution");
+        let profile = match select_profile(is_release, is_distribution) {
+            Ok(profile) => profile,
+            Err(message) => print_help_and_exit(message),
         };
         let profiling = args.contains("--profiling");
         let gpl = args.contains("--gpl");
@@ -286,4 +296,17 @@ fn main() {
         elapsed_time.as_secs() / 60,
         elapsed_time.as_secs() % 60
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn select_profile_handles_flags() {
+        assert_eq!(select_profile(false, false), Ok(Profile::Debug));
+        assert_eq!(select_profile(true, false), Ok(Profile::Release));
+        assert_eq!(select_profile(false, true), Ok(Profile::Distribution));
+        assert!(select_profile(true, true).is_err());
+    }
 }
