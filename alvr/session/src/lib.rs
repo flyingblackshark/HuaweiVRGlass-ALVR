@@ -38,7 +38,7 @@ pub struct OpenvrConfig {
     pub tracking_ref_only: bool,
     pub enable_vive_tracker_proxy: bool,
     pub minimum_idr_interval_ms: u64,
-    pub adapter_index: u32,
+    pub adapter_index: i32,
     pub codec: u8,
     pub h264_profile: u32,
     pub refresh_rate: u32,
@@ -145,7 +145,7 @@ impl Default for SessionConfig {
                 eye_resolution_height: 900,
                 target_eye_resolution_width: 800,
                 target_eye_resolution_height: 900,
-                adapter_index: 0,
+                adapter_index: -1,
                 refresh_rate: 60,
                 controllers_enabled: false,
                 body_tracking_vive_enabled: false,
@@ -661,5 +661,23 @@ mod tests {
 
         assert_eq!(settings.video.preferred_fps, 60.0);
         assert!(settings.headset.controllers.as_option().is_none());
+    }
+
+    #[test]
+    fn test_adapter_index_default_and_legacy_compat() {
+        let default_session = SessionConfig::default();
+        assert_eq!(default_session.openvr_config.adapter_index, -1);
+        assert_eq!(default_session.to_settings().video.adapter_index, -1);
+
+        // Existing session.json files that store adapter_index: 0 must deserialize cleanly.
+        let mut legacy_json = json::to_value(SessionConfig::default()).unwrap();
+        legacy_json["openvr_config"]["adapter_index"] = json::json!(0);
+        legacy_json["session_settings"]["video"]["adapter_index"] = json::json!(0);
+
+        let mut merged = SessionConfig::default();
+        merged.merge_from_json(&legacy_json).unwrap();
+
+        assert_eq!(merged.openvr_config.adapter_index, 0);
+        assert_eq!(merged.to_settings().video.adapter_index, 0);
     }
 }

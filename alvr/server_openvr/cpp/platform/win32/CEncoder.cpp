@@ -21,6 +21,7 @@ void CEncoder::Initialize(std::shared_ptr<CD3DRender> d3dRender) {
 
     Exception vceException;
     Exception nvencException;
+    Exception intelException;
 #ifdef ALVR_GPL
     Exception swException;
     if (Settings::Instance().m_force_sw_encoding) {
@@ -32,27 +33,71 @@ void CEncoder::Initialize(std::shared_ptr<CD3DRender> d3dRender) {
             return;
         } catch (Exception e) {
             swException = e;
+            m_videoEncoder.reset();
         }
     }
 #endif
 
-    try {
-        Debug("Try to use VideoEncoderAMF.\n");
-        m_videoEncoder = std::make_shared<VideoEncoderAMF>(d3dRender, encoderWidth, encoderHeight);
-        m_videoEncoder->Initialize();
-        return;
-    } catch (Exception e) {
-        vceException = e;
+    GpuVendor vendor = GpuVendor::Unknown;
+    CD3DRender::AdapterInfo adapterInfo;
+    if (d3dRender && d3dRender->GetAdapterInfo(adapterInfo)) {
+        vendor = ClassifyGpuVendor(adapterInfo.vendorId);
+        Info(
+            "CEncoder: Dispatching encoder for %ls (Vendor: %s 0x%04X, DeviceId: 0x%04X)\n",
+            adapterInfo.description.c_str(),
+            GpuVendorName(vendor),
+            adapterInfo.vendorId,
+            adapterInfo.deviceId
+        );
     }
-    try {
-        Debug("Try to use VideoEncoderNVENC.\n");
-        m_videoEncoder
-            = std::make_shared<VideoEncoderNVENC>(d3dRender, encoderWidth, encoderHeight);
-        m_videoEncoder->Initialize();
-        return;
-    } catch (Exception e) {
-        nvencException = e;
+
+    for (Win32EncoderBackend backend : GetEncoderProbeOrder(vendor)) {
+        switch (backend) {
+        case Win32EncoderBackend::AMF:
+            try {
+                Debug("Try to use VideoEncoderAMF.\n");
+                m_videoEncoder
+                    = std::make_shared<VideoEncoderAMF>(d3dRender, encoderWidth, encoderHeight);
+                m_videoEncoder->Initialize();
+                return;
+            } catch (Exception e) {
+                vceException = e;
+                m_videoEncoder.reset();
+            }
+            break;
+        case Win32EncoderBackend::NVENC:
+            try {
+                Debug("Try to use VideoEncoderNVENC.\n");
+                m_videoEncoder
+                    = std::make_shared<VideoEncoderNVENC>(d3dRender, encoderWidth, encoderHeight);
+                m_videoEncoder->Initialize();
+                return;
+            } catch (Exception e) {
+                nvencException = e;
+                m_videoEncoder.reset();
+            }
+            break;
+        case Win32EncoderBackend::Intel:
+            try {
+                Debug("Try to use Intel hardware video encoder.\n");
+#ifdef ALVR_INTEL_HW_ENCODER
+                m_videoEncoder
+                    = std::make_shared<VideoEncoderIntel>(d3dRender, encoderWidth, encoderHeight);
+                m_videoEncoder->Initialize();
+                return;
+#else
+                throw MakeException(
+                    "Intel hardware video encoder backend is not available in this build."
+                );
+#endif
+            } catch (Exception e) {
+                intelException = e;
+                m_videoEncoder.reset();
+            }
+            break;
+        }
     }
+
 #ifdef ALVR_GPL
     try {
         Debug("Try to use VideoEncoderSW.\n");
@@ -61,18 +106,21 @@ void CEncoder::Initialize(std::shared_ptr<CD3DRender> d3dRender) {
         return;
     } catch (Exception e) {
         swException = e;
+        m_videoEncoder.reset();
     }
     throw MakeException(
-        "All VideoEncoder are not available. VCE: %s, NVENC: %s, SW: %s",
+        "All VideoEncoder are not available. VCE: %s, NVENC: %s, Intel: %s, SW: %s",
         vceException.what(),
         nvencException.what(),
+        intelException.what(),
         swException.what()
     );
 #else
     throw MakeException(
-        "All VideoEncoder are not available. VCE: %s, NVENC: %s",
+        "All VideoEncoder are not available. VCE: %s, NVENC: %s, Intel: %s",
         vceException.what(),
-        nvencException.what()
+        nvencException.what(),
+        intelException.what()
     );
 #endif
 }

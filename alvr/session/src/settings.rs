@@ -797,10 +797,10 @@ If you want to reduce the amount of pixelation on the edges, increase the center
 
     #[cfg_attr(not(target_os = "windows"), schema(flag = "hidden"))]
     #[schema(strings(
-        help = "You probably don't want to change this. Allows for changing adapter for ALVR compositor."
+        help = "Set to -1 for automatic high-performance GPU selection via DXGI 1.6, or set a non-negative index (e.g. 0) to force a specific DXGI adapter for ALVR compositor."
     ))]
     #[schema(flag = "steamvr-restart")]
-    pub adapter_index: u32,
+    pub adapter_index: i32,
 
     pub clientside_foveation: Switch<ClientsideFoveationConfig>,
 
@@ -1666,7 +1666,7 @@ pub fn session_settings_default() -> SettingsDefault {
                     upscale_factor: 1.5,
                 },
             },
-            adapter_index: 0,
+            adapter_index: -1,
             transcoding_view_resolution: view_resolution.clone(),
             emulated_headset_view_resolution: view_resolution,
             preferred_fps: 72.,

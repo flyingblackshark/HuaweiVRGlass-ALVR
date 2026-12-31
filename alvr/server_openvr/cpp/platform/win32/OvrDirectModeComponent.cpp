@@ -217,7 +217,12 @@ void OvrDirectModeComponent::Present(vr::SharedTextureHandle_t syncTexture) {
 
     ID3D11Texture2D* pSyncTexture = m_pD3DRender->GetSharedTexture((HANDLE)syncTexture);
     if (!pSyncTexture) {
-        Warn("[VDispDvr] SyncTexture is NULL!");
+        LogPeriod(
+            "SyncTextureNull",
+            "[VDispDvr] SyncTexture is NULL! Failed to open shared texture from SteamVR "
+            "vrcompositor. On multi-GPU systems, set video.adapter_index to 0 (or the adapter "
+            "index used by vrcompositor) in ALVR settings."
+        );
         m_presentMutex.unlock();
         return;
     }
