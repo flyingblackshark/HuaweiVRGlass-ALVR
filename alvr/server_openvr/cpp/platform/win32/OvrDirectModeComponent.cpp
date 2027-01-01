@@ -230,7 +230,12 @@ void OvrDirectModeComponent::Present(vr::SharedTextureHandle_t syncTexture) {
 
     ID3D11Texture2D* pSyncTexture = m_pD3DRender->GetSharedTexture((HANDLE)syncTexture);
     if (!pSyncTexture) {
-        Warn("[VDispDvr] SyncTexture is NULL!");
+        LogPeriod(
+            "SyncTextureNull",
+            "[VDispDvr] SyncTexture is NULL! Failed to open shared texture from SteamVR "
+            "vrcompositor. On multi-GPU systems, set video.adapter_index to 0 (or the adapter "
+            "index used by vrcompositor) in ALVR settings."
+        );
         m_presentMutex.unlock();
         return;
     }
@@ -242,12 +247,49 @@ void OvrDirectModeComponent::Present(vr::SharedTextureHandle_t syncTexture) {
         if (SUCCEEDED(
                 pSyncTexture->QueryInterface(__uuidof(IDXGIKeyedMutex), (void**)&pKeyedMutex)
             )) {
-            // TODO: Reasonable timeout and timeout handling
-            HRESULT hr = pKeyedMutex->AcquireSync(0, 10);
+            DWORD timeoutMs = Settings_Instance()->m_acquireSyncTimeoutMs;
+            if (timeoutMs == 0) {
+                timeoutMs = 50;
+            }
+            HRESULT hr = pKeyedMutex->AcquireSync(0, timeoutMs);
             if (hr != S_OK) {
-                Debug(
-                    "[VDispDvr] ACQUIRESYNC FAILED!!! hr=%d %p %ls", hr, hr, GetErrorStr(hr).c_str()
-                );
+                const char* reason = "error";
+                uint64_t categoryDropped = 0;
+                if (hr == WAIT_TIMEOUT) {
+                    reason = "WAIT_TIMEOUT";
+                    categoryDropped = ++m_acquireSyncTimeoutCount;
+                } else if (hr == WAIT_ABANDONED) {
+                    reason = "WAIT_ABANDONED";
+                    categoryDropped = ++m_acquireSyncAbandonedCount;
+                } else {
+                    categoryDropped = ++m_acquireSyncErrorCount;
+                }
+                uint64_t totalDropped = m_acquireSyncTimeoutCount + m_acquireSyncAbandonedCount
+                    + m_acquireSyncErrorCount;
+                if (categoryDropped == 1) {
+                    Warn(
+                        "[VDispDvr] AcquireSync failed (%s, timeout=%ums, hr=0x%08X %ls, "
+                        "dropped=%llu, totalDropped=%llu)",
+                        reason,
+                        (unsigned int)timeoutMs,
+                        (unsigned int)hr,
+                        GetErrorStr(hr).c_str(),
+                        (unsigned long long)categoryDropped,
+                        (unsigned long long)totalDropped
+                    );
+                } else {
+                    LogPeriod(
+                        "AcquireSync",
+                        "[VDispDvr] AcquireSync failed (%s, timeout=%ums, hr=0x%08X %ls, "
+                        "dropped=%llu, totalDropped=%llu)",
+                        reason,
+                        (unsigned int)timeoutMs,
+                        (unsigned int)hr,
+                        GetErrorStr(hr).c_str(),
+                        (unsigned long long)categoryDropped,
+                        (unsigned long long)totalDropped
+                    );
+                }
                 pKeyedMutex->Release();
                 m_presentMutex.unlock();
                 return;

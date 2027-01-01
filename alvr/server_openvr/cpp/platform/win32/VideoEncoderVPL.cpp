@@ -1,463 +1,960 @@
 #include "VideoEncoderVPL.h"
+
+#include "ALVR-common/packet_types.h"
 #include "alvr_server/Logger.h"
+#include "alvr_server/Settings.h"
 #include "alvr_server/Utils.h"
 #include "alvr_server/bindings.h"
 
-#define VPLVERSION(major, minor) (major << 16 | minor)
-#define MAJOR_API_VERSION_REQUIRED 2
-#define MINOR_API_VERSION_REQUIRED 9
-#define WAIT_100_MILLISECONDS 100
-#define ALIGN16(value) (((value + 15) >> 4) << 4)
-#define ERROR_THROW(msg, ...)                                                                      \
-    {                                                                                              \
-        Error("VPL: " msg "\n", __VA_ARGS__);                                                      \
-        throw MakeException("VPL: " msg, __VA_ARGS__);                                             \
+#include <algorithm>
+#include <cmath>
+#include <cstring>
+
+using Microsoft::WRL::ComPtr;
+
+namespace {
+
+constexpr UINT INTEL_VENDOR_ID = 0x8086;
+constexpr mfxU32 SYNC_TIMEOUT_MS = 1000;
+constexpr mfxU32 MIN_BITSTREAM_BUFFER_BYTES = 4 * 1024 * 1024;
+constexpr int MAX_DEVICE_BUSY_RETRIES = 100;
+
+inline mfxU16 Align16(int value) { return static_cast<mfxU16>((value + 15) & ~15); }
+
+const char* MfxStatusToString(mfxStatus sts) {
+    switch (sts) {
+    case MFX_ERR_NONE:
+        return "MFX_ERR_NONE";
+    case MFX_ERR_UNKNOWN:
+        return "MFX_ERR_UNKNOWN";
+    case MFX_ERR_NULL_PTR:
+        return "MFX_ERR_NULL_PTR";
+    case MFX_ERR_UNSUPPORTED:
+        return "MFX_ERR_UNSUPPORTED";
+    case MFX_ERR_MEMORY_ALLOC:
+        return "MFX_ERR_MEMORY_ALLOC";
+    case MFX_ERR_NOT_ENOUGH_BUFFER:
+        return "MFX_ERR_NOT_ENOUGH_BUFFER";
+    case MFX_ERR_INVALID_HANDLE:
+        return "MFX_ERR_INVALID_HANDLE";
+    case MFX_ERR_LOCK_MEMORY:
+        return "MFX_ERR_LOCK_MEMORY";
+    case MFX_ERR_NOT_INITIALIZED:
+        return "MFX_ERR_NOT_INITIALIZED";
+    case MFX_ERR_NOT_FOUND:
+        return "MFX_ERR_NOT_FOUND";
+    case MFX_ERR_MORE_DATA:
+        return "MFX_ERR_MORE_DATA";
+    case MFX_ERR_MORE_SURFACE:
+        return "MFX_ERR_MORE_SURFACE";
+    case MFX_ERR_ABORTED:
+        return "MFX_ERR_ABORTED";
+    case MFX_ERR_DEVICE_LOST:
+        return "MFX_ERR_DEVICE_LOST";
+    case MFX_ERR_INCOMPATIBLE_VIDEO_PARAM:
+        return "MFX_ERR_INCOMPATIBLE_VIDEO_PARAM";
+    case MFX_ERR_INVALID_VIDEO_PARAM:
+        return "MFX_ERR_INVALID_VIDEO_PARAM";
+    case MFX_ERR_UNDEFINED_BEHAVIOR:
+        return "MFX_ERR_UNDEFINED_BEHAVIOR";
+    case MFX_ERR_DEVICE_FAILED:
+        return "MFX_ERR_DEVICE_FAILED";
+    case MFX_WRN_IN_EXECUTION:
+        return "MFX_WRN_IN_EXECUTION";
+    case MFX_WRN_DEVICE_BUSY:
+        return "MFX_WRN_DEVICE_BUSY";
+    case MFX_WRN_VIDEO_PARAM_CHANGED:
+        return "MFX_WRN_VIDEO_PARAM_CHANGED";
+    case MFX_WRN_PARTIAL_ACCELERATION:
+        return "MFX_WRN_PARTIAL_ACCELERATION";
+    case MFX_WRN_INCOMPATIBLE_VIDEO_PARAM:
+        return "MFX_WRN_INCOMPATIBLE_VIDEO_PARAM";
+    default:
+        return "MFX_STATUS_OTHER";
     }
+}
 
-#define VPL_LOG(fn, msg, ...) fn("VPL: " msg "\n", __VA_ARGS__)
-#define VPL_DEBUG(msg, ...) VPL_LOG(Debug, msg, __VA_ARGS__)
-#define VPL_WARN(msg, ...) VPL_LOG(Warn, msg, __VA_ARGS__)
-#define VPL_INFO(msg, ...) VPL_LOG(Info, msg, __VA_ARGS__)
-
-#define VERIFY(expr, msg)                                                                          \
-    if (!(expr))                                                                                   \
-    ERROR_THROW("%s. %s", msg, #expr)
-#define VPL_VERIFY(expr)                                                                           \
-    {                                                                                              \
-        mfxStatus res = expr;                                                                      \
-        if (res != MFX_ERR_NONE)                                                                   \
-            ERROR_THROW("\"%s\" failed with %d", #expr, res);                                      \
+mfxStatus AddConfigFilterU32(mfxLoader loader, const char* name, mfxU32 value) {
+    mfxConfig cfg = MFXCreateConfig(loader);
+    if (!cfg) {
+        return MFX_ERR_MEMORY_ALLOC;
     }
+    mfxVariant var = {};
+    var.Type = MFX_VARIANT_TYPE_U32;
+    var.Data.U32 = value;
+    return MFXSetConfigFilterProperty(cfg, reinterpret_cast<const mfxU8*>(name), var);
+}
 
-VideoEncoderVPL::VideoEncoderVPL(std::shared_ptr<CD3DRender> pD3DRender, int width, int height)
-    : m_pD3DRender(pD3DRender)
+struct SurfaceReleaser {
+    mfxFrameSurface1* surface;
+    ~SurfaceReleaser() {
+        if (surface && surface->FrameInterface && surface->FrameInterface->Release) {
+            surface->FrameInterface->Release(surface);
+        }
+    }
+};
+
+} // namespace
+
+VideoEncoderVPL::VideoEncoderVPL(std::shared_ptr<CD3DRender> d3dRender, int width, int height)
+    : m_d3dRender(std::move(d3dRender))
+    , m_codec(Settings_Instance()->m_codec)
+    , m_refreshRate(std::max(1, Settings_Instance()->m_refreshRate))
     , m_renderWidth(width)
     , m_renderHeight(height)
-    , m_bitrateInMBits(30) {
-    VPL_DEBUG("constructed");
-}
+    , m_bitrateBps(30'000'000ULL)
+    , m_use10bit(Settings_Instance()->m_use10bitEncoder)
+    , m_enableHdr(Settings_Instance()->m_enableHdr)
+    , m_useFullRange(true)
+    , m_mfxCodecId(0)
+    , m_forceNextIdr(false)
+    , m_loader(nullptr)
+    , m_session(nullptr)
+    , m_encoderInitialized(false)
+    , m_encodeParams {}
+    , m_extCodingOption {}
+    , m_extCodingOption2 {}
+    , m_extVideoSignalInfo {}
+    , m_extAv1BitstreamParam {}
+    , m_bitstream {} { }
 
-VideoEncoderVPL::~VideoEncoderVPL() { VPL_DEBUG("destructed"); }
+VideoEncoderVPL::~VideoEncoderVPL() { Shutdown(); }
 
 void VideoEncoderVPL::Initialize() {
-    VPL_DEBUG("initialize");
+    Debug(
+        "Initializing VideoEncoderVPL. Width=%d Height=%d Codec=%d 10bit=%d HDR=%d\n",
+        m_renderWidth,
+        m_renderHeight,
+        m_codec,
+        m_use10bit ? 1 : 0,
+        m_enableHdr ? 1 : 0
+    );
 
-    ChooseParams();
-    InitTransferTex();
-    InitVpl();
-    InitVplEncode();
+    try {
+        if (!m_d3dRender || !m_d3dRender->GetDevice() || !m_d3dRender->GetContext()) {
+            throw MakeException("D3D11 device is not initialized");
+        }
 
-    // Prepare output bitstream
-    m_vplBitstream.MaxLength = m_renderWidth * m_renderHeight * 8;
-    m_vplBitstream.Data = (mfxU8*)calloc(m_vplBitstream.MaxLength, sizeof(mfxU8));
+        // Validate codec selection first.
+        switch (m_codec) {
+        case ALVR_CODEC_H264:
+            if (m_use10bit) {
+                throw MakeException("H.264 10-bit encoding is not supported by Intel oneVPL");
+            }
+            m_mfxCodecId = MFX_CODEC_AVC;
+            break;
+        case ALVR_CODEC_HEVC:
+            m_mfxCodecId = MFX_CODEC_HEVC;
+            break;
+        case ALVR_CODEC_AV1:
+            m_mfxCodecId = MFX_CODEC_AV1;
+            break;
+        default:
+            throw MakeException("Unsupported video codec %d", m_codec);
+        }
+
+        // Fail fast if active DXGI adapter is not Intel (VendorId == 0x8086).
+        ComPtr<IDXGIDevice> dxgiDevice;
+        HRESULT hr = m_d3dRender->GetDevice()->QueryInterface(IID_PPV_ARGS(&dxgiDevice));
+        if (FAILED(hr)) {
+            throw MakeException("Failed to query IDXGIDevice (hr=0x%08X)", hr);
+        }
+
+        ComPtr<IDXGIAdapter> dxgiAdapter;
+        hr = dxgiDevice->GetAdapter(&dxgiAdapter);
+        if (FAILED(hr)) {
+            throw MakeException("Failed to get IDXGIAdapter (hr=0x%08X)", hr);
+        }
+
+        DXGI_ADAPTER_DESC adapterDesc = {};
+        hr = dxgiAdapter->GetDesc(&adapterDesc);
+        if (FAILED(hr)) {
+            throw MakeException("Failed to get DXGI_ADAPTER_DESC (hr=0x%08X)", hr);
+        }
+
+        if (adapterDesc.VendorId != INTEL_VENDOR_ID) {
+            throw MakeException(
+                "Active DXGI adapter is not Intel (VendorId=0x%04X, DeviceId=0x%04X)",
+                adapterDesc.VendorId,
+                adapterDesc.DeviceId
+            );
+        }
+
+        int32_t adapterIndex = -1;
+        std::wstring adapterName;
+        m_d3dRender->GetAdapterInfo(&adapterIndex, adapterName);
+
+        Debug(
+            "Intel DXGI adapter detected: index=%d VendorId=0x%04X DeviceId=0x%04X\n",
+            adapterIndex,
+            adapterDesc.VendorId,
+            adapterDesc.DeviceId
+        );
+
+        CreateSession(adapterDesc, adapterIndex);
+
+        mfxStatus sts
+            = MFXVideoCORE_SetHandle(m_session, MFX_HANDLE_D3D11_DEVICE, m_d3dRender->GetDevice());
+        if (sts < MFX_ERR_NONE) {
+            throw MakeException(
+                "MFXVideoCORE_SetHandle(MFX_HANDLE_D3D11_DEVICE) failed: %s (%d)",
+                MfxStatusToString(sts),
+                sts
+            );
+        }
+
+        FillEncodeParams(m_bitrateBps, static_cast<uint32_t>(m_refreshRate));
+
+        sts = MFXVideoENCODE_Init(m_session, &m_encodeParams);
+        if (sts < MFX_ERR_NONE) {
+            throw MakeException(
+                "MFXVideoENCODE_Init failed: %s (%d)", MfxStatusToString(sts), sts
+            );
+        }
+        if (sts > MFX_ERR_NONE) {
+            Warn(
+                "VideoEncoderVPL: MFXVideoENCODE_Init returned warning: %s (%d)\n",
+                MfxStatusToString(sts),
+                sts
+            );
+        }
+        m_encoderInitialized = true;
+
+        // Query actual encoder parameters to size output bitstream buffer safely.
+        mfxVideoParam actualParams = {};
+        sts = MFXVideoENCODE_GetVideoParam(m_session, &actualParams);
+        mfxU32 requiredBytes = MIN_BITSTREAM_BUFFER_BYTES;
+        if (sts >= MFX_ERR_NONE && actualParams.mfx.BufferSizeInKB > 0) {
+            mfxU32 multiplier = std::max<mfxU32>(1, actualParams.mfx.BRCParamMultiplier);
+            mfxU32 vbvBytes = static_cast<mfxU32>(actualParams.mfx.BufferSizeInKB) * multiplier * 1000;
+            requiredBytes = std::max<mfxU32>(requiredBytes, vbvBytes * 4);
+        }
+        m_bitstreamBuf.resize(requiredBytes);
+        m_bitstream = {};
+        m_bitstream.Data = m_bitstreamBuf.data();
+        m_bitstream.MaxLength = static_cast<mfxU32>(m_bitstreamBuf.size());
+
+        Info(
+            "VideoEncoderVPL initialized successfully (Codec=%d, %dx%d @ %d Hz, %s, %s)\n",
+            m_codec,
+            m_renderWidth,
+            m_renderHeight,
+            m_refreshRate,
+            m_use10bit ? "P010" : "NV12",
+            m_enableHdr ? "HDR" : "SDR"
+        );
+    } catch (...) {
+        Shutdown();
+        throw;
+    }
 }
 
-void VideoEncoderVPL::Shutdown() {
-    VPL_DEBUG("shutdown");
+void VideoEncoderVPL::CreateSession(const DXGI_ADAPTER_DESC& adapterDesc, int32_t adapterIndex) {
+    m_loader = MFXLoad();
+    if (!m_loader) {
+        throw MakeException("MFXLoad failed: Intel oneVPL runtime not found");
+    }
 
-    MFXVideoENCODE_Close(m_vplSession);
-    MFXClose(m_vplSession);
+    auto configureBaseFilters = [this](mfxLoader loader) {
+        mfxStatus sts = AddConfigFilterU32(loader, "mfxImplDescription.Impl", MFX_IMPL_TYPE_HARDWARE);
+        if (sts != MFX_ERR_NONE) {
+            throw MakeException(
+                "MFXSetConfigFilterProperty(Impl) failed: %s (%d)", MfxStatusToString(sts), sts
+            );
+        }
+        sts = AddConfigFilterU32(
+            loader, "mfxImplDescription.AccelerationMode", MFX_ACCEL_MODE_VIA_D3D11
+        );
+        if (sts != MFX_ERR_NONE) {
+            throw MakeException(
+                "MFXSetConfigFilterProperty(AccelerationMode) failed: %s (%d)",
+                MfxStatusToString(sts),
+                sts
+            );
+        }
+        sts = AddConfigFilterU32(loader, "mfxImplDescription.VendorID", INTEL_VENDOR_ID);
+        if (sts != MFX_ERR_NONE) {
+            throw MakeException(
+                "MFXSetConfigFilterProperty(VendorID) failed: %s (%d)", MfxStatusToString(sts), sts
+            );
+        }
+        sts = AddConfigFilterU32(
+            loader, "mfxImplDescription.mfxEncoderDescription.encoder.CodecID", m_mfxCodecId
+        );
+        if (sts != MFX_ERR_NONE) {
+            throw MakeException(
+                "MFXSetConfigFilterProperty(CodecID) failed: %s (%d)", MfxStatusToString(sts), sts
+            );
+        }
+    };
 
-    if (m_vplBitstream.Data)
-        free(m_vplBitstream.Data);
+    configureBaseFilters(m_loader);
 
-    if (m_vplLoader)
-        MFXUnload(m_vplLoader);
+    // Match the active Intel DXGI adapter by LUID or DeviceID among enumerated implementations.
+    mfxU32 selectedImplIdx = 0;
+    bool foundMatchingImpl = false;
+    bool foundAnyImpl = false;
+
+    for (mfxU32 idx = 0;; ++idx) {
+        mfxHDL descHdl = nullptr;
+        mfxStatus sts
+            = MFXEnumImplementations(m_loader, idx, MFX_IMPLCAPS_IMPLDESCSTRUCTURE, &descHdl);
+        if (sts == MFX_ERR_NOT_FOUND) {
+            break;
+        }
+        if (sts != MFX_ERR_NONE || !descHdl) {
+            continue;
+        }
+
+        if (!foundAnyImpl) {
+            selectedImplIdx = idx;
+            foundAnyImpl = true;
+        }
+
+        MFXDispReleaseImplDescription(m_loader, descHdl);
+
+        mfxHDL extDevHdl = nullptr;
+        sts = MFXEnumImplementations(m_loader, idx, MFX_IMPLCAPS_DEVICE_ID_EXTENDED, &extDevHdl);
+        if (sts == MFX_ERR_NONE && extDevHdl) {
+            const auto* extDev = static_cast<const mfxExtendedDeviceId*>(extDevHdl);
+            bool luidMatches = extDev->LUIDValid
+                && std::memcmp(extDev->DeviceLUID, &adapterDesc.AdapterLuid, sizeof(LUID)) == 0;
+            bool deviceIdMatches = (extDev->VendorID == adapterDesc.VendorId)
+                && (extDev->DeviceID == adapterDesc.DeviceId);
+
+            MFXDispReleaseImplDescription(m_loader, extDevHdl);
+
+            if (luidMatches) {
+                selectedImplIdx = idx;
+                foundMatchingImpl = true;
+                break;
+            }
+            if (deviceIdMatches && !foundMatchingImpl) {
+                selectedImplIdx = idx;
+                foundMatchingImpl = true;
+            }
+        }
+    }
+
+    if (foundAnyImpl) {
+        mfxStatus sts = MFXCreateSession(m_loader, selectedImplIdx, &m_session);
+        if (sts == MFX_ERR_NONE && m_session) {
+            return;
+        }
+        Debug(
+            "MFXCreateSession(idx=%u) failed with %s (%d), trying DXGIAdapterIndex filter\n",
+            selectedImplIdx,
+            MfxStatusToString(sts),
+            sts
+        );
+    }
+
+    // Fallback: filter explicitly by DXGIAdapterIndex if available.
+    if (adapterIndex >= 0) {
+        MFXUnload(m_loader);
+        m_loader = MFXLoad();
+        if (!m_loader) {
+            throw MakeException("MFXLoad failed on DXGIAdapterIndex retry");
+        }
+        configureBaseFilters(m_loader);
+        AddConfigFilterU32(m_loader, "DXGIAdapterIndex", static_cast<mfxU32>(adapterIndex));
+        mfxStatus sts = MFXCreateSession(m_loader, 0, &m_session);
+        if (sts == MFX_ERR_NONE && m_session) {
+            return;
+        }
+        throw MakeException(
+            "MFXCreateSession failed for Intel DXGI adapter %d: %s (%d). "
+            "Ensure Intel graphics driver with oneVPL GPU runtime is installed.",
+            adapterIndex,
+            MfxStatusToString(sts),
+            sts
+        );
+    }
+
+    throw MakeException(
+        "No compatible Intel oneVPL D3D11 hardware implementation found for codec %d", m_codec
+    );
+}
+
+void VideoEncoderVPL::InitVideoProcessor() {
+    if (m_videoProcessor) {
+        return;
+    }
+
+    ID3D11Device* device = m_d3dRender->GetDevice();
+    ID3D11DeviceContext* context = m_d3dRender->GetContext();
+
+    HRESULT hr = device->QueryInterface(IID_PPV_ARGS(&m_videoDevice));
+    if (FAILED(hr)) {
+        throw MakeException(
+            "Failed to query ID3D11VideoDevice (hr=0x%08X). "
+            "Ensure D3D11_CREATE_DEVICE_VIDEO_SUPPORT is enabled.",
+            hr
+        );
+    }
+
+    hr = context->QueryInterface(IID_PPV_ARGS(&m_videoContext));
+    if (FAILED(hr)) {
+        throw MakeException("Failed to query ID3D11VideoContext (hr=0x%08X)", hr);
+    }
+
+    D3D11_VIDEO_PROCESSOR_CONTENT_DESC contentDesc = {};
+    contentDesc.InputFrameFormat = D3D11_VIDEO_FRAME_FORMAT_PROGRESSIVE;
+    contentDesc.InputFrameRate.Numerator = static_cast<UINT>(m_refreshRate);
+    contentDesc.InputFrameRate.Denominator = 1;
+    contentDesc.InputWidth = static_cast<UINT>(m_renderWidth);
+    contentDesc.InputHeight = static_cast<UINT>(m_renderHeight);
+    contentDesc.OutputFrameRate.Numerator = static_cast<UINT>(m_refreshRate);
+    contentDesc.OutputFrameRate.Denominator = 1;
+    contentDesc.OutputWidth = static_cast<UINT>(m_renderWidth);
+    contentDesc.OutputHeight = static_cast<UINT>(m_renderHeight);
+    contentDesc.Usage = D3D11_VIDEO_USAGE_OPTIMAL_SPEED;
+
+    hr = m_videoDevice->CreateVideoProcessorEnumerator(&contentDesc, &m_videoProcessorEnumerator);
+    if (FAILED(hr)) {
+        throw MakeException("CreateVideoProcessorEnumerator failed (hr=0x%08X)", hr);
+    }
+
+    hr = m_videoDevice->CreateVideoProcessor(m_videoProcessorEnumerator.Get(), 0, &m_videoProcessor);
+    if (FAILED(hr)) {
+        throw MakeException("CreateVideoProcessor failed (hr=0x%08X)", hr);
+    }
+
+    D3D11_TEXTURE2D_DESC rgbaDesc = {};
+    rgbaDesc.Width = static_cast<UINT>(m_renderWidth);
+    rgbaDesc.Height = static_cast<UINT>(m_renderHeight);
+    rgbaDesc.MipLevels = 1;
+    rgbaDesc.ArraySize = 1;
+    rgbaDesc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+    rgbaDesc.SampleDesc.Count = 1;
+    rgbaDesc.Usage = D3D11_USAGE_DEFAULT;
+    rgbaDesc.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+
+    hr = device->CreateTexture2D(&rgbaDesc, nullptr, &m_rgbaStagingTexture);
+    if (FAILED(hr)) {
+        throw MakeException("Failed to create RGBA staging texture (hr=0x%08X)", hr);
+    }
+
+    D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC inputViewDesc = {};
+    inputViewDesc.FourCC = 0;
+    inputViewDesc.ViewDimension = D3D11_VPIV_DIMENSION_TEXTURE2D;
+    inputViewDesc.Texture2D.MipSlice = 0;
+    inputViewDesc.Texture2D.ArraySlice = 0;
+
+    hr = m_videoDevice->CreateVideoProcessorInputView(
+        m_rgbaStagingTexture.Get(),
+        m_videoProcessorEnumerator.Get(),
+        &inputViewDesc,
+        &m_vpInputView
+    );
+    if (FAILED(hr)) {
+        throw MakeException("CreateVideoProcessorInputView failed (hr=0x%08X)", hr);
+    }
+
+    D3D11_TEXTURE2D_DESC yuvDesc = {};
+    yuvDesc.Width = static_cast<UINT>(m_renderWidth);
+    yuvDesc.Height = static_cast<UINT>(m_renderHeight);
+    yuvDesc.MipLevels = 1;
+    yuvDesc.ArraySize = 1;
+    yuvDesc.Format = m_use10bit ? DXGI_FORMAT_P010 : DXGI_FORMAT_NV12;
+    yuvDesc.SampleDesc.Count = 1;
+    yuvDesc.Usage = D3D11_USAGE_DEFAULT;
+    yuvDesc.BindFlags = D3D11_BIND_RENDER_TARGET;
+
+    hr = device->CreateTexture2D(&yuvDesc, nullptr, &m_yuvConvertTexture);
+    if (FAILED(hr)) {
+        throw MakeException("Failed to create YUV conversion texture (hr=0x%08X)", hr);
+    }
+
+    D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC outputViewDesc = {};
+    outputViewDesc.ViewDimension = D3D11_VPOV_DIMENSION_TEXTURE2D;
+    outputViewDesc.Texture2D.MipSlice = 0;
+
+    hr = m_videoDevice->CreateVideoProcessorOutputView(
+        m_yuvConvertTexture.Get(),
+        m_videoProcessorEnumerator.Get(),
+        &outputViewDesc,
+        &m_vpOutputView
+    );
+    if (FAILED(hr)) {
+        throw MakeException("CreateVideoProcessorOutputView failed (hr=0x%08X)", hr);
+    }
+
+    m_videoContext->VideoProcessorSetStreamFrameFormat(
+        m_videoProcessor.Get(), 0, D3D11_VIDEO_FRAME_FORMAT_PROGRESSIVE
+    );
+    m_videoContext->VideoProcessorSetStreamAutoProcessingMode(m_videoProcessor.Get(), 0, FALSE);
+
+    ComPtr<ID3D11VideoContext1> videoContext1;
+    if (SUCCEEDED(m_videoContext.As(&videoContext1))) {
+        videoContext1->VideoProcessorSetStreamColorSpace1(
+            m_videoProcessor.Get(), 0, DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709
+        );
+        videoContext1->VideoProcessorSetOutputColorSpace1(
+            m_videoProcessor.Get(),
+            m_useFullRange ? DXGI_COLOR_SPACE_YCBCR_FULL_G22_LEFT_P709
+                           : DXGI_COLOR_SPACE_YCBCR_STUDIO_G22_LEFT_P709
+        );
+    } else {
+        D3D11_VIDEO_PROCESSOR_COLOR_SPACE inputColorSpace = {};
+        inputColorSpace.Usage = 0;
+        inputColorSpace.RGB_Range = 0;
+        inputColorSpace.YCbCr_Matrix = 1;
+        inputColorSpace.Nominal_Range = D3D11_VIDEO_PROCESSOR_NOMINAL_RANGE_0_255;
+        m_videoContext->VideoProcessorSetStreamColorSpace(
+            m_videoProcessor.Get(), 0, &inputColorSpace
+        );
+
+        D3D11_VIDEO_PROCESSOR_COLOR_SPACE outputColorSpace = {};
+        outputColorSpace.Usage = 0;
+        outputColorSpace.RGB_Range = 0;
+        outputColorSpace.YCbCr_Matrix = 1;
+        outputColorSpace.Nominal_Range = m_useFullRange
+            ? D3D11_VIDEO_PROCESSOR_NOMINAL_RANGE_0_255
+            : D3D11_VIDEO_PROCESSOR_NOMINAL_RANGE_16_235;
+        m_videoContext->VideoProcessorSetOutputColorSpace(m_videoProcessor.Get(), &outputColorSpace);
+    }
+}
+
+void VideoEncoderVPL::ConfigureBitrateAndVbv(uint64_t bitrateBps, uint32_t framerate) {
+    const uint32_t safeFramerate = std::max<uint32_t>(1, framerate);
+    const uint64_t bitrateKbps = std::max<uint64_t>(100, (bitrateBps + 500) / 1000);
+    const double frameBytes = (static_cast<double>(bitrateBps) / safeFramerate) / 8.0;
+    const uint64_t vbvKB
+        = std::max<uint64_t>(32, static_cast<uint64_t>(std::ceil(frameBytes * 1.1 / 1000.0)));
+    const uint64_t initialDelayKB = std::max<uint64_t>(16, vbvKB / 2);
+
+    const uint64_t maxParam = std::max({ bitrateKbps, vbvKB, initialDelayKB });
+    const mfxU16 multiplier
+        = (maxParam > 65535) ? static_cast<mfxU16>((maxParam + 65534) / 65535) : 1;
+
+    m_encodeParams.mfx.BRCParamMultiplier = multiplier;
+    m_encodeParams.mfx.TargetKbps
+        = static_cast<mfxU16>(std::max<uint64_t>(1, bitrateKbps / multiplier));
+    m_encodeParams.mfx.MaxKbps = m_encodeParams.mfx.TargetKbps;
+    m_encodeParams.mfx.BufferSizeInKB
+        = static_cast<mfxU16>(std::max<uint64_t>(1, vbvKB / multiplier));
+    m_encodeParams.mfx.InitialDelayInKB = static_cast<mfxU16>(std::min<uint64_t>(
+        m_encodeParams.mfx.BufferSizeInKB,
+        std::max<uint64_t>(1, initialDelayKB / multiplier)
+    ));
+    m_encodeParams.mfx.FrameInfo.FrameRateExtN = safeFramerate;
+    m_encodeParams.mfx.FrameInfo.FrameRateExtD = 1;
+}
+
+void VideoEncoderVPL::FillEncodeParams(uint64_t bitrateBps, uint32_t framerate) {
+    const auto* settings = Settings_Instance();
+
+    m_encodeParams = {};
+    m_extCodingOption = {};
+    m_extCodingOption2 = {};
+    m_extVideoSignalInfo = {};
+    m_extAv1BitstreamParam = {};
+    m_extBuffers.clear();
+
+    m_encodeParams.IOPattern = MFX_IOPATTERN_IN_VIDEO_MEMORY;
+    m_encodeParams.AsyncDepth
+        = static_cast<mfxU16>(std::clamp<uint32_t>(settings->m_intelAsyncDepth, 1, 4));
+
+    m_encodeParams.mfx.LowPower
+        = settings->m_intelLowPowerMode ? MFX_CODINGOPTION_ON : MFX_CODINGOPTION_OFF;
+    m_encodeParams.mfx.CodecId = m_mfxCodecId;
+
+    switch (settings->m_intelQualityPreset) {
+    case MFX_TARGETUSAGE_BEST_QUALITY:
+        m_encodeParams.mfx.TargetUsage = MFX_TARGETUSAGE_BEST_QUALITY;
+        break;
+    case MFX_TARGETUSAGE_BALANCED:
+        m_encodeParams.mfx.TargetUsage = MFX_TARGETUSAGE_BALANCED;
+        break;
+    case MFX_TARGETUSAGE_BEST_SPEED:
+        m_encodeParams.mfx.TargetUsage = MFX_TARGETUSAGE_BEST_SPEED;
+        break;
+    default:
+        switch (settings->m_encoderQualityPreset) {
+        case ALVR_QUALITY:
+            m_encodeParams.mfx.TargetUsage = MFX_TARGETUSAGE_BEST_QUALITY;
+            break;
+        case ALVR_BALANCED:
+            m_encodeParams.mfx.TargetUsage = MFX_TARGETUSAGE_BALANCED;
+            break;
+        case ALVR_SPEED:
+        default:
+            m_encodeParams.mfx.TargetUsage = MFX_TARGETUSAGE_BEST_SPEED;
+            break;
+        }
+        break;
+    }
+
+    switch (settings->m_rateControlMode) {
+    case ALVR_VBR:
+        m_encodeParams.mfx.RateControlMethod = MFX_RATECONTROL_VBR;
+        break;
+    case ALVR_CBR:
+    default:
+        m_encodeParams.mfx.RateControlMethod = MFX_RATECONTROL_CBR;
+        break;
+    }
+
+    // Low-latency VR GOP: no B-frames (GopRefDist = 1), manual IDR insertion.
+    m_encodeParams.mfx.GopPicSize = 0xFFFF;
+    m_encodeParams.mfx.GopRefDist = 1;
+    m_encodeParams.mfx.NumRefFrame = 1;
+
+    switch (m_codec) {
+    case ALVR_CODEC_H264:
+        m_encodeParams.mfx.IdrInterval = 0;
+        switch (settings->m_h264Profile) {
+        case ALVR_H264_PROFILE_BASELINE:
+            m_encodeParams.mfx.CodecProfile = MFX_PROFILE_AVC_CONSTRAINED_BASELINE;
+            break;
+        case ALVR_H264_PROFILE_MAIN:
+            m_encodeParams.mfx.CodecProfile = MFX_PROFILE_AVC_MAIN;
+            break;
+        case ALVR_H264_PROFILE_HIGH:
+        default:
+            m_encodeParams.mfx.CodecProfile = MFX_PROFILE_AVC_HIGH;
+            break;
+        }
+        break;
+    case ALVR_CODEC_HEVC:
+        // In HEVC, IdrInterval = 1 means every I-frame is an IDR frame.
+        m_encodeParams.mfx.IdrInterval = 1;
+        m_encodeParams.mfx.CodecProfile
+            = m_use10bit ? MFX_PROFILE_HEVC_MAIN10 : MFX_PROFILE_HEVC_MAIN;
+        break;
+    case ALVR_CODEC_AV1:
+        m_encodeParams.mfx.IdrInterval = 0;
+        m_encodeParams.mfx.CodecProfile = MFX_PROFILE_AV1_MAIN;
+        break;
+    }
+
+    m_encodeParams.mfx.FrameInfo.FourCC = m_use10bit ? MFX_FOURCC_P010 : MFX_FOURCC_NV12;
+    m_encodeParams.mfx.FrameInfo.ChromaFormat = MFX_CHROMAFORMAT_YUV420;
+    m_encodeParams.mfx.FrameInfo.BitDepthLuma = m_use10bit ? 10 : 8;
+    m_encodeParams.mfx.FrameInfo.BitDepthChroma = m_use10bit ? 10 : 8;
+    m_encodeParams.mfx.FrameInfo.Shift = m_use10bit ? 1 : 0;
+    m_encodeParams.mfx.FrameInfo.PicStruct = MFX_PICSTRUCT_PROGRESSIVE;
+    m_encodeParams.mfx.FrameInfo.CropX = 0;
+    m_encodeParams.mfx.FrameInfo.CropY = 0;
+    m_encodeParams.mfx.FrameInfo.CropW = static_cast<mfxU16>(m_renderWidth);
+    m_encodeParams.mfx.FrameInfo.CropH = static_cast<mfxU16>(m_renderHeight);
+    m_encodeParams.mfx.FrameInfo.Width = Align16(m_renderWidth);
+    m_encodeParams.mfx.FrameInfo.Height = Align16(m_renderHeight);
+    m_encodeParams.mfx.FrameInfo.AspectRatioW = 1;
+    m_encodeParams.mfx.FrameInfo.AspectRatioH = 1;
+
+    ConfigureBitrateAndVbv(bitrateBps, framerate);
+
+    // Extension buffers for AVC / HEVC
+    if (m_codec == ALVR_CODEC_H264 || m_codec == ALVR_CODEC_HEVC) {
+        m_extCodingOption.Header.BufferId = MFX_EXTBUFF_CODING_OPTION;
+        m_extCodingOption.Header.BufferSz = sizeof(mfxExtCodingOption);
+        m_extCodingOption.AUDelimiter = MFX_CODINGOPTION_OFF;
+        m_extCodingOption.PicTimingSEI = MFX_CODINGOPTION_OFF;
+        m_extCodingOption.NalHrdConformance = MFX_CODINGOPTION_OFF;
+        m_extCodingOption.VuiNalHrdParameters = MFX_CODINGOPTION_OFF;
+        if (m_codec == ALVR_CODEC_H264) {
+            m_extCodingOption.CAVLC = (settings->m_entropyCoding == ALVR_CAVLC)
+                ? MFX_CODINGOPTION_ON
+                : MFX_CODINGOPTION_OFF;
+        }
+        m_extBuffers.push_back(&m_extCodingOption.Header);
+
+        m_extCodingOption2.Header.BufferId = MFX_EXTBUFF_CODING_OPTION2;
+        m_extCodingOption2.Header.BufferSz = sizeof(mfxExtCodingOption2);
+        m_extCodingOption2.RepeatPPS = MFX_CODINGOPTION_ON;
+        m_extCodingOption2.LookAheadDepth = 0;
+        m_extCodingOption2.BRefType = MFX_B_REF_OFF;
+        if (settings->m_intelEnableIntraRefresh) {
+            m_extCodingOption2.IntRefType = MFX_REFRESH_VERTICAL;
+            m_extCodingOption2.IntRefCycleSize = static_cast<mfxU16>(
+                std::clamp<uint32_t>(settings->m_intelIntraRefreshCycleSize, 2, 120)
+            );
+        }
+        m_extBuffers.push_back(&m_extCodingOption2.Header);
+    } else if (m_codec == ALVR_CODEC_AV1) {
+        // Emit raw OBU streams without IVF container framing for ParseFrameNals.
+        m_extAv1BitstreamParam.Header.BufferId = MFX_EXTBUFF_AV1_BITSTREAM_PARAM;
+        m_extAv1BitstreamParam.Header.BufferSz = sizeof(mfxExtAV1BitstreamParam);
+        m_extAv1BitstreamParam.WriteIVFHeaders = MFX_CODINGOPTION_OFF;
+        m_extBuffers.push_back(&m_extAv1BitstreamParam.Header);
+    }
+
+    // VUI color metadata: BT.709 for SDR, BT.2020 for HDR.
+    const VideoColorSignalInfo colorInfo
+        = VideoEncoder::GetColorSignalInfo(m_enableHdr, m_useFullRange);
+    m_extVideoSignalInfo.Header.BufferId = MFX_EXTBUFF_VIDEO_SIGNAL_INFO;
+    m_extVideoSignalInfo.Header.BufferSz = sizeof(mfxExtVideoSignalInfo);
+    m_extVideoSignalInfo.VideoFormat = colorInfo.videoFormat;
+    m_extVideoSignalInfo.VideoFullRange = colorInfo.videoFullRange;
+    m_extVideoSignalInfo.ColourDescriptionPresent = colorInfo.colourDescriptionPresent;
+    m_extVideoSignalInfo.ColourPrimaries = colorInfo.colourPrimaries;
+    m_extVideoSignalInfo.TransferCharacteristics = colorInfo.transferCharacteristics;
+    m_extVideoSignalInfo.MatrixCoefficients = colorInfo.matrixCoefficients;
+    m_extBuffers.push_back(&m_extVideoSignalInfo.Header);
+
+    m_encodeParams.ExtParam = m_extBuffers.data();
+    m_encodeParams.NumExtParam = static_cast<mfxU16>(m_extBuffers.size());
+}
+
+void VideoEncoderVPL::UpdateBitrateAndFramerate(uint64_t bitrateBps, uint32_t framerate) {
+    m_bitrateBps = bitrateBps;
+    m_refreshRate = static_cast<int>(std::max<uint32_t>(1, framerate));
+
+    ConfigureBitrateAndVbv(m_bitrateBps, static_cast<uint32_t>(m_refreshRate));
+
+    mfxStatus sts = MFXVideoENCODE_Reset(m_session, &m_encodeParams);
+    if (sts >= MFX_ERR_NONE) {
+        if (sts > MFX_ERR_NONE) {
+            Debug(
+                "VideoEncoderVPL: MFXVideoENCODE_Reset warning: %s (%d)\n",
+                MfxStatusToString(sts),
+                sts
+            );
+        }
+        return;
+    }
+
+    Warn(
+        "VideoEncoderVPL: MFXVideoENCODE_Reset returned %s (%d); reinitializing encoder\n",
+        MfxStatusToString(sts),
+        sts
+    );
+    MFXVideoENCODE_Close(m_session);
+    m_encoderInitialized = false;
+
+    sts = MFXVideoENCODE_Init(m_session, &m_encodeParams);
+    if (sts < MFX_ERR_NONE) {
+        Error(
+            "VideoEncoderVPL: MFXVideoENCODE_Init failed after reset: %s (%d)\n",
+            MfxStatusToString(sts),
+            sts
+        );
+        return;
+    }
+    m_encoderInitialized = true;
+    m_forceNextIdr = true;
+}
+
+ID3D11Texture2D* VideoEncoderVPL::PrepareYuvTexture(ID3D11Texture2D* pTexture) {
+    D3D11_TEXTURE2D_DESC desc = {};
+    pTexture->GetDesc(&desc);
+    if (desc.Format == DXGI_FORMAT_NV12 || desc.Format == DXGI_FORMAT_P010) {
+        // FrameRender already outputs NV12 or P010 via RenderPipelineYUV.
+        return pTexture;
+    }
+
+    if (!m_videoProcessor) {
+        try {
+            InitVideoProcessor();
+        } catch (Exception& e) {
+            Error("VideoEncoderVPL: fallback InitVideoProcessor failed: %s\n", e.what());
+            return nullptr;
+        }
+    }
+
+    ID3D11DeviceContext* context = m_d3dRender->GetContext();
+    context->CopyResource(m_rgbaStagingTexture.Get(), pTexture);
+
+    D3D11_VIDEO_PROCESSOR_STREAM stream = {};
+    stream.Enable = TRUE;
+    stream.pInputSurface = m_vpInputView.Get();
+
+    HRESULT hr = m_videoContext->VideoProcessorBlt(
+        m_videoProcessor.Get(), m_vpOutputView.Get(), 0, 1, &stream
+    );
+    if (FAILED(hr)) {
+        Error("VideoEncoderVPL: VideoProcessorBlt failed (hr=0x%08X)\n", hr);
+        return nullptr;
+    }
+
+    return m_yuvConvertTexture.Get();
+}
+
+void VideoEncoderVPL::CopyToEncoderSurface(
+    ID3D11Texture2D* srcYuvTex, mfxFrameSurface1* dstSurface
+) {
+    mfxHDL nativeHandle = nullptr;
+    mfxResourceType resourceType = MFX_RESOURCE_SYSTEM_SURFACE;
+    mfxStatus sts
+        = dstSurface->FrameInterface->GetNativeHandle(dstSurface, &nativeHandle, &resourceType);
+    if (sts != MFX_ERR_NONE || resourceType != MFX_RESOURCE_DX11_TEXTURE || !nativeHandle) {
+        throw MakeException(
+            "GetNativeHandle failed (sts=%s (%d), resourceType=%d)",
+            MfxStatusToString(sts),
+            sts,
+            static_cast<int>(resourceType)
+        );
+    }
+
+    auto* dstTex = static_cast<ID3D11Texture2D*>(nativeHandle);
+    D3D11_TEXTURE2D_DESC srcDesc = {};
+    D3D11_TEXTURE2D_DESC dstDesc = {};
+    srcYuvTex->GetDesc(&srcDesc);
+    dstTex->GetDesc(&dstDesc);
+
+    ID3D11DeviceContext* context = m_d3dRender->GetContext();
+    if (srcDesc.Width == dstDesc.Width && srcDesc.Height == dstDesc.Height
+        && srcDesc.Format == dstDesc.Format && dstDesc.ArraySize == 1) {
+        context->CopyResource(dstTex, srcYuvTex);
+    } else {
+        UINT copyWidth = std::min(srcDesc.Width, dstDesc.Width) & ~1U;
+        UINT copyHeight = std::min(srcDesc.Height, dstDesc.Height) & ~1U;
+        D3D11_BOX srcBox = {};
+        srcBox.left = 0;
+        srcBox.top = 0;
+        srcBox.front = 0;
+        srcBox.right = copyWidth;
+        srcBox.bottom = copyHeight;
+        srcBox.back = 1;
+        context->CopySubresourceRegion(dstTex, 0, 0, 0, 0, srcYuvTex, 0, &srcBox);
+    }
 }
 
 void VideoEncoderVPL::Transmit(
     ID3D11Texture2D* pTexture, uint64_t presentationTime, uint64_t targetTimestampNs, bool insertIDR
 ) {
-    // VPL_DEBUG("transmit");
-
-    auto dynParams = GetDynamicEncoderParams();
-    if (dynParams.updated) {
-        m_vplEncodeParams.mfx.TargetKbps = dynParams.bitrate_bps / 1000;
-        MFXVideoENCODE_Reset(m_vplSession, &m_vplEncodeParams);
+    if (!m_encoderInitialized || !m_session || !pTexture) {
+        return;
     }
 
-    auto encSurface = VplImportTexture(pTexture);
-
-    mfxEncodeCtrl encodeCtrl = {};
-    encodeCtrl.FrameType = insertIDR ? MFX_FRAMETYPE_IDR : 0;
-
-    mfxStatus sts = MFX_ERR_NONE;
-    mfxSyncPoint syncp = {};
-    bool isEncGoing = true;
-    bool isDraining = false;
-
-    while (isEncGoing) {
-        isDraining = encSurface == nullptr;
-        sts = MFXVideoENCODE_EncodeFrameAsync(
-            m_vplSession, &encodeCtrl, encSurface, &m_vplBitstream, &syncp
-        );
-
-        if (encSurface) {
-            VPL_VERIFY(encSurface->FrameInterface->Release(encSurface));
-            encSurface = nullptr;
-        }
-
-        switch (sts) {
-        case MFX_ERR_NONE:
-            // MFX_ERR_NONE and syncp indicate output is available
-            if (syncp) {
-                // Encode output is not available on CPU until sync operation completes
-                do {
-                    sts = MFXVideoCORE_SyncOperation(m_vplSession, syncp, WAIT_100_MILLISECONDS);
-                    if (MFX_ERR_NONE == sts) {
-                        ParseFrameNals(
-                            m_codec,
-                            reinterpret_cast<uint8_t*>(
-                                m_vplBitstream.Data + m_vplBitstream.DataOffset
-                            ),
-                            m_vplBitstream.DataLength,
-                            targetTimestampNs,
-                            insertIDR
-                        );
-                        m_vplBitstream.DataLength = 0;
-                    }
-                } while (sts == MFX_WRN_IN_EXECUTION);
-            }
-            break;
-
-        case MFX_ERR_NOT_ENOUGH_BUFFER:
-            ERROR_THROW("not enough buffer");
-
-        case MFX_ERR_MORE_DATA:
-            if (isDraining == true)
-                isEncGoing = false;
-            break;
-
-        case MFX_ERR_DEVICE_LOST:
-            ERROR_THROW("device lost");
-
-        case MFX_WRN_DEVICE_BUSY:
-            VPL_DEBUG("device busy");
-            break;
-
-        default:
-            ERROR_THROW("unknown encoding status %d", sts);
+    auto params = GetDynamicEncoderParams();
+    if (params.updated) {
+        uint32_t framerate
+            = std::max<uint32_t>(1, static_cast<uint32_t>(std::lround(params.framerate)));
+        UpdateBitrateAndFramerate(params.bitrate_bps, framerate);
+        if (!m_encoderInitialized) {
+            return;
         }
     }
-}
 
-void VideoEncoderVPL::InitTransferTex() {
-    D3D11_TEXTURE2D_DESC transferTexDesc = { UINT(m_renderWidth),
-                                             UINT(m_renderHeight),
-                                             1,
-                                             1,
-                                             m_dxColorFormat,
-                                             { 1, 0 },
-                                             D3D11_USAGE_DEFAULT,
-                                             D3D11_BIND_SHADER_RESOURCE,
-                                             0,
-                                             D3D11_RESOURCE_MISC_SHARED };
-
-    HRESULT hr
-        = m_pD3DRender->GetDevice()->CreateTexture2D(&transferTexDesc, nullptr, &m_transferTex);
-    if (FAILED(hr))
-        ERROR_THROW("failed to create transfer texture HR=%p %ls", hr, GetErrorStr(hr).c_str());
-}
-
-void VideoEncoderVPL::InitVpl() {
-    m_vplLoader = MFXLoad();
-    VERIFY(m_vplLoader != nullptr, "MFXLoad failed -- is implementation in path?");
-
-    CheckVPLConfig();
-
-    VPL_VERIFY(MFXCreateSession(m_vplLoader, 0, &m_vplSession));
-    VPL_VERIFY(
-        MFXVideoCORE_SetHandle(m_vplSession, MFX_HANDLE_D3D11_DEVICE, m_pD3DRender->GetDevice())
-    );
-
-    LogImplementationInfo();
-
-    // Get interface for ImportFrameSurface
-    VPL_VERIFY(MFXGetMemoryInterface(m_vplSession, &m_vplMemoryInterface));
-    VERIFY(m_vplMemoryInterface != nullptr, "MFXGetMemoryInterface failed");
-}
-
-void VideoEncoderVPL::InitVplEncode() {
-    m_vplEncodeParams.IOPattern = MFX_IOPATTERN_IN_VIDEO_MEMORY;
-    m_vplEncodeParams.mfx.LowPower = MFX_CODINGOPTION_ON;
-    m_vplEncodeParams.AsyncDepth = 1;
-    m_vplEncodeParams.mfx.CodecId = m_vplCodec;
-    m_vplEncodeParams.mfx.CodecProfile = m_vplCodecProfile;
-    m_vplEncodeParams.mfx.TargetUsage = m_vplQualityPreset;
-    m_vplEncodeParams.mfx.TargetKbps = m_bitrateInMBits * 1000;
-    m_vplEncodeParams.mfx.RateControlMethod = m_vplRateControlMode;
-    m_vplEncodeParams.mfx.FrameInfo.FrameRateExtN = m_refreshRate;
-    m_vplEncodeParams.mfx.FrameInfo.FrameRateExtD = 1;
-    m_vplEncodeParams.mfx.FrameInfo.FourCC = m_vplColorFormat;
-    m_vplEncodeParams.mfx.FrameInfo.ChromaFormat = m_vplChromaFormat;
-    m_vplEncodeParams.mfx.FrameInfo.CropW = m_renderWidth;
-    m_vplEncodeParams.mfx.FrameInfo.CropH = m_renderHeight;
-    m_vplEncodeParams.mfx.FrameInfo.Width = ALIGN16(m_renderWidth);
-    m_vplEncodeParams.mfx.FrameInfo.Height = ALIGN16(m_renderHeight);
-
-    mfxStatus sts = MFXVideoENCODE_Query(m_vplSession, &m_vplEncodeParams, &m_vplEncodeParams);
-    switch (sts) {
-    case MFX_WRN_INCOMPATIBLE_VIDEO_PARAM:
-        VPL_WARN("incompatible video params, auto-correcting");
-        break;
-
-    case MFX_WRN_PARTIAL_ACCELERATION:
-        VPL_WARN("partial acceleration");
-        break;
-
-    case MFX_ERR_UNSUPPORTED:
-        ERROR_THROW("query unsupported");
+    ID3D11Texture2D* yuvTex = PrepareYuvTexture(pTexture);
+    if (!yuvTex) {
+        return;
     }
-
-    // Initialize ENCODE
-    VPL_VERIFY(MFXVideoENCODE_Init(m_vplSession, &m_vplEncodeParams));
-}
-
-mfxFrameSurface1* VideoEncoderVPL::VplImportTexture(ID3D11Texture2D* texture) {
-    m_pD3DRender->GetContext()->CopyResource(m_transferTex.p, texture);
-
-    mfxSurfaceD3D11Tex2D extSurfD3D11 = {};
-    extSurfD3D11.SurfaceInterface.Header.SurfaceType = MFX_SURFACE_TYPE_D3D11_TEX2D;
-    extSurfD3D11.SurfaceInterface.Header.SurfaceFlags
-        = MFX_SURFACE_FLAG_IMPORT_SHARED | MFX_SURFACE_FLAG_IMPORT_COPY;
-    extSurfD3D11.SurfaceInterface.Header.StructSize = sizeof(mfxSurfaceD3D11Tex2D);
-    extSurfD3D11.texture2D = m_transferTex.p;
 
     mfxFrameSurface1* encSurface = nullptr;
-    VPL_VERIFY(m_vplMemoryInterface->ImportFrameSurface(
-        m_vplMemoryInterface,
-        MFX_SURFACE_COMPONENT_ENCODE,
-        &extSurfD3D11.SurfaceInterface.Header,
-        &encSurface
-    ));
-
-    return encSurface;
-}
-
-void VideoEncoderVPL::ChooseParams() {
-    const Settings* s = Settings_Instance();
-
-    m_refreshRate = s->m_refreshRate;
-    m_codec = s->m_codec;
-
-    // h264 encoding is currently broken due to an encoding
-    // error when forcing the idr frame type:
-    //
-    // mfxEncodeCtrl encodeCtrl = {};
-    // encodeCtrl.FrameType = MFX_FRAMETYPE_IDR;
-    //
-    // Results in error -15 (MFX_ERR_INVALID_VIDEO_PARAM)
-    // when encoding a frame.
-    if (m_codec == ALVR_CODEC_H264) {
-        VPL_WARN("h264 codec currently unsupported, forcing HEVC");
-        m_codec = ALVR_CODEC_HEVC;
-    }
-
-    if (s->m_enableHdr) {
-        if (s->m_use10bitEncoder) {
-            m_dxColorFormat = DXGI_FORMAT_P010;
-            m_vplColorFormat = MFX_FOURCC_P010;
-            m_vplChromaFormat = MFX_CHROMAFORMAT_YUV420;
-        } else {
-            m_dxColorFormat = DXGI_FORMAT_NV12;
-            m_vplColorFormat = MFX_FOURCC_NV12;
-            m_vplChromaFormat = MFX_CHROMAFORMAT_YUV420;
-        }
-    } else {
-        m_dxColorFormat = DXGI_FORMAT_R8G8B8A8_UNORM;
-        m_vplColorFormat = MFX_FOURCC_BGR4;
-        m_vplChromaFormat = MFX_CHROMAFORMAT_YUV444;
-    }
-
-    switch (m_codec) {
-    case ALVR_CODEC_H264:
-        m_vplCodec = MFX_CODEC_AVC;
-        break;
-    case ALVR_CODEC_HEVC:
-        m_vplCodec = MFX_CODEC_HEVC;
-        break;
-    case ALVR_CODEC_AV1:
-        m_vplCodec = MFX_CODEC_AV1;
-        break;
-    default:
-        ERROR_THROW("unsupported video encoding %d", s->m_codec);
-    }
-
-    m_vplCodecProfile = MFX_PROFILE_UNKNOWN;
-    if (m_codec == ALVR_CODEC_H264) {
-        switch (s->m_h264Profile) {
-        case ALVR_H264_PROFILE_BASELINE:
-            m_vplCodecProfile = MFX_PROFILE_AVC_BASELINE;
-            break;
-        case ALVR_H264_PROFILE_MAIN:
-            m_vplCodecProfile = MFX_PROFILE_AVC_MAIN;
-            break;
-        case ALVR_H264_PROFILE_HIGH:
-            m_vplCodecProfile = MFX_PROFILE_AVC_HIGH;
-            break;
-        default:
-            ERROR_THROW("unsupported h264 profile %d", s->m_h264Profile);
-        }
-    }
-
-    if (s->m_use10bitEncoder) {
-        switch (m_codec) {
-        case ALVR_CODEC_H264:
-            m_vplCodecProfile = MFX_PROFILE_AVC_HIGH10;
-            break;
-        case ALVR_CODEC_HEVC:
-            m_vplCodecProfile = MFX_PROFILE_HEVC_MAIN10;
-            break;
-        }
-    }
-
-    switch (s->m_encoderQualityPreset) {
-    case ALVR_QUALITY:
-        m_vplQualityPreset = MFX_TARGETUSAGE_BEST_QUALITY;
-        break;
-    case ALVR_BALANCED:
-        m_vplQualityPreset = MFX_TARGETUSAGE_BALANCED;
-        break;
-    case ALVR_SPEED:
-        m_vplQualityPreset = MFX_TARGETUSAGE_BEST_SPEED;
-        break;
-    default:
-        ERROR_THROW("invalid encoder quality preset");
-    }
-
-    switch (s->m_rateControlMode) {
-    case ALVR_CBR:
-        m_vplRateControlMode = MFX_RATECONTROL_CBR;
-        break;
-    case ALVR_VBR:
-        m_vplRateControlMode = MFX_RATECONTROL_VBR;
-        break;
-    default:
-        ERROR_THROW("invalid rate control mode");
-    }
-}
-
-void VideoEncoderVPL::CheckVPLConfig() {
-    mfxConfig cfg[5];
-    mfxVariant cfgVal[5];
-
-    // Implementation used must be the hardware implementation
-    cfg[0] = MFXCreateConfig(m_vplLoader);
-    VERIFY(cfg[0] != NULL, "MFXCreateConfig failed");
-    cfgVal[0].Type = MFX_VARIANT_TYPE_U32;
-    cfgVal[0].Data.U32 = MFX_IMPL_TYPE_HARDWARE;
-    VPL_VERIFY(MFXSetConfigFilterProperty(cfg[0], (mfxU8*)"mfxImplDescription.Impl", cfgVal[0]));
-
-    // Implementation used must provide API version 2.9 or newer
-    cfg[1] = MFXCreateConfig(m_vplLoader);
-    VERIFY(NULL != cfg[1], "MFXCreateConfig failed")
-    cfgVal[1].Type = MFX_VARIANT_TYPE_U32;
-    cfgVal[1].Data.U32 = VPLVERSION(2, 9);
-    VPL_VERIFY(MFXSetConfigFilterProperty(
-        cfg[1], (mfxU8*)"mfxImplDescription.ApiVersion.Version", cfgVal[1]
-    ));
-
-    // Implementation used must be D3D11 acceleration mode
-    cfg[2] = MFXCreateConfig(m_vplLoader);
-    VERIFY(NULL != cfg[2], "MFXCreateConfig failed")
-    cfgVal[2].Type = MFX_VARIANT_TYPE_U32;
-    cfgVal[2].Data.U32 = MFX_ACCEL_MODE_VIA_D3D11;
-    VPL_VERIFY(
-        MFXSetConfigFilterProperty(cfg[2], (mfxU8*)"mfxImplDescription.AccelerationMode", cfgVal[2])
-    );
-
-    // Implementation used must be D3D11 surface sharing mode
-    // Applying the 3 associated parameters (logical AND operation) using a single mfxConfig
-    cfg[3] = MFXCreateConfig(m_vplLoader);
-    VERIFY(NULL != cfg[3], "MFXCreateConfig failed")
-    cfgVal[3].Type = MFX_VARIANT_TYPE_U32;
-    cfgVal[3].Data.U32 = MFX_SURFACE_TYPE_D3D11_TEX2D;
-    VPL_VERIFY(MFXSetConfigFilterProperty(
-        cfg[3], (mfxU8*)"mfxSurfaceTypesSupported.surftype.SurfaceType", cfgVal[3]
-    ));
-
-    cfgVal[3].Data.U32 = MFX_SURFACE_COMPONENT_ENCODE;
-    VPL_VERIFY(MFXSetConfigFilterProperty(
-        cfg[3], (mfxU8*)"mfxSurfaceTypesSupported.surftype.surfcomp.SurfaceComponent", cfgVal[3]
-    ));
-
-    cfgVal[3].Data.U32 = MFX_SURFACE_FLAG_IMPORT_COPY;
-    VPL_VERIFY(MFXSetConfigFilterProperty(
-        cfg[3], (mfxU8*)"mfxSurfaceTypesSupported.surftype.surfcomp.SurfaceFlags", cfgVal[3]
-    ));
-
-    // Implementation must provide correct codec
-    cfg[4] = MFXCreateConfig(m_vplLoader);
-    VERIFY(NULL != cfg[4], "MFXCreateConfig failed")
-    cfgVal[4].Type = MFX_VARIANT_TYPE_U32;
-    cfgVal[4].Data.U32 = m_vplCodec;
-    VPL_VERIFY(MFXSetConfigFilterProperty(
-        cfg[4], (mfxU8*)"mfxImplDescription.mfxEncoderDescription.encoder.CodecID", cfgVal[4]
-    ));
-}
-
-void VideoEncoderVPL::LogImplementationInfo() {
-    mfxImplDescription* idesc = nullptr;
-    mfxStatus sts;
-    // Loads info about implementation at specified list location
-    sts = MFXEnumImplementations(m_vplLoader, 0, MFX_IMPLCAPS_IMPLDESCSTRUCTURE, (mfxHDL*)&idesc);
-    if (!idesc || (sts != MFX_ERR_NONE))
+    mfxStatus sts = MFXMemory_GetSurfaceForEncode(m_session, &encSurface);
+    if (sts != MFX_ERR_NONE || !encSurface) {
+        Error(
+            "VideoEncoderVPL: MFXMemory_GetSurfaceForEncode failed: %s (%d)\n",
+            MfxStatusToString(sts),
+            sts
+        );
         return;
+    }
+    SurfaceReleaser releaser { encSurface };
 
-    const char* accel_mode;
-    switch (idesc->AccelerationMode) {
-    case MFX_ACCEL_MODE_NA:
-        accel_mode = "na";
-        break;
-    case MFX_ACCEL_MODE_VIA_D3D9:
-        accel_mode = "d3d9";
-        break;
-    case MFX_ACCEL_MODE_VIA_D3D11:
-        accel_mode = "d3d11";
-        break;
-    case MFX_ACCEL_MODE_VIA_VAAPI:
-        accel_mode = "vaapi";
-        break;
-    case MFX_ACCEL_MODE_VIA_VAAPI_DRM_MODESET:
-        accel_mode = "vaapi_drm_modeset";
-        break;
-    case MFX_ACCEL_MODE_VIA_VAAPI_GLX:
-        accel_mode = "vaapi_glx";
-        break;
-    case MFX_ACCEL_MODE_VIA_VAAPI_X11:
-        accel_mode = "vaapi_x11";
-        break;
-    case MFX_ACCEL_MODE_VIA_VAAPI_WAYLAND:
-        accel_mode = "vaapi_wayland";
-        break;
-    case MFX_ACCEL_MODE_VIA_HDDLUNITE:
-        accel_mode = "hddlunite";
-        break;
-    default:
-        accel_mode = "unknown";
+    try {
+        CopyToEncoderSurface(yuvTex, encSurface);
+    } catch (Exception& e) {
+        Error("VideoEncoderVPL: %s\n", e.what());
+        return;
+    }
+
+    encSurface->Data.TimeStamp = presentationTime;
+
+    bool forceIdr = insertIDR || m_forceNextIdr;
+    m_forceNextIdr = false;
+
+    mfxEncodeCtrl encodeCtrl = {};
+    if (forceIdr) {
+        Debug("VideoEncoderVPL: Inserting IDR frame.\n");
+        encodeCtrl.FrameType = MFX_FRAMETYPE_I | MFX_FRAMETYPE_IDR | MFX_FRAMETYPE_REF;
+    }
+
+    m_bitstream.DataOffset = 0;
+    m_bitstream.DataLength = 0;
+
+    mfxSyncPoint syncp = nullptr;
+    for (int attempt = 0; attempt < MAX_DEVICE_BUSY_RETRIES; ++attempt) {
+        sts = MFXVideoENCODE_EncodeFrameAsync(
+            m_session, forceIdr ? &encodeCtrl : nullptr, encSurface, &m_bitstream, &syncp
+        );
+        if (sts == MFX_WRN_DEVICE_BUSY) {
+            Sleep(1);
+            continue;
+        }
+        if (sts == MFX_ERR_NOT_ENOUGH_BUFFER) {
+            size_t newSize = m_bitstreamBuf.size() * 2;
+            Warn(
+                "VideoEncoderVPL: Bitstream buffer too small, resizing to %zu bytes\n", newSize
+            );
+            m_bitstreamBuf.resize(newSize);
+            m_bitstream.Data = m_bitstreamBuf.data();
+            m_bitstream.MaxLength = static_cast<mfxU32>(m_bitstreamBuf.size());
+            m_bitstream.DataOffset = 0;
+            m_bitstream.DataLength = 0;
+            continue;
+        }
         break;
     }
 
-    VPL_INFO(
-        "using api version %hu.%hu on device %s",
-        idesc->ApiVersion.Major,
-        idesc->ApiVersion.Minor,
-        idesc->Dev.DeviceID
-    );
-    VPL_DEBUG("api version: %hu.%hu", idesc->ApiVersion.Major, idesc->ApiVersion.Minor);
-    VPL_DEBUG("impl type: hw");
-    VPL_DEBUG("accel mode: %s", accel_mode);
-    VPL_DEBUG("device id: %s", idesc->Dev.DeviceID);
-    MFXDispReleaseImplDescription(m_vplLoader, idesc);
-
-#if (MFX_VERSION >= 2004)
-    // Show implementation path, added in 2.4 API
-    mfxHDL implPath = nullptr;
-    sts = MFXEnumImplementations(m_vplLoader, 0, MFX_IMPLCAPS_IMPLPATH, &implPath);
-    if (!implPath || (sts != MFX_ERR_NONE))
+    if (sts == MFX_ERR_MORE_DATA) {
         return;
+    }
+    if (sts < MFX_ERR_NONE) {
+        Error(
+            "VideoEncoderVPL: MFXVideoENCODE_EncodeFrameAsync failed: %s (%d)\n",
+            MfxStatusToString(sts),
+            sts
+        );
+        return;
+    }
+    if (!syncp) {
+        return;
+    }
 
-    VPL_DEBUG("path: %s", reinterpret_cast<mfxChar*>(implPath));
-    MFXDispReleaseImplDescription(m_vplLoader, implPath);
-#endif
+    do {
+        sts = MFXVideoCORE_SyncOperation(m_session, syncp, SYNC_TIMEOUT_MS);
+    } while (sts == MFX_WRN_IN_EXECUTION);
+
+    if (sts < MFX_ERR_NONE) {
+        Error(
+            "VideoEncoderVPL: MFXVideoCORE_SyncOperation failed: %s (%d)\n",
+            MfxStatusToString(sts),
+            sts
+        );
+        return;
+    }
+
+    if (m_bitstream.DataLength == 0) {
+        return;
+    }
+
+    uint8_t* data = m_bitstream.Data + m_bitstream.DataOffset;
+    int len = static_cast<int>(m_bitstream.DataLength);
+    bool isIdr = forceIdr || ((m_bitstream.FrameType & MFX_FRAMETYPE_IDR) != 0)
+        || (m_codec == ALVR_CODEC_AV1 && ((m_bitstream.FrameType & MFX_FRAMETYPE_I) != 0));
+
+    ParseFrameNals(m_codec, data, len, targetTimestampNs, isIdr);
+}
+
+void VideoEncoderVPL::Shutdown() {
+    if (m_session) {
+        if (m_encoderInitialized) {
+            MFXVideoENCODE_Close(m_session);
+            m_encoderInitialized = false;
+        }
+        MFXClose(m_session);
+        m_session = nullptr;
+    }
+    if (m_loader) {
+        MFXUnload(m_loader);
+        m_loader = nullptr;
+    }
+
+    m_vpOutputView.Reset();
+    m_yuvConvertTexture.Reset();
+    m_vpInputView.Reset();
+    m_rgbaStagingTexture.Reset();
+    m_videoProcessor.Reset();
+    m_videoProcessorEnumerator.Reset();
+    m_videoContext.Reset();
+    m_videoDevice.Reset();
+
+    m_bitstreamBuf.clear();
+    m_bitstream = {};
+    m_extBuffers.clear();
 }

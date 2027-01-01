@@ -127,6 +127,7 @@ alvr::VkContext::VkContext(
     amd = deviceProps.properties.vendorID == 0x1002;
     intel = deviceProps.properties.vendorID == 0x8086;
     nvidia = deviceProps.properties.vendorID == 0x10de;
+    deviceName = deviceProps.properties.deviceName;
     Info("Using Vulkan device %s", deviceProps.properties.deviceName);
 
     uint32_t deviceExtensionCount = 0;

@@ -171,6 +171,9 @@ impl eframe::App for Dashboard {
                 EventType::StatisticsSummary(statistics) => {
                     self.statistics_tab.update_statistics(statistics)
                 }
+                EventType::EncoderInfo(encoder_info) => {
+                    self.statistics_tab.update_encoder_info(encoder_info)
+                }
                 EventType::Session(session) => {
                     let settings = session.to_settings();
 

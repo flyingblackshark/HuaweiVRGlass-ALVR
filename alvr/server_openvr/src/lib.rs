@@ -22,6 +22,7 @@ use alvr_common::{
     settings_schema::Switch,
     warn,
 };
+use alvr_events::{EncoderInfo, EventType};
 use alvr_filesystem as afs;
 use alvr_packets::{ButtonValue, Haptics};
 use alvr_server_core::{
@@ -33,7 +34,7 @@ use alvr_session::{
 use foveated_encoding::EyeTrackedFoveation;
 use std::{
     collections::VecDeque,
-    ffi::{CString, OsStr, c_char, c_void},
+    ffi::{CStr, CString, OsStr, c_char, c_void},
     ptr,
     sync::{Once, mpsc},
     thread,
@@ -62,6 +63,7 @@ fn make_settings(negotiated: Option<&ServerNegotiatedStreamingConfig>) -> Settin
     let video = &settings.video;
     let nvenc = &video.encoder_config.nvenc;
     let amf = &video.encoder_config.amf;
+    let intel = &video.encoder_config.intel;
     let hdr = &video.encoder_config.hdr;
 
     let mut capture_frame_dir = [0_i8; 1024];
@@ -161,7 +163,8 @@ fn make_settings(negotiated: Option<&ServerNegotiatedStreamingConfig>) -> Settin
         m_renderHeight: render_height,
         m_recommendedTargetWidth: target_width as i32,
         m_recommendedTargetHeight: target_height as i32,
-        m_nAdapterIndex: video.adapter_index as i32,
+        m_nAdapterIndex: video.adapter_index,
+        m_acquireSyncTimeoutMs: video.acquire_sync_timeout_ms,
         m_captureFrameDir: capture_frame_dir,
         m_enableFoveatedEncoding: foveated_encoding.is_some(),
         m_foveatedEncoding: FfiFoveatedEncodingParams {
@@ -190,6 +193,11 @@ fn make_settings(negotiated: Option<&ServerNegotiatedStreamingConfig>) -> Settin
         m_useAmfPreproc: amf.use_preproc,
         m_amfPreProcSigma: amf.preproc_sigma,
         m_amfPreProcTor: amf.preproc_tor,
+        m_intelLowPowerMode: intel.low_power_mode,
+        m_intelQualityPreset: intel.quality_preset as u32,
+        m_intelAsyncDepth: intel.async_depth,
+        m_intelEnableIntraRefresh: intel.enable_intra_refresh,
+        m_intelIntraRefreshCycleSize: intel.intra_refresh_cycle_size,
         m_encoderQualityPreset: video.encoder_config.quality_preset as u32,
         m_amdBitrateCorruptionFix: video.bitrate.image_corruption_fix,
         m_nvencQualityPreset: nvenc.quality_preset as u32,
@@ -704,6 +712,43 @@ extern "C" fn report_present(timestamp_ns: u64, offset_ns: u64) {
             Duration::from_nanos(offset_ns),
         );
     }
+}
+
+#[unsafe(export_name = "ReportEncoderInfo")]
+extern "C" fn report_encoder_info(
+    gpu_adapter: *const c_char,
+    encoder_backend: *const c_char,
+    codec: i32,
+    is_software_fallback: bool,
+) {
+    let gpu_adapter = if gpu_adapter.is_null() {
+        "Unknown".to_string()
+    } else {
+        unsafe { CStr::from_ptr(gpu_adapter) }
+            .to_string_lossy()
+            .into_owned()
+    };
+    let encoder_backend = if encoder_backend.is_null() {
+        "Unknown".to_string()
+    } else {
+        unsafe { CStr::from_ptr(encoder_backend) }
+            .to_string_lossy()
+            .into_owned()
+    };
+    let codec = match codec {
+        0 => "H.264",
+        1 => "HEVC",
+        2 => "AV1",
+        _ => "Unknown",
+    }
+    .to_string();
+
+    alvr_events::send_event(EventType::EncoderInfo(EncoderInfo {
+        gpu_adapter,
+        encoder_backend,
+        codec,
+        is_software_fallback,
+    }));
 }
 
 #[unsafe(export_name = "WaitForVSync")]

@@ -112,28 +112,55 @@ bool Hmd::activate() {
             m_D3DRender = std::make_shared<CD3DRender>();
 
             // Use the same adapter as vrcompositor uses. If another adapter is used, vrcompositor
-            // says "failed to open shared texture" and then crashes. It seems vrcompositor selects
-            // always(?) first adapter. vrcompositor may use Intel iGPU when user sets it as primary
-            // adapter. I don't know what happens on laptop which support optimus.
-            // Prop_GraphicsAdapterLuid_Uint64 is only for redirect display and is ignored on direct
-            // mode driver. So we can't specify an adapter for vrcompositor. m_nAdapterIndex is set
-            // 0 on the dashboard.
+            // When m_nAdapterIndex < 0 (default), CD3DRender selects the high-performance GPU via
+            // DXGI 1.6 (falling back to adapter index 0 if unavailable). Setting m_nAdapterIndex >=
+            // 0 forces a specific DXGI adapter index to align with SteamVR vrcompositor in direct
+            // mode if shared texture opening fails on a multi-GPU system.
             if (!m_D3DRender->Initialize(Settings_Instance()->m_nAdapterIndex)) {
                 Error(
-                    "Could not create graphics device for adapter %d.  Requires a minimum of two "
-                    "graphics cards.\n",
+                    "Could not create graphics device for adapter_index=%d. If you configured a "
+                    "manual adapter_index, verify it matches an available GPU or set it to -1 "
+                    "(automatic) or 0.\n",
                     Settings_Instance()->m_nAdapterIndex
                 );
                 return false;
             }
 
-            int32_t nDisplayAdapterIndex;
-            if (!m_D3DRender->GetAdapterInfo(&nDisplayAdapterIndex, m_adapterName)) {
+            CD3DRender::AdapterInfo adapterInfo;
+            if (!m_D3DRender->GetAdapterInfo(adapterInfo)) {
                 Error("Failed to get primary adapter info!\n");
                 return false;
             }
+            m_adapterName = adapterInfo.description;
 
-            Info("Using %ls as primary graphics adapter.\n", m_adapterName.c_str());
+            auto vendor = ClassifyGpuVendor(adapterInfo.vendorId);
+            const char* intelClass = "";
+            if (vendor == GpuVendor::Intel) {
+                if (IsIntelArcBattlemage(adapterInfo.vendorId, adapterInfo.deviceId)) {
+                    intelClass = " [Discrete Intel Arc Battlemage]";
+                } else if (IsDiscreteIntelGpu(
+                               adapterInfo.vendorId,
+                               adapterInfo.deviceId,
+                               adapterInfo.dedicatedVideoMemory
+                           )) {
+                    intelClass = " [Discrete Intel GPU]";
+                } else {
+                    intelClass = " [Integrated Intel GPU]";
+                }
+            }
+
+            Info(
+                "Using adapter #%d: %ls (Vendor: %s 0x%04X, DeviceId: 0x%04X, DedicatedVRAM: %llu "
+                "MiB, Mode: %s)%s\n",
+                adapterInfo.adapterIndex,
+                m_adapterName.c_str(),
+                GpuVendorName(vendor),
+                adapterInfo.vendorId,
+                adapterInfo.deviceId,
+                static_cast<unsigned long long>(adapterInfo.dedicatedVideoMemory / (1024 * 1024)),
+                Settings_Instance()->m_nAdapterIndex < 0 ? "auto-high-performance" : "manual",
+                intelClass
+            );
             Info("OSVer: %ls\n", GetWindowsOSVersion().c_str());
 
             m_directModeComponent
@@ -237,12 +264,15 @@ void Hmd::StartStreaming() {
             m_encoder->Initialize(m_D3DRender);
         } catch (Exception e) {
             Error(
-                "Your GPU does not meet the requirements for video encoding. %s %s\n%s %s\n",
+                "Your GPU (%ls) does not meet the requirements for video encoding. %s %s\n%s %s\n",
+                m_adapterName.c_str(),
                 "If you get this error after changing some settings, you can revert them by",
                 "deleting the file \"session.json\" in the installation folder.",
                 "Failed to initialize CEncoder:",
                 e.what()
             );
+            m_encoder.reset();
+            return;
         }
         m_encoder->Start();
 

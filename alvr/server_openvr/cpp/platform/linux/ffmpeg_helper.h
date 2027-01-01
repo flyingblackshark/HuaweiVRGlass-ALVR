@@ -58,6 +58,7 @@ public:
     bool intel = false;
     bool nvidia = false;
     std::string devicePath;
+    std::string deviceName;
 };
 
 class VkFrameCtx {

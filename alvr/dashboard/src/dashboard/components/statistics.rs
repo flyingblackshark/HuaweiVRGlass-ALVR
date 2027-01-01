@@ -1,5 +1,5 @@
 use crate::dashboard::{ServerRequest, theme::graph_colors};
-use alvr_events::{GraphStatistics, StatisticsSummary};
+use alvr_events::{EncoderInfo, GraphStatistics, StatisticsSummary};
 use alvr_gui_common::theme;
 use eframe::{
     egui::{
@@ -22,6 +22,7 @@ fn draw_lines(painter: &Painter, points: Vec<Pos2>, color: Color32) {
 pub struct StatisticsTab {
     history: VecDeque<GraphStatistics>,
     last_statistics_summary: Option<StatisticsSummary>,
+    encoder_info: Option<EncoderInfo>,
 }
 
 impl StatisticsTab {
@@ -31,11 +32,16 @@ impl StatisticsTab {
                 .into_iter()
                 .collect(),
             last_statistics_summary: None,
+            encoder_info: None,
         }
     }
 
     pub fn update_statistics(&mut self, statistics: StatisticsSummary) {
         self.last_statistics_summary = Some(statistics);
+    }
+
+    pub fn update_encoder_info(&mut self, encoder_info: EncoderInfo) {
+        self.encoder_info = Some(encoder_info);
     }
 
     pub fn update_graph_statistics(&mut self, statistics: GraphStatistics) {
@@ -434,6 +440,24 @@ impl StatisticsTab {
         ui.add_space(10.0);
 
         ui.columns(2, |ui| {
+            if let Some(encoder_info) = &self.encoder_info {
+                ui[0].label("GPU adapter:");
+                ui[1].label(&encoder_info.gpu_adapter);
+
+                ui[0].label("Encoder backend:");
+                ui[1].label(&encoder_info.encoder_backend);
+
+                ui[0].label("Active codec:");
+                ui[1].label(&encoder_info.codec);
+
+                ui[0].label("Encoding mode:");
+                if encoder_info.is_software_fallback {
+                    ui[1].colored_label(theme::KO_RED, "Software fallback (CPU)");
+                } else {
+                    ui[1].colored_label(theme::OK_GREEN, "Hardware accelerated");
+                }
+            }
+
             ui[0].label("Total packets:");
             ui[1].label(format!(
                 "{} packets ({} packets/s)",

@@ -153,27 +153,33 @@ pub fn encoder_preset_schema() -> PresetSchemaNode {
         .collect(),
         flags: ["steamvr-restart".into()].into_iter().collect(),
         options: [
-            ("Speed", "Speed", "P1"),
-            ("Balanced", "Balanced", "P3"),
-            ("Quality", "Quality", "P5"),
+            ("Speed", "Speed", "P1", "Speed"),
+            ("Balanced", "Balanced", "P3", "Balanced"),
+            ("Quality", "Quality", "P5", "Quality"),
         ]
         .into_iter()
-        .map(|(key, val_amd, val_nv)| HigherOrderChoiceOption {
-            display_name: key.into(),
-            modifiers: [
-                string_modifier(
-                    "session_settings.video.encoder_config.nvenc.quality_preset.variant",
-                    val_nv,
-                ),
-                string_modifier(
-                    "session_settings.video.encoder_config.quality_preset.variant",
-                    val_amd,
-                ),
-            ]
-            .into_iter()
-            .collect(),
-            content: None,
-        })
+        .map(
+            |(key, val_amd, val_nv, val_intel)| HigherOrderChoiceOption {
+                display_name: key.into(),
+                modifiers: [
+                    string_modifier(
+                        "session_settings.video.encoder_config.nvenc.quality_preset.variant",
+                        val_nv,
+                    ),
+                    string_modifier(
+                        "session_settings.video.encoder_config.quality_preset.variant",
+                        val_amd,
+                    ),
+                    string_modifier(
+                        "session_settings.video.encoder_config.intel.quality_preset.variant",
+                        val_intel,
+                    ),
+                ]
+                .into_iter()
+                .collect(),
+                content: None,
+            },
+        )
         .collect(),
         default_option_display_name: "Speed".into(),
         gui: ChoiceControlType::ButtonGroup,

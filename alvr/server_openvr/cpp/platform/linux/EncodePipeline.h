@@ -36,6 +36,8 @@ public:
     virtual bool GetEncoded(FramePacket& data);
     virtual Timestamp GetTimestamp() { return timestamp; }
     virtual int GetCodec();
+    const char* GetBackendName() const { return backend_name; }
+    bool IsSoftwareFallback() const { return is_software_fallback; }
 
     virtual void SetParams(FfiDynamicEncoderParams params);
     static std::unique_ptr<EncodePipeline> Create(
@@ -51,6 +53,8 @@ protected:
     AVCodecContext* encoder_ctx = nullptr; // shall be initialized by child class
     AVPacket* encoder_packet = NULL;
     Timestamp timestamp = {};
+    const char* backend_name = "Unknown";
+    bool is_software_fallback = false;
 };
 
 }

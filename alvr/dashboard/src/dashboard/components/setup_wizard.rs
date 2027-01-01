@@ -105,7 +105,7 @@ impl SetupWizard {
             Page::HardwareRequirements => page_content(
                 ui,
                 "Hardware requirements",
-                r"ALVR requires a dedicated and recent graphics card. Low-end Intel integrated graphics may fail to work.
+                r"ALVR requires a dedicated and recent graphics card (NVIDIA, AMD, or discrete Intel Arc). Low-end Intel integrated graphics may fail to work.
 Make sure you have at least one output audio device.",
                 |_| (),
             ),

@@ -108,6 +108,7 @@ struct Settings {
     int m_recommendedTargetWidth;
     int m_recommendedTargetHeight;
     int m_nAdapterIndex;
+    unsigned int m_acquireSyncTimeoutMs;
     char m_captureFrameDir[1024];
 
     bool m_enableFoveatedEncoding;
@@ -133,6 +134,11 @@ struct Settings {
     bool m_useAmfPreproc;
     unsigned int m_amfPreProcSigma;
     unsigned int m_amfPreProcTor;
+    bool m_intelLowPowerMode;
+    unsigned int m_intelQualityPreset;
+    unsigned int m_intelAsyncDepth;
+    bool m_intelEnableIntraRefresh;
+    unsigned int m_intelIntraRefreshCycleSize;
     unsigned int m_encoderQualityPreset;
     bool m_amdBitrateCorruptionFix;
     unsigned int m_nvencQualityPreset;
@@ -186,6 +192,8 @@ extern "C" const unsigned char* COLOR_CORRECTION_CSO_PTR;
 extern "C" unsigned int COLOR_CORRECTION_CSO_LEN;
 extern "C" const unsigned char* RGBTOYUV420_CSO_PTR;
 extern "C" unsigned int RGBTOYUV420_CSO_LEN;
+extern "C" const unsigned char* RGBTOYUV420_HLSL_PTR;
+extern "C" unsigned int RGBTOYUV420_HLSL_LEN;
 
 extern "C" const unsigned char* QUAD_SHADER_COMP_SPV_PTR;
 extern "C" unsigned int QUAD_SHADER_COMP_SPV_LEN;
@@ -215,6 +223,9 @@ extern "C" void ShutdownRuntime();
 extern "C" unsigned long long PathStringToHash(const char* path);
 extern "C" void ReportPresent(unsigned long long timestamp_ns, unsigned long long offset_ns);
 extern "C" void ReportComposed(unsigned long long timestamp_ns, unsigned long long offset_ns);
+extern "C" void ReportEncoderInfo(
+    const char* gpuAdapter, const char* encoderBackend, int codec, bool isSoftwareFallback
+);
 extern "C" FfiDynamicEncoderParams GetDynamicEncoderParams();
 extern "C" FfiFoveationCenters GetEyeTrackedFoveationCenters(unsigned long long targetTimestampNs);
 extern "C" void ReportEncoderFoveationCenters(

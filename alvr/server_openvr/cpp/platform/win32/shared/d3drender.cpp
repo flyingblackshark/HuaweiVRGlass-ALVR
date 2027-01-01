@@ -1,13 +1,12 @@
 //===================== Copyright (c) Valve Corporation. All Rights Reserved. ======================
 #include "d3drender.h"
+#include "alvr_server/Logger.h"
 #include <d3d11_4.h>
 #include <evntprov.h>
 
 #pragma comment( lib, "dxgi.lib" )
 #pragma comment( lib, "d3d11.lib" )
 #pragma comment( lib, "rpcrt4.lib" )
-
-#define Log( ... )
 
 namespace
 {
@@ -45,7 +44,7 @@ namespace
 
 	bool CreateDevice( IDXGIAdapter *pDXGIAdapter, ID3D11Device **pD3D11Device, ID3D11DeviceContext **pD3D11Context )
 	{
-		UINT creationFlags = 0;
+		UINT creationFlags = D3D11_CREATE_DEVICE_VIDEO_SUPPORT;
 #if _DEBUG
 		creationFlags |= D3D11_CREATE_DEVICE_DEBUG;
 #endif
@@ -54,32 +53,48 @@ namespace
 		HRESULT hRes = D3D11CreateDevice( pDXGIAdapter, D3D_DRIVER_TYPE_UNKNOWN, NULL, creationFlags, NULL, 0, D3D11_SDK_VERSION, pD3D11Device, &eFeatureLevel, pD3D11Context );
 #if _DEBUG
 		// CreateDevice fails on Win10 in debug if the Win10 SDK isn't installed.
-		if ( pD3D11Device == NULL )
-		{
-			hRes = D3D11CreateDevice( pDXGIAdapter, D3D_DRIVER_TYPE_UNKNOWN, NULL, 0, NULL, 0, D3D11_SDK_VERSION, pD3D11Device, &eFeatureLevel, pD3D11Context );
-		}
-#endif
 		if ( FAILED( hRes ) )
 		{
-			Log( "Failed to create D3D11 device! (err=%u)", hRes );
+			Warn( "D3D11CreateDevice with D3D11_CREATE_DEVICE_DEBUG failed (hr=0x%08X), retrying without debug layer", (unsigned int)hRes );
+			creationFlags &= ~D3D11_CREATE_DEVICE_DEBUG;
+			hRes = D3D11CreateDevice( pDXGIAdapter, D3D_DRIVER_TYPE_UNKNOWN, NULL, creationFlags, NULL, 0, D3D11_SDK_VERSION, pD3D11Device, &eFeatureLevel, pD3D11Context );
+		}
+#endif
+		if ( FAILED( hRes ) && ( creationFlags & D3D11_CREATE_DEVICE_VIDEO_SUPPORT ) )
+		{
+			Warn( "D3D11CreateDevice with D3D11_CREATE_DEVICE_VIDEO_SUPPORT failed (hr=0x%08X), retrying without video support", (unsigned int)hRes );
+			creationFlags &= ~D3D11_CREATE_DEVICE_VIDEO_SUPPORT;
+			hRes = D3D11CreateDevice( pDXGIAdapter, D3D_DRIVER_TYPE_UNKNOWN, NULL, creationFlags, NULL, 0, D3D11_SDK_VERSION, pD3D11Device, &eFeatureLevel, pD3D11Context );
+		}
+		if ( FAILED( hRes ) )
+		{
+			Error( "Failed to create D3D11 device! (hr=0x%08X)", (unsigned int)hRes );
 			return false;
 		}
 
 		if ( eFeatureLevel < D3D_FEATURE_LEVEL_11_0 )
 		{
-			Log( "DX11 level hardware required!" );
+			Error( "DX11 level hardware required! (featureLevel=0x%x)", (unsigned int)eFeatureLevel );
+			SAFE_RELEASE( *pD3D11Context );
+			SAFE_RELEASE( *pD3D11Device );
 			return false;
 		}
+
+		Info(
+			"Created D3D11 device (featureLevel=0x%x, videoSupport=%s)",
+			(unsigned int)eFeatureLevel,
+			( creationFlags & D3D11_CREATE_DEVICE_VIDEO_SUPPORT ) ? "enabled" : "disabled"
+		);
 
 		ID3D11Multithread *D3D11Multithread = NULL;
 		HRESULT hr = (*pD3D11Context)->QueryInterface(__uuidof(ID3D11Multithread), (void **)&D3D11Multithread);
 		if (SUCCEEDED(hr)) {
-			Log("Successfully get ID3D11Multithread interface. We set SetMultithreadProtected(TRUE)");
+			Info("Successfully got ID3D11Multithread interface. Setting SetMultithreadProtected(TRUE)");
 			D3D11Multithread->SetMultithreadProtected(TRUE);
 			D3D11Multithread->Release();
 		}
 		else {
-			Log("Failed to get ID3D11Multithread interface. Ignore.");
+			Warn("Failed to get ID3D11Multithread interface (hr=0x%08X). Ignore.", (unsigned int)hr);
 		}
 
 		return true;
@@ -112,6 +127,7 @@ void EventWriteString( const wchar_t* pwchEvent )
 //--------------------------------------------------------------------------------------------------
 CD3DRender::CD3DRender()
 	: m_pDXGIFactory( NULL )
+	, m_pDXGIFactory6( NULL )
 	, m_pDXGIOutput( NULL )
 	, m_pDXGISwapChain( NULL )
 	, m_pD3D11Device( NULL )
@@ -121,19 +137,33 @@ CD3DRender::CD3DRender()
 	, m_nDisplayX( 0 )
 	, m_nDisplayY( 0 )
 {
-	// Initialize DXGI
+	// Initialize DXGI: prefer DXGI 1.6 (IDXGIFactory6) for GPU preference enumeration,
+	// falling back to DXGI 1.1 (IDXGIFactory1) on older Windows environments.
+	if ( SUCCEEDED( CreateDXGIFactory1( __uuidof( IDXGIFactory6 ), ( void ** )&m_pDXGIFactory6 ) ) )
 	{
-		// Need to use DXGI 1.1 for shared texture support.
-		IDXGIFactory1 *pDXGIFactory1;
-		if ( FAILED( CreateDXGIFactory1( __uuidof( IDXGIFactory1 ), ( void ** )&pDXGIFactory1 ) ) )
+		HRESULT hr = m_pDXGIFactory6->QueryInterface( __uuidof( IDXGIFactory ), ( void ** )&m_pDXGIFactory );
+		if ( FAILED( hr ) )
 		{
-			Log( "Failed to create DXGIFactory1!" );
+			SAFE_RELEASE( m_pDXGIFactory6 );
+			Error( "Failed to get DXGIFactory interface from IDXGIFactory6! (hr=0x%08X)", (unsigned int)hr );
 			return;
 		}
-		else if ( FAILED( pDXGIFactory1->QueryInterface( __uuidof( IDXGIFactory ), ( void ** )&m_pDXGIFactory ) ) )
+	}
+	else
+	{
+		// Need at least DXGI 1.1 for shared texture support.
+		IDXGIFactory1 *pDXGIFactory1 = NULL;
+		HRESULT hr = CreateDXGIFactory1( __uuidof( IDXGIFactory1 ), ( void ** )&pDXGIFactory1 );
+		if ( FAILED( hr ) )
+		{
+			Error( "Failed to create DXGIFactory1! (hr=0x%08X)", (unsigned int)hr );
+			return;
+		}
+		hr = pDXGIFactory1->QueryInterface( __uuidof( IDXGIFactory ), ( void ** )&m_pDXGIFactory );
+		if ( FAILED( hr ) )
 		{
 			pDXGIFactory1->Release();
-			Log( "Failed to get DXGIFactory interface!" );
+			Error( "Failed to get DXGIFactory interface! (hr=0x%08X)", (unsigned int)hr );
 			return;
 		}
 		pDXGIFactory1->Release();
@@ -144,6 +174,8 @@ CD3DRender::CD3DRender()
 //--------------------------------------------------------------------------------------------------
 CD3DRender::~CD3DRender()
 {
+	Shutdown();
+	SAFE_RELEASE( m_pDXGIFactory6 );
 	SAFE_RELEASE( m_pDXGIFactory );
 }
 
@@ -164,46 +196,24 @@ void CD3DRender::GetDisplaySize( uint32_t *pDisplayWidth, uint32_t *pDisplayHeig
 }
 
 //--------------------------------------------------------------------------------------------------
-// Purpose: Return the DXGI index and name of the adapter currently in use.
+// Purpose: Return DXGI_ADAPTER_DESC for the adapter currently in use.
 //--------------------------------------------------------------------------------------------------
-bool CD3DRender::GetAdapterInfo( int32_t *pAdapterIndex, std::wstring &adapterName )
+bool CD3DRender::GetAdapterDesc( DXGI_ADAPTER_DESC *pAdapterDesc )
 {
-	if ( m_pD3D11Device == NULL )
+	if ( m_pD3D11Device == NULL || pAdapterDesc == NULL )
 		return false;
 
 	bool bSuccess = false;
 
-	IDXGIDevice *pDXGIDevice;
+	IDXGIDevice *pDXGIDevice = NULL;
 	if ( SUCCEEDED( m_pD3D11Device->QueryInterface( __uuidof( IDXGIDevice ), ( void ** )&pDXGIDevice ) ) )
 	{
-		IDXGIAdapter *pDXGIAdapter;
+		IDXGIAdapter *pDXGIAdapter = NULL;
 		if ( SUCCEEDED( pDXGIDevice->GetParent( __uuidof( IDXGIAdapter ), ( void ** )&pDXGIAdapter ) ) )
 		{
-			DXGI_ADAPTER_DESC adapterDesc;
-			pDXGIAdapter->GetDesc( &adapterDesc );
-
-			IDXGIFactory *pDXGIFactory;
-			if ( SUCCEEDED( pDXGIAdapter->GetParent( __uuidof( IDXGIFactory ), ( void ** )&pDXGIFactory ) ) )
+			if ( SUCCEEDED( pDXGIAdapter->GetDesc( pAdapterDesc ) ) )
 			{
-				IDXGIAdapter *pEnumeratedAdapter;
-				for ( UINT nAdapterIndex = 0; pDXGIFactory->EnumAdapters( nAdapterIndex, &pEnumeratedAdapter ) != DXGI_ERROR_NOT_FOUND; nAdapterIndex++ )
-				{
-					DXGI_ADAPTER_DESC enumeratedDesc;
-					pEnumeratedAdapter->GetDesc( &enumeratedDesc );
-					pEnumeratedAdapter->Release();
-
-					if ( enumeratedDesc.AdapterLuid == adapterDesc.AdapterLuid )
-					{
-						if ( pAdapterIndex )
-							*pAdapterIndex = nAdapterIndex;
-
-						adapterName = adapterDesc.Description;
-
-						bSuccess = true;
-						break;
-					}
-				}
-				pDXGIFactory->Release();
+				bSuccess = true;
 			}
 			pDXGIAdapter->Release();
 		}
@@ -214,10 +224,91 @@ bool CD3DRender::GetAdapterInfo( int32_t *pAdapterIndex, std::wstring &adapterNa
 }
 
 //--------------------------------------------------------------------------------------------------
+// Purpose: Return the classified PCI vendor of the active D3D11 adapter.
+//--------------------------------------------------------------------------------------------------
+GpuVendor CD3DRender::GetAdapterVendor()
+{
+	DXGI_ADAPTER_DESC adapterDesc;
+	if ( !GetAdapterDesc( &adapterDesc ) )
+		return GpuVendor::Unknown;
+
+	return ClassifyGpuVendor( adapterDesc.VendorId );
+}
+
+//--------------------------------------------------------------------------------------------------
+// Purpose: Return full DXGI metadata and index of the adapter currently in use.
+//--------------------------------------------------------------------------------------------------
+bool CD3DRender::GetAdapterInfo( AdapterInfo &info )
+{
+	if ( m_pD3D11Device == NULL )
+		return false;
+
+	bool bSuccess = false;
+
+	IDXGIDevice *pDXGIDevice = NULL;
+	if ( SUCCEEDED( m_pD3D11Device->QueryInterface( __uuidof( IDXGIDevice ), ( void ** )&pDXGIDevice ) ) )
+	{
+		IDXGIAdapter *pDXGIAdapter = NULL;
+		if ( SUCCEEDED( pDXGIDevice->GetParent( __uuidof( IDXGIAdapter ), ( void ** )&pDXGIAdapter ) ) )
+		{
+			DXGI_ADAPTER_DESC adapterDesc;
+			if ( SUCCEEDED( pDXGIAdapter->GetDesc( &adapterDesc ) ) )
+			{
+				IDXGIFactory *pDXGIFactory = NULL;
+				if ( SUCCEEDED( pDXGIAdapter->GetParent( __uuidof( IDXGIFactory ), ( void ** )&pDXGIFactory ) ) )
+				{
+					IDXGIAdapter *pEnumeratedAdapter = NULL;
+					for ( UINT nAdapterIndex = 0; pDXGIFactory->EnumAdapters( nAdapterIndex, &pEnumeratedAdapter ) != DXGI_ERROR_NOT_FOUND; nAdapterIndex++ )
+					{
+						DXGI_ADAPTER_DESC enumeratedDesc;
+						HRESULT descHr = pEnumeratedAdapter->GetDesc( &enumeratedDesc );
+						pEnumeratedAdapter->Release();
+
+						if ( SUCCEEDED( descHr ) && enumeratedDesc.AdapterLuid == adapterDesc.AdapterLuid )
+						{
+							info.adapterIndex = static_cast<int32_t>( nAdapterIndex );
+							info.vendorId = adapterDesc.VendorId;
+							info.deviceId = adapterDesc.DeviceId;
+							info.adapterLuid = adapterDesc.AdapterLuid;
+							info.dedicatedVideoMemory = adapterDesc.DedicatedVideoMemory;
+							info.description = adapterDesc.Description;
+
+							bSuccess = true;
+							break;
+						}
+					}
+					pDXGIFactory->Release();
+				}
+			}
+			pDXGIAdapter->Release();
+		}
+		pDXGIDevice->Release();
+	}
+
+	return bSuccess;
+}
+
+//--------------------------------------------------------------------------------------------------
+// Purpose: Return the DXGI index and name of the adapter currently in use.
+//--------------------------------------------------------------------------------------------------
+bool CD3DRender::GetAdapterInfo( int32_t *pAdapterIndex, std::wstring &adapterName )
+{
+	AdapterInfo info;
+	if ( !GetAdapterInfo( info ) )
+		return false;
+
+	if ( pAdapterIndex )
+		*pAdapterIndex = info.adapterIndex;
+
+	adapterName = info.description;
+	return true;
+}
+
+//--------------------------------------------------------------------------------------------------
 //--------------------------------------------------------------------------------------------------
 ID3D11Texture2D *CD3DRender::GetSharedTexture( HANDLE hSharedTexture )
 {
-	if ( !hSharedTexture )
+	if ( !hSharedTexture || !m_pD3D11Device )
 		return NULL;
 
 	for ( SharedTextures_t::iterator it = m_SharedTextureCache.begin();
@@ -229,29 +320,123 @@ ID3D11Texture2D *CD3DRender::GetSharedTexture( HANDLE hSharedTexture )
 		}
 	}
 
-	ID3D11Texture2D *pTexture;
-	if ( SUCCEEDED( m_pD3D11Device->OpenSharedResource(
-		hSharedTexture, __uuidof( ID3D11Texture2D ), ( void ** )&pTexture ) ) )
+	ID3D11Texture2D *pTexture = NULL;
+	HRESULT hr = m_pD3D11Device->OpenSharedResource(
+		hSharedTexture, __uuidof( ID3D11Texture2D ), ( void ** )&pTexture );
+	if ( FAILED( hr ) )
+	{
+		ID3D11Device1 *pDevice1 = NULL;
+		HRESULT qiHr = m_pD3D11Device->QueryInterface(
+			__uuidof( ID3D11Device1 ), ( void ** )&pDevice1 );
+		if ( SUCCEEDED( qiHr ) && pDevice1 )
+		{
+			hr = pDevice1->OpenSharedResource1(
+				hSharedTexture, __uuidof( ID3D11Texture2D ), ( void ** )&pTexture );
+			pDevice1->Release();
+		}
+		else
+		{
+			LogPeriod(
+				"GetSharedTexture",
+				"Failed to query ID3D11Device1 for OpenSharedResource1 fallback (hr=0x%08X)",
+				(unsigned int)qiHr
+			);
+		}
+	}
+
+	if ( SUCCEEDED( hr ) && pTexture )
 	{
 		SharedTextureEntry_t entry { hSharedTexture, pTexture };
 		m_SharedTextureCache.push_back( entry );
 		return pTexture;
 	}
 
+	LogPeriod(
+		"OpenSharedResourceFailed",
+		"CD3DRender::GetSharedTexture: Failed to open shared texture handle %p (hr=0x%08X). "
+		"If ALVR and SteamVR vrcompositor are bound to different GPUs, set video.adapter_index "
+		"to 0 (or the adapter index matching vrcompositor) in ALVR settings.\n",
+		hSharedTexture,
+		static_cast<uint32_t>( hr )
+	);
+
 	return NULL;
 }
 
 //--------------------------------------------------------------------------------------------------
 //--------------------------------------------------------------------------------------------------
-bool CD3DRender::Initialize( uint32_t nAdapterIndex )
+bool CD3DRender::Initialize( int32_t nAdapterIndex )
 {
 	Shutdown();
 
 	if ( m_pDXGIFactory == NULL )
 		return false;
 
-	IDXGIAdapter *pDXGIAdapter;
-	if ( FAILED( m_pDXGIFactory->EnumAdapters( nAdapterIndex, &pDXGIAdapter ) ) )
+	// Automatic mode: select the first hardware adapter returned by DXGI 1.6
+	// DXGI_GPU_PREFERENCE_HIGH_PERFORMANCE, skipping software WARP adapters.
+	if ( nAdapterIndex < 0 )
+	{
+		if ( m_pDXGIFactory6 != NULL )
+		{
+			for ( UINT idx = 0; ; idx++ )
+			{
+				IDXGIAdapter1 *pAdapter1 = NULL;
+				HRESULT hr = m_pDXGIFactory6->EnumAdapterByGpuPreference(
+					idx,
+					DXGI_GPU_PREFERENCE_HIGH_PERFORMANCE,
+					__uuidof( IDXGIAdapter1 ),
+					( void ** )&pAdapter1
+				);
+				if ( hr == DXGI_ERROR_NOT_FOUND || FAILED( hr ) )
+					break;
+
+				DXGI_ADAPTER_DESC1 desc1;
+				if ( FAILED( pAdapter1->GetDesc1( &desc1 ) ) )
+				{
+					pAdapter1->Release();
+					continue;
+				}
+
+				if ( desc1.Flags & DXGI_ADAPTER_FLAG_SOFTWARE )
+				{
+					pAdapter1->Release();
+					continue;
+				}
+
+				bool bSuccess = CreateDevice( pAdapter1, &m_pD3D11Device, &m_pD3D11Context );
+				pAdapter1->Release();
+				if ( bSuccess )
+					return true;
+			}
+
+			Warn(
+				"CD3DRender: DXGI 1.6 high-performance adapter enumeration did not yield a usable "
+				"hardware adapter; falling back to adapter index 0. If this is unexpected on a "
+				"multi-GPU system, configure video.adapter_index explicitly in ALVR settings.\n"
+			);
+		}
+		else
+		{
+			Warn(
+				"CD3DRender: IDXGIFactory6 is unavailable on this Windows environment; falling "
+				"back to adapter index 0. On multi-GPU systems, you can set video.adapter_index "
+				"explicitly in ALVR settings.\n"
+			);
+		}
+
+		IDXGIAdapter *pFallbackAdapter = NULL;
+		if ( FAILED( m_pDXGIFactory->EnumAdapters( 0, &pFallbackAdapter ) ) )
+			return false;
+
+		bool bSuccess = CreateDevice( pFallbackAdapter, &m_pD3D11Device, &m_pD3D11Context );
+		pFallbackAdapter->Release();
+		return bSuccess;
+	}
+
+	// Explicit manual adapter_index override: bypass DXGI_GPU_PREFERENCE_HIGH_PERFORMANCE
+	// and bind the exact DXGI adapter index to align with SteamVR vrcompositor.
+	IDXGIAdapter *pDXGIAdapter = NULL;
+	if ( FAILED( m_pDXGIFactory->EnumAdapters( static_cast<UINT>( nAdapterIndex ), &pDXGIAdapter ) ) )
 		return false;
 
 	bool bSuccess = CreateDevice( pDXGIAdapter, &m_pD3D11Device, &m_pD3D11Context );
@@ -289,6 +474,11 @@ bool CD3DRender::Initialize( uint32_t nDisplayWidth, uint32_t nDisplayHeight )
 void CD3DRender::Shutdown()
 {
 	SetFullscreen( FALSE );
+	for ( auto &entry : m_SharedTextureCache )
+	{
+		SAFE_RELEASE( entry.m_pTexture );
+	}
+	m_SharedTextureCache.clear();
 	SAFE_RELEASE( m_pD3D11Context );
 	SAFE_RELEASE( m_pD3D11Device );
 	SAFE_RELEASE( m_pDXGISwapChain );
@@ -322,9 +512,10 @@ bool CD3DRender::CreateSwapChain( HWND hWnd, const DXGI_RATIONAL &refreshRate )
 
 	DXGI_MODE_DESC modeOut = modeDesc;
 
-	if ( FAILED( m_pDXGIOutput->FindClosestMatchingMode( &modeDesc, &modeOut, m_pD3D11Device ) ) )
+	HRESULT hr = m_pDXGIOutput->FindClosestMatchingMode( &modeDesc, &modeOut, m_pD3D11Device );
+	if ( FAILED( hr ) )
 	{
-		Log( "Failed to find closest matching mode!" );
+		Error( "Failed to find closest matching mode! (hr=0x%08X)", (unsigned int)hr );
 		return false;
 	}
 
@@ -342,9 +533,10 @@ bool CD3DRender::CreateSwapChain( HWND hWnd, const DXGI_RATIONAL &refreshRate )
 	swapChainDesc.SwapEffect = DXGI_SWAP_EFFECT_DISCARD;
 	swapChainDesc.Flags = DXGI_SWAP_CHAIN_FLAG_ALLOW_MODE_SWITCH;
 
-	if ( FAILED( m_pDXGIFactory->CreateSwapChain( m_pD3D11Device, &swapChainDesc, &m_pDXGISwapChain ) ) )
+	hr = m_pDXGIFactory->CreateSwapChain( m_pD3D11Device, &swapChainDesc, &m_pDXGISwapChain );
+	if ( FAILED( hr ) )
 	{
-		Log( "Failed to create swap chain!" );
+		Error( "Failed to create swap chain! (hr=0x%08X)", (unsigned int)hr );
 		return false;
 	}
 

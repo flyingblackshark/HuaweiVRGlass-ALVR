@@ -1,4 +1,54 @@
 #include "CEncoder.h"
+#include "ALVR-common/packet_types.h"
+#include "alvr_server/Logger.h"
+#include "alvr_server/Settings.h"
+#include "alvr_server/bindings.h"
+
+namespace {
+std::string GetAdapterNameUtf8(const std::shared_ptr<CD3DRender>& d3dRender) {
+    if (!d3dRender) {
+        return "Unknown";
+    }
+    int32_t adapterIndex = 0;
+    std::wstring adapterNameW;
+    if (!d3dRender->GetAdapterInfo(&adapterIndex, adapterNameW) || adapterNameW.empty()) {
+        return "Unknown";
+    }
+    int sizeNeeded = WideCharToMultiByte(
+        CP_UTF8, 0, adapterNameW.c_str(), (int)adapterNameW.size(), nullptr, 0, nullptr, nullptr
+    );
+    if (sizeNeeded <= 0) {
+        return "Unknown";
+    }
+    std::string adapterName(sizeNeeded, '\0');
+    WideCharToMultiByte(
+        CP_UTF8,
+        0,
+        adapterNameW.c_str(),
+        (int)adapterNameW.size(),
+        &adapterName[0],
+        sizeNeeded,
+        nullptr,
+        nullptr
+    );
+    return adapterName;
+}
+
+void ReportActiveEncoder(
+    const std::shared_ptr<CD3DRender>& d3dRender,
+    const char* encoderBackend,
+    int codec,
+    bool isSoftwareFallback
+) {
+    auto gpuAdapter = GetAdapterNameUtf8(d3dRender);
+    ReportEncoderInfo(gpuAdapter.c_str(), encoderBackend, codec, isSoftwareFallback);
+}
+
+int EffectiveSoftwareCodec() {
+    int configuredCodec = Settings_Instance()->m_codec;
+    return configuredCodec == ALVR_CODEC_AV1 ? ALVR_CODEC_HEVC : configuredCodec;
+}
+} // namespace
 
 CEncoder::CEncoder()
     : m_bExiting(false)
@@ -19,6 +69,11 @@ void CEncoder::Initialize(std::shared_ptr<CD3DRender> d3dRender) {
     uint32_t encoderWidth, encoderHeight;
     m_FrameRender->GetEncodingResolution(&encoderWidth, &encoderHeight);
 
+    bool initialized = false;
+    const char* selectedBackend = "Unknown";
+    int selectedCodec = Settings_Instance()->m_codec;
+    bool selectedSwFallback = false;
+
     Exception vplException;
     Exception vceException;
     Exception nvencException;
@@ -31,62 +86,131 @@ void CEncoder::Initialize(std::shared_ptr<CD3DRender> d3dRender) {
             m_videoEncoder
                 = std::make_shared<VideoEncoderSW>(d3dRender, encoderWidth, encoderHeight);
             m_videoEncoder->Initialize();
-            return;
+            initialized = true;
+            selectedBackend = "Software (FFmpeg)";
+            selectedCodec = EffectiveSoftwareCodec();
+            selectedSwFallback = true;
         } catch (Exception e) {
             swException = e;
+            m_videoEncoder.reset();
         }
     }
 #endif
 
-    try {
-        Debug("Try to use VideoEncoderAMF.\n");
-        m_videoEncoder = std::make_shared<VideoEncoderAMF>(d3dRender, encoderWidth, encoderHeight);
-        m_videoEncoder->Initialize();
-        return;
-    } catch (Exception e) {
-        vceException = e;
+    GpuVendor vendor = GpuVendor::Unknown;
+    CD3DRender::AdapterInfo adapterInfo;
+    if (!initialized && d3dRender && d3dRender->GetAdapterInfo(adapterInfo)) {
+        vendor = ClassifyGpuVendor(adapterInfo.vendorId);
+        Info(
+            "CEncoder: Dispatching encoder for %ls (Vendor: %s 0x%04X, DeviceId: 0x%04X)\n",
+            adapterInfo.description.c_str(),
+            GpuVendorName(vendor),
+            adapterInfo.vendorId,
+            adapterInfo.deviceId
+        );
     }
-    try {
-        Debug("Try to use VideoEncoderNVENC.\n");
-        m_videoEncoder
-            = std::make_shared<VideoEncoderNVENC>(d3dRender, encoderWidth, encoderHeight);
-        m_videoEncoder->Initialize();
-        return;
-    } catch (Exception e) {
-        nvencException = e;
+
+    if (!initialized) {
+        for (Win32EncoderBackend backend : GetEncoderProbeOrder(vendor)) {
+            if (initialized) {
+                break;
+            }
+            switch (backend) {
+            case Win32EncoderBackend::AMF:
+                try {
+                    Debug("Try to use VideoEncoderAMF.\n");
+                    m_videoEncoder
+                        = std::make_shared<VideoEncoderAMF>(d3dRender, encoderWidth, encoderHeight);
+                    m_videoEncoder->Initialize();
+                    initialized = true;
+                    selectedBackend = "AMD AMF";
+                    selectedCodec = Settings_Instance()->m_codec;
+                    selectedSwFallback = false;
+                } catch (Exception e) {
+                    vceException = e;
+                    m_videoEncoder.reset();
+                }
+                break;
+            case Win32EncoderBackend::NVENC:
+                try {
+                    Debug("Try to use VideoEncoderNVENC.\n");
+                    m_videoEncoder = std::make_shared<VideoEncoderNVENC>(
+                        d3dRender, encoderWidth, encoderHeight
+                    );
+                    m_videoEncoder->Initialize();
+                    initialized = true;
+                    selectedBackend = "NVIDIA NVENC";
+                    selectedCodec = Settings_Instance()->m_codec;
+                    selectedSwFallback = false;
+                } catch (Exception e) {
+                    nvencException = e;
+                    m_videoEncoder.reset();
+                }
+                break;
+            case Win32EncoderBackend::Intel:
+                try {
+                    Debug("Try to use VideoEncoderVPL.\n");
+                    m_videoEncoder
+                        = std::make_shared<VideoEncoderVPL>(d3dRender, encoderWidth, encoderHeight);
+                    m_videoEncoder->Initialize();
+                    initialized = true;
+                    selectedBackend = "Intel oneVPL";
+                    selectedCodec = Settings_Instance()->m_codec;
+                    selectedSwFallback = false;
+                } catch (Exception e) {
+                    vplException = e;
+                    m_videoEncoder.reset();
+                }
+                break;
+            }
+        }
     }
-    try {
-        Debug("Try to use VideoEncoderVPL.\n");
-        m_videoEncoder = std::make_shared<VideoEncoderVPL>(d3dRender, encoderWidth, encoderHeight);
-        m_videoEncoder->Initialize();
-        return;
-    } catch (Exception e) {
-        vplException = e;
-    }
+
 #ifdef ALVR_GPL
-    try {
-        Debug("Try to use VideoEncoderSW.\n");
-        m_videoEncoder = std::make_shared<VideoEncoderSW>(d3dRender, encoderWidth, encoderHeight);
-        m_videoEncoder->Initialize();
-        return;
-    } catch (Exception e) {
-        swException = e;
+    if (!initialized) {
+        try {
+            Debug("Try to use VideoEncoderSW.\n");
+            m_videoEncoder
+                = std::make_shared<VideoEncoderSW>(d3dRender, encoderWidth, encoderHeight);
+            m_videoEncoder->Initialize();
+            initialized = true;
+            selectedBackend = "Software (FFmpeg)";
+            selectedCodec = EffectiveSoftwareCodec();
+            selectedSwFallback = true;
+        } catch (Exception e) {
+            swException = e;
+            m_videoEncoder.reset();
+        }
     }
-    throw MakeException(
-        "All VideoEncoder are not available. VCE: %s, NVENC: %s, VPL: %s, SW: %s",
-        vceException.what(),
-        nvencException.what(),
-        vplException.what(),
-        swException.what()
-    );
+    if (!initialized) {
+        throw MakeException(
+            "All VideoEncoder are not available. VCE: %s, NVENC: %s, VPL: %s, SW: %s",
+            vceException.what(),
+            nvencException.what(),
+            vplException.what(),
+            swException.what()
+        );
+    }
 #else
-    throw MakeException(
-        "All VideoEncoder are not available. VCE: %s, NVENC: %s, VPL: %s",
-        vceException.what(),
-        nvencException.what(),
-        vplException.what()
-    );
+    if (!initialized) {
+        throw MakeException(
+            "All VideoEncoder are not available. VCE: %s, NVENC: %s, VPL: %s",
+            vceException.what(),
+            nvencException.what(),
+            vplException.what()
+        );
+    }
 #endif
+
+    if (Settings_Instance()->m_enableHdr || m_videoEncoder->RequiresYuvInput()) {
+        if (!m_FrameRender->EnableYuvOutput()) {
+            m_videoEncoder->Shutdown();
+            m_videoEncoder.reset();
+            throw MakeException("Failed to initialize YUV output pipeline.");
+        }
+    }
+
+    ReportActiveEncoder(d3dRender, selectedBackend, selectedCodec, selectedSwFallback);
 }
 
 void CEncoder::SetViewParams(
@@ -128,7 +252,7 @@ void CEncoder::Run() {
         if (m_bExiting)
             break;
 
-        if (m_FrameRender->GetTexture()) {
+        if (m_videoEncoder && m_FrameRender && m_FrameRender->GetTexture()) {
             m_videoEncoder->Transmit(
                 m_FrameRender->GetTexture().Get(),
                 m_presentationTime,

@@ -76,6 +76,14 @@ pub struct AdbEvent {
     pub download_progress: f32,
 }
 
+#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq, Eq)]
+pub struct EncoderInfo {
+    pub gpu_adapter: String,
+    pub encoder_backend: String,
+    pub codec: String,
+    pub is_software_fallback: bool,
+}
+
 #[derive(Serialize, Deserialize, Clone, Debug)]
 #[serde(tag = "id", content = "data")]
 pub enum EventType {
@@ -84,6 +92,7 @@ pub enum EventType {
     Session(Box<SessionConfig>),
     StatisticsSummary(StatisticsSummary),
     GraphStatistics(GraphStatistics),
+    EncoderInfo(EncoderInfo),
     Tracking(Box<TrackingEvent>),
     Buttons(Vec<ButtonEvent>),
     Haptics(HapticsEvent),
@@ -112,6 +121,7 @@ impl Event {
             EventType::Session(_) => "SESSION".to_string(),
             EventType::StatisticsSummary(_) => "STATS".to_string(),
             EventType::GraphStatistics(_) => "GRAPH".to_string(),
+            EventType::EncoderInfo(_) => "ENCODER".to_string(),
             EventType::Tracking(_) => "TRACKING".to_string(),
             EventType::Buttons(_) => "BUTTONS".to_string(),
             EventType::Haptics(_) => "HAPTICS".to_string(),
@@ -128,6 +138,7 @@ impl Event {
             EventType::DebugGroup { message, .. } => message.clone(),
             EventType::Session(_) => "Updated".into(),
             EventType::StatisticsSummary(_) | EventType::GraphStatistics(_) => "".into(),
+            EventType::EncoderInfo(info) => serde_json::to_string(info).unwrap(),
             EventType::Tracking(tracking) => serde_json::to_string(tracking).unwrap(),
             EventType::Buttons(buttons) => serde_json::to_string(buttons).unwrap(),
             EventType::Haptics(haptics) => serde_json::to_string(haptics).unwrap(),

@@ -272,8 +272,8 @@ mod tests {
 
     #[test]
     fn chinese_resources_are_complete_and_parseable() {
-        assert_eq!(SETTINGS_NAMES.len(), 235);
-        assert_eq!(SETTINGS_HELP.len(), 93);
+        assert_eq!(SETTINGS_NAMES.len(), 240);
+        assert_eq!(SETTINGS_HELP.len(), 98);
         assert!(include_bytes!("../resources/NotoSansCJKsc-Regular.otf").len() > 1_000_000);
     }
 

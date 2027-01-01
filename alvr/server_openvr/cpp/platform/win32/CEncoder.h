@@ -34,6 +34,8 @@ public:
 
     void Initialize(std::shared_ptr<CD3DRender> d3dRender);
 
+    bool IsInitialized() const { return static_cast<bool>(m_videoEncoder); }
+
     void SetViewParams(
         vr::HmdRect2_t projLeft,
         vr::HmdMatrix34_t eyeToHeadLeft,

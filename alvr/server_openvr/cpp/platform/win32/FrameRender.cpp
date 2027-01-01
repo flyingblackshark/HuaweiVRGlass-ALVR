@@ -3,9 +3,53 @@
 #include "alvr_server/Utils.h"
 #include "alvr_server/bindings.h"
 
+#pragma comment(lib, "d3dcompiler.lib")
+
 extern uint64_t g_DriverTestMode;
 
 using namespace d3d_render_utils;
+
+static bool CompilePixelShaderFromSource(
+    ID3D11Device* device,
+    const unsigned char* sourcePtr,
+    unsigned int sourceLen,
+    const char* entryPoint,
+    ComPtr<ID3D11PixelShader>& outShader
+) {
+    ComPtr<ID3DBlob> shaderBlob;
+    ComPtr<ID3DBlob> errorBlob;
+    HRESULT hr = D3DCompile(
+        sourcePtr,
+        sourceLen,
+        "rgbtoyuv420.hlsl",
+        nullptr,
+        nullptr,
+        entryPoint,
+        "ps_5_0",
+        D3DCOMPILE_ENABLE_STRICTNESS | D3DCOMPILE_OPTIMIZATION_LEVEL3,
+        0,
+        &shaderBlob,
+        &errorBlob
+    );
+    if (FAILED(hr)) {
+        const char* errMsg = errorBlob
+            ? static_cast<const char*>(errorBlob->GetBufferPointer())
+            : "unknown error";
+        Error(
+            "D3DCompile(%s) failed %p %ls: %s\n", entryPoint, hr, GetErrorStr(hr).c_str(), errMsg
+        );
+        return false;
+    }
+
+    hr = device->CreatePixelShader(
+        shaderBlob->GetBufferPointer(), shaderBlob->GetBufferSize(), nullptr, &outShader
+    );
+    if (FAILED(hr)) {
+        Error("CreatePixelShader(%s) failed %p %ls\n", entryPoint, hr, GetErrorStr(hr).c_str());
+        return false;
+    }
+    return true;
+}
 
 static const DirectX::XMFLOAT4X4 _identityMat = DirectX::XMFLOAT4X4(
     1.0f, 0.0f, 0.0f, 0.0f, 0.0f, -1.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f
@@ -389,8 +433,7 @@ bool FrameRender::Startup() {
     std::vector<uint8_t> quadShaderCSO(
         QUAD_SHADER_CSO_PTR, QUAD_SHADER_CSO_PTR + QUAD_SHADER_CSO_LEN
     );
-    ComPtr<ID3D11VertexShader> quadVertexShader
-        = CreateVertexShader(m_pD3DRender->GetDevice(), quadShaderCSO);
+    m_quadVertexShader.Attach(CreateVertexShader(m_pD3DRender->GetDevice(), quadShaderCSO));
 
     enableColorCorrection = Settings_Instance()->m_enableColorCorrection;
     if (enableColorCorrection) {
@@ -428,7 +471,7 @@ bool FrameRender::Startup() {
         m_colorCorrectionPipeline = std::make_unique<RenderPipeline>(m_pD3DRender->GetDevice());
         m_colorCorrectionPipeline->Initialize(
             { m_pStagingTexture.Get() },
-            quadVertexShader.Get(),
+            m_quadVertexShader.Get(),
             colorCorrectionShaderCSO,
             colorCorrectedTexture.Get(),
             colorCorrectionBuffer.Get()
@@ -445,97 +488,134 @@ bool FrameRender::Startup() {
         m_pStagingTexture = m_ffr->GetOutputTexture();
     }
 
-    if (Settings_Instance()->m_enableHdr) {
-        std::vector<uint8_t> yuv420ShaderCSO(
-            RGBTOYUV420_CSO_PTR, RGBTOYUV420_CSO_PTR + RGBTOYUV420_CSO_LEN
-        );
-        uint32_t texWidth, texHeight;
-        GetEncodingResolution(&texWidth, &texHeight);
+    Debug("Staging Texture created\n");
 
-        ComPtr<ID3D11Texture2D> yuvTexture = CreateTexture(
-            m_pD3DRender->GetDevice(),
-            texWidth,
-            texHeight,
-            Settings_Instance()->m_use10bitEncoder ? DXGI_FORMAT_P010 : DXGI_FORMAT_NV12
-        );
+    return true;
+}
 
-        struct YUVParams {
-            float offset[4];
-            float yCoeff[4];
-            float uCoeff[4];
-            float vCoeff[4];
-
-            float renderWidth;
-            float renderHeight;
-            float _padding0;
-            float _padding1;
-        };
-
-        // Bless this page for ending my stint of plugging in random values
-        // from other projects:
-        // https://kdashg.github.io/misc/colors/from-coeffs.html
-        YUVParams paramStruct_bt2020_8bit_full
-            = { { 0.0000000f, 0.5019608f, 0.5019608f, 0.0f }, // offset
-                { 0.2627000f, 0.6780000f, 0.0593000f, 0.0f }, // yCoeff
-                { -0.1390825f, -0.3589567f, 0.4980392f, 0.0f }, // uCoeff
-                { 0.4980392f, -0.4579826f, -0.0400566f, 0.0f }, // vCoeff
-                (float)texWidth,
-                (float)texHeight,
-                0.0,
-                0.0 };
-
-        YUVParams paramStruct_bt2020_10bit_full
-            = { { 0.0000000f, 0.5004888f, 0.5004888f, 0.0f }, // offset
-                { 0.2627000f, 0.6780000f, 0.0593000f, 0.0f }, // yCoeff
-                { -0.1394936f, -0.3600177f, 0.4995112f, 0.0f }, // uCoeff
-                { 0.4995112f, -0.4593363f, -0.0401750f, 0.0f }, // vCoeff
-                (float)texWidth,
-                (float)texHeight,
-                0.0,
-                0.0 };
-
-        YUVParams paramStruct_bt2020_8bit_limited
-            = { { 0.0627451f, 0.5019608f, 0.5019608f, 0.0f }, // offset
-                { 0.2256129f, 0.5822824f, 0.0509282f, 0.0f }, // yCoeff
-                { -0.1226554f, -0.3165603f, 0.4392157f, 0.0f }, // uCoeff
-                { 0.4392157f, -0.4038902f, -0.0353255f, 0.0f }, // vCoeff
-                (float)texWidth,
-                (float)texHeight,
-                0.0,
-                0.0 };
-
-        YUVParams paramStruct_bt2020_10bit_limited
-            = { { 0.0625611f, 0.5004888f, 0.5004888f, 0.0f }, // offset
-                { 0.2249513f, 0.5805748f, 0.0507789f, 0.0f }, // yCoeff
-                { -0.1222957f, -0.3156319f, 0.4379277f, 0.0f }, // uCoeff
-                { 0.4379277f, -0.4027058f, -0.0352219f, 0.0f }, // vCoeff
-                (float)texWidth,
-                (float)texHeight,
-                0.0,
-                0.0 };
-
-        YUVParams& paramStruct = paramStruct_bt2020_8bit_full;
-        if (Settings_Instance()->m_use10bitEncoder) {
-            paramStruct = paramStruct_bt2020_10bit_full;
-        } else {
-            paramStruct = paramStruct_bt2020_8bit_full;
-        }
-
-        ComPtr<ID3D11Buffer> paramBuffer = CreateBuffer(m_pD3DRender->GetDevice(), paramStruct);
-
-        m_yuvPipeline = std::make_unique<RenderPipelineYUV>(m_pD3DRender->GetDevice());
-        m_yuvPipeline->Initialize(
-            { m_pStagingTexture.Get() },
-            quadVertexShader.Get(),
-            yuv420ShaderCSO,
-            yuvTexture.Get(),
-            paramBuffer.Get()
-        );
-
-        m_pStagingTexture = yuvTexture;
+bool FrameRender::EnableYuvOutput() {
+    if (m_yuvPipeline) {
+        return true;
+    }
+    if (!m_pStagingTexture || !m_quadVertexShader) {
+        Error("EnableYuvOutput called before FrameRender::Startup completed.\n");
+        return false;
     }
 
-    Debug("Staging Texture created\n");
+    uint32_t texWidth, texHeight;
+    GetEncodingResolution(&texWidth, &texHeight);
+
+    ComPtr<ID3D11Texture2D> yuvTexture = CreateTexture(
+        m_pD3DRender->GetDevice(),
+        texWidth,
+        texHeight,
+        Settings_Instance()->m_use10bitEncoder ? DXGI_FORMAT_P010 : DXGI_FORMAT_NV12
+    );
+
+    D3D11_TEXTURE2D_DESC inputDesc = {};
+    m_pStagingTexture->GetDesc(&inputDesc);
+    float applySrgbOetf = (inputDesc.Format == DXGI_FORMAT_R8G8B8A8_UNORM_SRGB) ? 1.0f : 0.0f;
+
+    struct YUVParams {
+        float offset[4];
+        float yCoeff[4];
+        float uCoeff[4];
+        float vCoeff[4];
+
+        float renderWidth;
+        float renderHeight;
+        float applySrgbOetf;
+        float _padding1;
+    };
+
+    // Bless this page for ending my stint of plugging in random values
+    // from other projects:
+    // https://kdashg.github.io/misc/colors/from-coeffs.html
+    YUVParams paramStruct_bt2020_8bit_full
+        = { { 0.0000000f, 0.5019608f, 0.5019608f, 0.0f }, // offset
+            { 0.2627000f, 0.6780000f, 0.0593000f, 0.0f }, // yCoeff
+            { -0.1390825f, -0.3589567f, 0.4980392f, 0.0f }, // uCoeff
+            { 0.4980392f, -0.4579826f, -0.0400566f, 0.0f }, // vCoeff
+            (float)texWidth,
+            (float)texHeight,
+            applySrgbOetf,
+            0.0f };
+
+    YUVParams paramStruct_bt2020_10bit_full
+        = { { 0.0000000f, 0.5004888f, 0.5004888f, 0.0f }, // offset
+            { 0.2627000f, 0.6780000f, 0.0593000f, 0.0f }, // yCoeff
+            { -0.1394936f, -0.3600177f, 0.4995112f, 0.0f }, // uCoeff
+            { 0.4995112f, -0.4593363f, -0.0401750f, 0.0f }, // vCoeff
+            (float)texWidth,
+            (float)texHeight,
+            applySrgbOetf,
+            0.0f };
+
+    // ITU-R BT.709 (Kr = 0.2126, Kg = 0.7152, Kb = 0.0722) for SDR NV12/P010 output
+    YUVParams paramStruct_bt709_8bit_full
+        = { { 0.0000000f, 0.5019608f, 0.5019608f, 0.0f }, // offset
+            { 0.2126000f, 0.7152000f, 0.0722000f, 0.0f }, // yCoeff
+            { -0.1141228f, -0.3839164f, 0.4980392f, 0.0f }, // uCoeff
+            { 0.4980392f, -0.4523719f, -0.0456673f, 0.0f }, // vCoeff
+            (float)texWidth,
+            (float)texHeight,
+            applySrgbOetf,
+            0.0f };
+
+    YUVParams paramStruct_bt709_10bit_full
+        = { { 0.0000000f, 0.5004888f, 0.5004888f, 0.0f }, // offset
+            { 0.2126000f, 0.7152000f, 0.0722000f, 0.0f }, // yCoeff
+            { -0.1144601f, -0.3850511f, 0.4995112f, 0.0f }, // uCoeff
+            { 0.4995112f, -0.4537090f, -0.0458023f, 0.0f }, // vCoeff
+            (float)texWidth,
+            (float)texHeight,
+            applySrgbOetf,
+            0.0f };
+
+    const bool enableHdr = Settings_Instance()->m_enableHdr;
+    const bool use10bit = Settings_Instance()->m_use10bitEncoder;
+
+    YUVParams paramStruct = paramStruct_bt709_8bit_full;
+    if (enableHdr) {
+        paramStruct = use10bit ? paramStruct_bt2020_10bit_full : paramStruct_bt2020_8bit_full;
+    } else {
+        paramStruct = use10bit ? paramStruct_bt709_10bit_full : paramStruct_bt709_8bit_full;
+    }
+
+    ComPtr<ID3D11PixelShader> pixelShaderY;
+    ComPtr<ID3D11PixelShader> pixelShaderUV;
+    if (!CompilePixelShaderFromSource(
+            m_pD3DRender->GetDevice(),
+            RGBTOYUV420_HLSL_PTR,
+            RGBTOYUV420_HLSL_LEN,
+            "mainY",
+            pixelShaderY
+        )
+        || !CompilePixelShaderFromSource(
+            m_pD3DRender->GetDevice(),
+            RGBTOYUV420_HLSL_PTR,
+            RGBTOYUV420_HLSL_LEN,
+            "mainUV",
+            pixelShaderUV
+        )) {
+        return false;
+    }
+
+    ComPtr<ID3D11Buffer> paramBuffer = CreateBuffer(m_pD3DRender->GetDevice(), paramStruct);
+
+    m_yuvPipeline = std::make_unique<RenderPipelineYUV>(m_pD3DRender->GetDevice());
+    m_yuvPipeline->Initialize(
+        { m_pStagingTexture.Get() },
+        m_quadVertexShader.Get(),
+        pixelShaderY.Get(),
+        pixelShaderUV.Get(),
+        yuvTexture.Get(),
+        paramBuffer.Get()
+    );
+
+    m_pStagingTexture = yuvTexture;
+
+    Debug("YUV output pipeline created\n");
 
     return true;
 }
@@ -873,7 +953,7 @@ bool FrameRender::RenderFrame(
         m_ffr->Render(targetTimestampNs);
     }
 
-    if (Settings_Instance()->m_enableHdr) {
+    if (m_yuvPipeline) {
         m_yuvPipeline->Render();
     }
 

@@ -63,6 +63,14 @@ pub enum EncoderQualityPresetNvidia {
 
 #[repr(u32)]
 #[derive(SettingsSchema, Serialize, Deserialize, Clone, Copy, PartialEq)]
+pub enum EncoderQualityPresetIntel {
+    Quality = 1,
+    Balanced = 4,
+    Speed = 7,
+}
+
+#[repr(u32)]
+#[derive(SettingsSchema, Serialize, Deserialize, Clone, Copy, PartialEq)]
 pub enum NvencTuningPreset {
     HighQuality = 1,
     LowLatency = 2,
@@ -192,6 +200,42 @@ Does not work with the "Reduce color banding" option, requires enabling "Use pre
 
 #[derive(SettingsSchema, Serialize, Deserialize, Clone, PartialEq)]
 #[schema(collapsible)]
+pub struct IntelConfig {
+    #[schema(strings(
+        help = "Uses Intel's fixed-function VDENC low-power hardware encoder for lower latency and power consumption. Recommended on Intel Arc GPUs."
+    ))]
+    #[schema(flag = "steamvr-restart")]
+    pub low_power_mode: bool,
+
+    #[schema(strings(
+        help = "Controls the Intel hardware encoder target usage level. Speed (TU7) offers the lowest latency, Balanced (TU4) balances latency and quality, and Quality (TU1) maximizes quality."
+    ))]
+    #[schema(flag = "steamvr-restart")]
+    pub quality_preset: EncoderQualityPresetIntel,
+
+    #[schema(strings(
+        help = "Number of asynchronous encoding operations queued in the Intel encoder pipeline. Keep at 1 for lowest VR streaming latency."
+    ))]
+    #[schema(gui(slider(min = 1, max = 4)))]
+    #[schema(flag = "steamvr-restart")]
+    pub async_depth: u32,
+
+    #[schema(strings(
+        help = "Spreads keyframe refresh across multiple frames to reduce latency spikes from large IDR frames."
+    ))]
+    #[schema(flag = "steamvr-restart")]
+    pub enable_intra_refresh: bool,
+
+    #[schema(strings(
+        help = "Number of frames over which a full intra-refresh cycle is completed."
+    ))]
+    #[schema(gui(slider(min = 2, max = 120)))]
+    #[schema(flag = "steamvr-restart")]
+    pub intra_refresh_cycle_size: u32,
+}
+
+#[derive(SettingsSchema, Serialize, Deserialize, Clone, PartialEq)]
+#[schema(collapsible)]
 pub struct SoftwareEncodingConfig {
     #[schema(strings(
         display_name = "Force software encoding",
@@ -236,7 +280,7 @@ pub struct EncoderConfig {
     #[schema(flag = "steamvr-restart")]
     #[schema(strings(
         display_name = "Quality preset",
-        help = "Controls overall quality preset of the encoder. Works only on Windows AMD AMF, Linux VAAPI (AMD/Intel)."
+        help = "Controls overall quality preset of the encoder. Works on Windows AMD AMF, Linux VAAPI (AMD/Intel). For Windows Intel Arc GPUs, configure the Intel encoder preset."
     ))]
     pub quality_preset: EncoderQualityPreset,
 
@@ -251,7 +295,7 @@ pub struct EncoderConfig {
 
     #[cfg_attr(not(target_os = "windows"), schema(flag = "hidden"))]
     #[schema(strings(help = r#"CBR: Constant BitRate mode. This is recommended.
-VBR: Variable BitRate mode. Not commended because it may throw off the adaptive bitrate algorithm. This is only supported on Windows and only with AMD/Nvidia GPUs"#))]
+VBR: Variable BitRate mode. Not recommended because it may throw off the adaptive bitrate algorithm. This is only supported on Windows with AMD/Nvidia/Intel Arc GPUs"#))]
     #[schema(flag = "steamvr-restart")]
     pub rate_control_mode: RateControlMode,
 
@@ -299,6 +343,10 @@ CABAC produces better compression but it's significantly slower and may lead to 
     #[schema(strings(display_name = "AMF"))]
     #[schema(flag = "steamvr-restart")]
     pub amf: AmfConfig,
+
+    #[cfg_attr(not(target_os = "windows"), schema(flag = "hidden"))]
+    #[schema(flag = "steamvr-restart")]
+    pub intel: IntelConfig,
 
     #[schema(strings(display_name = "Software (CPU) encoding"))]
     pub software: SoftwareEncodingConfig,
@@ -753,10 +801,19 @@ For eye-tracked foveation, enable Headset > Face tracking > Sink > Eye-tracked f
 
     #[cfg_attr(not(target_os = "windows"), schema(flag = "hidden"))]
     #[schema(strings(
-        help = "You probably don't want to change this. Allows for changing adapter for ALVR compositor."
+        help = "Set to -1 for automatic high-performance GPU selection via DXGI 1.6, or set a non-negative index (e.g. 0) to force a specific DXGI adapter for ALVR compositor."
     ))]
     #[schema(flag = "steamvr-restart")]
-    pub adapter_index: u32,
+    pub adapter_index: i32,
+
+    #[cfg_attr(not(target_os = "windows"), schema(flag = "hidden"))]
+    #[schema(strings(
+        display_name = "AcquireSync timeout",
+        help = "Timeout in milliseconds when waiting for the SteamVR compositor keyed mutex before dropping a frame."
+    ))]
+    #[schema(gui(slider(min = 1, max = 1000)), suffix = "ms")]
+    #[schema(flag = "steamvr-restart")]
+    pub acquire_sync_timeout_ms: u32,
 
     #[schema(strings(display_name = "Client-side foveation"))]
     pub clientside_foveation: Switch<ClientsideFoveationConfig>,
@@ -1729,7 +1786,8 @@ pub fn session_settings_default() -> SettingsDefault {
                     upscale_factor: 1.5,
                 },
             },
-            adapter_index: 0,
+            adapter_index: -1,
+            acquire_sync_timeout_ms: 50,
             transcoding_view_resolution: view_resolution.clone(),
             emulated_headset_view_resolution: view_resolution,
             preferred_fps: 72.,
@@ -1854,6 +1912,16 @@ pub fn session_settings_default() -> SettingsDefault {
                     use_preproc: false,
                     preproc_sigma: 4,
                     preproc_tor: 7,
+                },
+                intel: IntelConfigDefault {
+                    gui_collapsed: true,
+                    low_power_mode: true,
+                    quality_preset: EncoderQualityPresetIntelDefault {
+                        variant: EncoderQualityPresetIntelDefaultVariant::Speed,
+                    },
+                    async_depth: 1,
+                    enable_intra_refresh: false,
+                    intra_refresh_cycle_size: 16,
                 },
                 software: SoftwareEncodingConfigDefault {
                     gui_collapsed: true,

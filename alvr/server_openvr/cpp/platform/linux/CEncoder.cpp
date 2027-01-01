@@ -218,6 +218,13 @@ void CEncoder::Run() {
             render.GetEncodingWidth(),
             render.GetEncodingHeight()
         );
+        const char* gpuName = vk_ctx.deviceName.empty() ? "Unknown" : vk_ctx.deviceName.c_str();
+        ReportEncoderInfo(
+            gpuName,
+            encode_pipeline->GetBackendName(),
+            encode_pipeline->GetCodec(),
+            encode_pipeline->IsSoftwareFallback()
+        );
 
         bool valid_timestamps = true;
 

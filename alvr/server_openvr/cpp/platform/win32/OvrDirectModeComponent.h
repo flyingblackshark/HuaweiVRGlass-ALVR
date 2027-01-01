@@ -71,6 +71,9 @@ private:
     vr::HmdQuaternion_t m_framePoseRotation;
     uint64_t m_targetTimestampNs;
     uint64_t m_prevTargetTimestampNs;
+    uint64_t m_acquireSyncTimeoutCount = 0;
+    uint64_t m_acquireSyncAbandonedCount = 0;
+    uint64_t m_acquireSyncErrorCount = 0;
 
     std::mutex m_presentMutex;
 };

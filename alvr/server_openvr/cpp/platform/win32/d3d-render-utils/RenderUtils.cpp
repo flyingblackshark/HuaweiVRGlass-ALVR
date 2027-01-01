@@ -43,19 +43,40 @@ void GetAdapterInfo(ID3D11Device* d3dDevice, int32_t& adapterIndex, std::wstring
 }
 
 ID3D11Device* CreateDevice(IDXGIAdapter* dxgiAdapter) {
-    UINT creationFlags = 0;
+    UINT creationFlags = D3D11_CREATE_DEVICE_VIDEO_SUPPORT;
 #if _DEBUG
     creationFlags |= D3D11_CREATE_DEVICE_DEBUG;
 #endif
 
     D3D_FEATURE_LEVEL featureLevel;
+    D3D_DRIVER_TYPE driverType
+        = dxgiAdapter != nullptr ? D3D_DRIVER_TYPE_UNKNOWN : D3D_DRIVER_TYPE_HARDWARE;
 
-    ID3D11Device* device;
+    ID3D11Device* device = nullptr;
     ComPtr<ID3D11DeviceContext> context;
-    OK_OR_THROW(
-        D3D11CreateDevice(
+    HRESULT createHr = D3D11CreateDevice(
+        dxgiAdapter,
+        driverType,
+        nullptr,
+        creationFlags,
+        nullptr,
+        0,
+        D3D11_SDK_VERSION,
+        &device,
+        &featureLevel,
+        &context
+    );
+#if _DEBUG
+    if (FAILED(createHr)) {
+        Warn(
+            "d3d_render_utils::CreateDevice with D3D11_CREATE_DEVICE_DEBUG failed (hr=0x%08X), "
+            "retrying without debug layer",
+            (unsigned int)createHr
+        );
+        creationFlags &= ~D3D11_CREATE_DEVICE_DEBUG;
+        createHr = D3D11CreateDevice(
             dxgiAdapter,
-            dxgiAdapter != nullptr ? D3D_DRIVER_TYPE_UNKNOWN : D3D_DRIVER_TYPE_HARDWARE,
+            driverType,
             nullptr,
             creationFlags,
             nullptr,
@@ -64,11 +85,35 @@ ID3D11Device* CreateDevice(IDXGIAdapter* dxgiAdapter) {
             &device,
             &featureLevel,
             &context
-        ),
-        "Failed to create D3D11 device!"
-    );
+        );
+    }
+#endif
+    if (FAILED(createHr) && (creationFlags & D3D11_CREATE_DEVICE_VIDEO_SUPPORT)) {
+        Warn(
+            "d3d_render_utils::CreateDevice with D3D11_CREATE_DEVICE_VIDEO_SUPPORT failed "
+            "(hr=0x%08X), retrying without video support",
+            (unsigned int)createHr
+        );
+        creationFlags &= ~D3D11_CREATE_DEVICE_VIDEO_SUPPORT;
+        createHr = D3D11CreateDevice(
+            dxgiAdapter,
+            driverType,
+            nullptr,
+            creationFlags,
+            nullptr,
+            0,
+            D3D11_SDK_VERSION,
+            &device,
+            &featureLevel,
+            &context
+        );
+    }
+    OK_OR_THROW(createHr, "Failed to create D3D11 device!");
 
     if (featureLevel < D3D_FEATURE_LEVEL_11_0) {
+        if (device) {
+            device->Release();
+        }
         throw MakeException("DX11 level hardware required!");
     }
 
@@ -171,11 +216,20 @@ ID3D11PixelShader* CreatePixelShader(ID3D11Device* device, std::vector<uint8_t>&
 }
 
 ID3D11Texture2D* GetTextureFromHandle(ID3D11Device* device, HANDLE handle) {
-    ID3D11Texture2D* texture;
-    OK_OR_THROW(
-        device->OpenSharedResource(handle, __uuidof(ID3D11Texture2D), (void**)&texture),
-        "[VDispDvr] SyncTexture is NULL!"
-    );
+    if (!device) {
+        throw MakeException("D3D11 device is NULL!");
+    }
+    ID3D11Texture2D* texture = nullptr;
+    HRESULT openHr = device->OpenSharedResource(handle, __uuidof(ID3D11Texture2D), (void**)&texture);
+    if (FAILED(openHr)) {
+        ComPtr<ID3D11Device1> device1;
+        if (SUCCEEDED(QUERY(device, &device1))) {
+            openHr = device1->OpenSharedResource1(
+                handle, __uuidof(ID3D11Texture2D), (void**)&texture
+            );
+        }
+    }
+    OK_OR_THROW(openHr, "[VDispDvr] SyncTexture is NULL!");
     return texture;
 }
 
