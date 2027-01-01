@@ -13,7 +13,10 @@ pub const AVC_DECODER_NAME: &str = "OMX.hisi.video.decoder.avc";
 pub const HEVC_DECODER_NAME: &str = "OMX.hisi.video.decoder.hevc";
 pub const INPUT_DEQUEUE_TIMEOUT: Duration = Duration::from_millis(5);
 pub const OUTPUT_DEQUEUE_TIMEOUT: Duration = Duration::from_millis(20);
-pub const IMAGE_READER_MAX_IMAGES: usize = 4;
+// Kirin 980's OMX.hisi.video.decoder.avc caps output port nBufferCountActual at 13 for
+// 3072x1536 H.264 streams (10 DPB + 3 undequeued). Setting max_images >= 4 forces ACodec to
+// request 14..17 buffers on output port reconfiguration and fail with ERROR_UNSUPPORTED (-1010).
+pub const IMAGE_READER_MAX_IMAGES: usize = 3;
 pub const MAX_BOUNDED_OPERATING_RATE: i32 = 240;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -83,7 +86,7 @@ impl HuaweiDecoderProfile {
     }
 
     pub fn image_reader_max_images(&self, default_max: usize) -> usize {
-        if self.enabled {
+        if self.use_hisi_decoder {
             IMAGE_READER_MAX_IMAGES
         } else {
             default_max
@@ -91,8 +94,8 @@ impl HuaweiDecoderProfile {
     }
 
     pub fn queue_capacity(&self, default_capacity: usize) -> usize {
-        if self.enabled {
-            // acquire_latest_image needs at least two unacquired slots to discard stale frames.
+        if self.use_hisi_decoder {
+            // Leave one slot for the retained frame and one free slot for the next acquired image.
             IMAGE_READER_MAX_IMAGES.saturating_sub(2).max(1)
         } else {
             default_capacity

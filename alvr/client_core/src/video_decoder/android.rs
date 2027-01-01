@@ -251,10 +251,21 @@ fn decoder_lifecycle(
 
     let mut format = MediaFormat::new();
     format.set_str("mime", mime);
-    // Given https://github.com/alvr-org/ALVR/pull/1933#discussion_r1431902906 - change at own risk.
-    // It might be harmless, it might not be, but it's definitely a risk.
-    format.set_i32("width", 512);
-    format.set_i32("height", 1024);
+    if let Some((width, height)) = config.configured_frame_size {
+        let width = width as i32;
+        let height = height as i32;
+        // Huawei's Android 10 MediaCodec fails or stalls while reconnecting its output Surface
+        // when the dummy 512x1024 format resizes to the real stereo stream dimensions.
+        format.set_i32("width", width);
+        format.set_i32("height", height);
+        format.set_i32("max-width", width);
+        format.set_i32("max-height", height);
+    } else {
+        // Given https://github.com/alvr-org/ALVR/pull/1933#discussion_r1431902906 - change at own risk.
+        // It might be harmless, it might not be, but it's definitely a risk.
+        format.set_i32("width", 512);
+        format.set_i32("height", 1024);
+    }
     format.set_buffer("csd-0", &csd_0);
 
     if huawei_profile.use_hisi_decoder {
@@ -343,16 +354,12 @@ fn decoder_lifecycle(
         move |image_reader| {
             let mut image_queue_lock = image_queue.lock();
 
-            if image_queue_lock.len() > available_buffering_frames {
+            while image_queue_lock.len() >= available_buffering_frames {
                 warn!("Video frame queue overflow!");
                 image_queue_lock.pop_front();
             }
 
-            let acquire_result = if huawei_profile.enabled {
-                image_reader.acquire_latest_image()
-            } else {
-                image_reader.acquire_next_image()
-            };
+            let acquire_result = image_reader.acquire_next_image();
             match acquire_result {
                 Ok(AcquireResult::Image(image)) => {
                     let surface_timestamp = Duration::from_nanos(image.timestamp().unwrap() as u64);
@@ -507,6 +514,8 @@ pub fn video_decoder_split(
                 image_queue_lock.clear();
             }
             frame_available_notifier.notify_all();
+            error!("FIXME: Leaking ImageReader!");
+            Box::leak(Box::new(image_reader));
         }
     });
 
