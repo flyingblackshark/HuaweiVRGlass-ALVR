@@ -56,7 +56,31 @@ pub fn huawei_vr_glass_modifiers() -> Vec<PresetModifier> {
             "ConstantMbps",
         ),
         num_modifier("session_settings.video.bitrate.mode.ConstantMbps", "14"),
-        bool_modifier("session_settings.video.foveated_encoding.enabled", false),
+        bool_modifier("session_settings.video.foveated_encoding.enabled", true),
+        num_modifier(
+            "session_settings.video.foveated_encoding.content.center_size.content[0]",
+            "0.5",
+        ),
+        num_modifier(
+            "session_settings.video.foveated_encoding.content.center_size.content[1]",
+            "0.5",
+        ),
+        num_modifier(
+            "session_settings.video.foveated_encoding.content.center_shift.content[0]",
+            "0.0",
+        ),
+        num_modifier(
+            "session_settings.video.foveated_encoding.content.center_shift.content[1]",
+            "0.0",
+        ),
+        num_modifier(
+            "session_settings.video.foveated_encoding.content.edge_ratio.content[0]",
+            "4.0",
+        ),
+        num_modifier(
+            "session_settings.video.foveated_encoding.content.edge_ratio.content[1]",
+            "4.0",
+        ),
         num_modifier("session_settings.video.max_buffering_frames", "1.0"),
         string_modifier(
             "session_settings.connection.preferred_stream_transports.video.variant",
@@ -140,7 +164,7 @@ pub fn device_preset_schema() -> PresetSchemaNode {
         name: "Device preset".into(),
         strings: HashMap::from([(
             "help".into(),
-            "Select Huawei VR Glass to apply the verified 1.0x scale, 72 Hz, H.264, 14 Mbps, TCP, 1-frame buffering, and disabled foveated encoding profile.".into(),
+            "Select Huawei VR Glass to apply the verified 1.0x scale, 72 Hz, H.264, 14 Mbps, TCP, 1-frame buffering, and balanced foveated encoding profile.".into(),
         )]),
         flags: HashSet::from(["steamvr-restart".into()]),
         options: vec![
@@ -204,7 +228,13 @@ mod tests {
             settings.video.bitrate.mode,
             BitrateMode::ConstantMbps(14)
         ));
-        assert!(matches!(settings.video.foveated_encoding, Switch::Disabled));
+        assert!(matches!(
+            settings.video.foveated_encoding,
+            Switch::Enabled(config)
+                if config.center_size == [0.5, 0.5]
+                    && config.center_shift == [0.0, 0.0]
+                    && config.edge_ratio == [4.0, 4.0]
+        ));
         assert_eq!(settings.video.max_buffering_frames, 1.0);
         assert_eq!(settings.connection.max_queued_server_video_frames, 1);
         assert!(matches!(
