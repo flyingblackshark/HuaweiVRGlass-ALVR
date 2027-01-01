@@ -1716,13 +1716,13 @@ pub struct Settings {
 
 pub fn session_settings_default() -> SettingsDefault {
     let view_resolution = FrameSizeDefault {
-        variant: FrameSizeDefaultVariant::Absolute,
+        variant: FrameSizeDefaultVariant::Scale,
         Scale: 1.0,
         Absolute: FrameSizeAbsoluteDefault {
-            width: 2144,
+            width: 1536,
             height: OptionalDefault {
                 set: false,
-                content: 1072,
+                content: 1536,
             },
         },
     };
@@ -1807,14 +1807,14 @@ pub fn session_settings_default() -> SettingsDefault {
             acquire_sync_timeout_ms: 50,
             transcoding_view_resolution: view_resolution.clone(),
             emulated_headset_view_resolution: view_resolution,
-            preferred_fps: 72.,
-            max_buffering_frames: 2.0,
+            preferred_fps: 70.,
+            max_buffering_frames: 1.0,
             buffering_history_weight: 0.90,
             enforce_server_frame_pacing: true,
             bitrate: BitrateConfigDefault {
                 gui_collapsed: false,
                 mode: BitrateModeDefault {
-                    ConstantMbps: 30,
+                    ConstantMbps: 14,
                     Adaptive: BitrateModeAdaptiveDefault {
                         gui_collapsed: true,
                         saturation_multiplier: 0.95,
@@ -1979,15 +1979,15 @@ pub fn session_settings_default() -> SettingsDefault {
                     force_enable: false,
                     center_size: ArrayDefault {
                         gui_collapsed: false,
-                        content: [0.45, 0.4],
+                        content: [0.5, 0.5],
                     },
                     center_shift: ArrayDefault {
                         gui_collapsed: false,
-                        content: [0.4, 0.1],
+                        content: [0.0, 0.0],
                     },
                     edge_ratio: ArrayDefault {
                         gui_collapsed: false,
-                        content: [4., 5.],
+                        content: [4., 4.],
                     },
                 },
             },
@@ -2272,22 +2272,22 @@ pub fn session_settings_default() -> SettingsDefault {
             preferred_stream_transports: PreferredStreamTransportsConfigDefault {
                 gui_collapsed: true,
                 video: SocketTransportDefault {
-                    variant: SocketTransportDefaultVariant::Udp,
+                    variant: SocketTransportDefaultVariant::Tcp,
                 },
                 game_audio: SocketTransportDefault {
-                    variant: SocketTransportDefaultVariant::Udp,
+                    variant: SocketTransportDefaultVariant::Tcp,
                 },
                 microphone: SocketTransportDefault {
-                    variant: SocketTransportDefaultVariant::Udp,
+                    variant: SocketTransportDefaultVariant::Tcp,
                 },
                 tracking: SocketTransportDefault {
-                    variant: SocketTransportDefaultVariant::Udp,
+                    variant: SocketTransportDefaultVariant::Tcp,
                 },
                 haptics: SocketTransportDefault {
-                    variant: SocketTransportDefaultVariant::Udp,
+                    variant: SocketTransportDefaultVariant::Tcp,
                 },
                 statistics: SocketTransportDefault {
-                    variant: SocketTransportDefaultVariant::Udp,
+                    variant: SocketTransportDefaultVariant::Tcp,
                 },
             },
             client_discovery: SwitchDefault {
@@ -2325,7 +2325,7 @@ pub fn session_settings_default() -> SettingsDefault {
             },
             server_buffer_config: socket_buffer_config.clone(),
             client_buffer_config: socket_buffer_config,
-            max_queued_server_video_frames: 1024,
+            max_queued_server_video_frames: 1,
             avoid_video_glitching: false,
             minimum_idr_interval_ms: 100,
             enable_on_connect_script: false,

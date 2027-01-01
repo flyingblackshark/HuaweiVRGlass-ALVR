@@ -168,8 +168,8 @@ pub fn ui_text(text: &str) -> String {
         "Choosing too high resolution (commonly 'High (width: 5184)') may result in high latency or black screen." => {
             "分辨率过高（通常为“高（宽度：5184）”）可能导致高延迟或黑屏。"
         }
-        "Select Huawei VR Glass to apply the verified 1.0x scale, 72 Hz, H.264, 14 Mbps, TCP, 1-frame buffering, and balanced foveated encoding profile." => {
-            "选择华为 VR Glass 以应用已验证配置：1.0x 分辨率缩放、72 Hz、H.264、14 Mbps、TCP、1 帧缓冲并启用均衡注视点编码。"
+        "Select Huawei VR Glass to apply the verified 1.0x scale, 70 Hz, H.264, 14 Mbps, TCP, 1-frame buffering, and balanced foveated encoding profile." => {
+            "选择华为 VR Glass 以应用已验证配置：1.0x 分辨率缩放、70 Hz、H.264、14 Mbps、TCP、1 帧缓冲并启用均衡注视点编码。"
         }
         "You can change the default audio device from the system taskbar tray (bottom right)" => {
             "可在系统任务栏右下角切换默认音频设备"

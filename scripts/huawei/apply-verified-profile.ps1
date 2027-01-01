@@ -1,4 +1,4 @@
-[CmdletBinding()]
+﻿[CmdletBinding()]
 param(
     [string]$DashboardUrl = 'http://127.0.0.1:8082'
 )
@@ -38,7 +38,7 @@ $values = @(
     },
     @{
         path = New-AlvrPath @('session_settings', 'video', 'preferred_fps')
-        value = 72.0
+        value = 70.0
     },
     @{
         path = New-AlvrPath @('session_settings', 'video', 'bitrate', 'mode', 'variant')

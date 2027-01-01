@@ -49,7 +49,7 @@ pub fn huawei_vr_glass_modifiers() -> Vec<PresetModifier> {
             "session_settings.video.emulated_headset_view_resolution.Scale",
             "1.0",
         ),
-        num_modifier("session_settings.video.preferred_fps", "72.0"),
+        num_modifier("session_settings.video.preferred_fps", "70.0"),
         string_modifier("session_settings.video.preferred_codec.variant", "H264"),
         string_modifier(
             "session_settings.video.bitrate.mode.variant",
@@ -164,22 +164,22 @@ pub fn device_preset_schema() -> PresetSchemaNode {
         name: "Device preset".into(),
         strings: HashMap::from([(
             "help".into(),
-            "Select Huawei VR Glass to apply the verified 1.0x scale, 72 Hz, H.264, 14 Mbps, TCP, 1-frame buffering, and balanced foveated encoding profile.".into(),
+            "Select Huawei VR Glass to apply the verified 1.0x scale, 70 Hz, H.264, 14 Mbps, TCP, 1-frame buffering, and balanced foveated encoding profile.".into(),
         )]),
         flags: HashSet::from(["steamvr-restart".into()]),
         options: vec![
-            HigherOrderChoiceOption {
-                display_name: "Default".into(),
-                modifiers: default_device_modifiers(),
-                content: None,
-            },
             HigherOrderChoiceOption {
                 display_name: "Huawei VR Glass".into(),
                 modifiers: huawei_vr_glass_modifiers(),
                 content: None,
             },
+            HigherOrderChoiceOption {
+                display_name: "Default".into(),
+                modifiers: default_device_modifiers(),
+                content: None,
+            },
         ],
-        default_option_display_name: "Default".into(),
+        default_option_display_name: "Huawei VR Glass".into(),
         gui: ChoiceControlType::ButtonGroup,
     })
 }
@@ -190,6 +190,47 @@ mod tests {
     use alvr_packets::{PathSegment, parse_path};
     use alvr_session::{BitrateMode, CodecType, FrameSize, SessionConfig, SocketTransport};
     use settings_schema::Switch;
+
+    fn assert_huawei_vr_glass_profile(settings: &alvr_session::Settings) {
+        assert!(matches!(
+            settings.video.transcoding_view_resolution,
+            FrameSize::Scale(scale) if (scale - 1.0).abs() < f32::EPSILON
+        ));
+        assert!(matches!(
+            settings.video.emulated_headset_view_resolution,
+            FrameSize::Scale(scale) if (scale - 1.0).abs() < f32::EPSILON
+        ));
+        assert_eq!(settings.video.preferred_fps, 70.0);
+        assert_eq!(settings.video.preferred_codec, CodecType::H264);
+        assert!(matches!(
+            settings.video.bitrate.mode,
+            BitrateMode::ConstantMbps(14)
+        ));
+        assert!(matches!(
+            settings.video.foveated_encoding,
+            Switch::Enabled(ref config)
+                if config.center_size == [0.5, 0.5]
+                    && config.center_shift == [0.0, 0.0]
+                    && config.edge_ratio == [4.0, 4.0]
+        ));
+        assert_eq!(settings.video.max_buffering_frames, 1.0);
+        assert_eq!(settings.connection.max_queued_server_video_frames, 1);
+        assert!(!settings.connection.preferred_stream_transports.any_udp());
+        assert!(matches!(
+            settings.connection.preferred_stream_transports.video,
+            SocketTransport::Tcp
+        ));
+        assert!(matches!(
+            settings.connection.preferred_stream_transports.tracking,
+            SocketTransport::Tcp
+        ));
+    }
+
+    #[test]
+    fn default_session_config_uses_huawei_vr_glass_profile_out_of_the_box() {
+        let settings = SessionConfig::default().to_settings();
+        assert_huawei_vr_glass_profile(&settings);
+    }
 
     #[test]
     fn huawei_vr_glass_preset_applies_verified_profile_to_session_config() {
@@ -212,38 +253,6 @@ mod tests {
         }
 
         let updated: SessionConfig = serde_json::from_value(session_json).unwrap();
-        let settings = updated.to_settings();
-
-        assert!(matches!(
-            settings.video.transcoding_view_resolution,
-            FrameSize::Scale(scale) if (scale - 1.0).abs() < f32::EPSILON
-        ));
-        assert!(matches!(
-            settings.video.emulated_headset_view_resolution,
-            FrameSize::Scale(scale) if (scale - 1.0).abs() < f32::EPSILON
-        ));
-        assert_eq!(settings.video.preferred_fps, 72.0);
-        assert_eq!(settings.video.preferred_codec, CodecType::H264);
-        assert!(matches!(
-            settings.video.bitrate.mode,
-            BitrateMode::ConstantMbps(14)
-        ));
-        assert!(matches!(
-            settings.video.foveated_encoding,
-            Switch::Enabled(config)
-                if config.center_size == [0.5, 0.5]
-                    && config.center_shift == [0.0, 0.0]
-                    && config.edge_ratio == [4.0, 4.0]
-        ));
-        assert_eq!(settings.video.max_buffering_frames, 1.0);
-        assert_eq!(settings.connection.max_queued_server_video_frames, 1);
-        assert!(matches!(
-            settings.connection.preferred_stream_transports.video,
-            SocketTransport::Tcp
-        ));
-        assert!(matches!(
-            settings.connection.preferred_stream_transports.tracking,
-            SocketTransport::Tcp
-        ));
+        assert_huawei_vr_glass_profile(&updated.to_settings());
     }
 }
