@@ -1,4 +1,7 @@
-use super::{HUAWEI_REFRESH_RATE_HZ, activity, input, orthogonal_views_preserving_fov, runtime};
+use super::{
+    HUAWEI_REFRESH_RATE_HZ, activity, input, openxr_event_exit_reason,
+    orthogonal_views_preserving_fov, runtime,
+};
 use crate::{
     interaction::{self, InteractionContext, InteractionSourcesConfig},
     stream::{FrameTelemetryState, ParsedStreamConfig, compute_vsync_queue},
@@ -178,13 +181,18 @@ pub fn run(native_window: *mut c_void) {
     let mut raw_right_stick = (0.5_f32, 0.5_f32);
     let mut view_config_sent = false;
 
-    loop {
+    'render_loop: loop {
         if activity::is_exit_requested() {
             info!("Huawei Activity requested OpenXR shutdown");
             break;
         }
 
         while let Some(event) = xr_instance.poll_event(&mut event_storage).unwrap() {
+            if let Some(reason) = openxr_event_exit_reason(&event) {
+                info!("{reason}; exiting Huawei OpenXR session loop");
+                break 'render_loop;
+            }
+
             match event {
                 xr::Event::SessionStateChanged(event) => match event.state() {
                     xr::SessionState::READY => {
@@ -198,9 +206,6 @@ pub fn run(native_window: *mut c_void) {
                         session_running = false;
                         core_ctx.pause();
                         xr_session.end().unwrap();
-                    }
-                    xr::SessionState::EXITING | xr::SessionState::LOSS_PENDING => {
-                        break;
                     }
                     _ => (),
                 },
@@ -219,7 +224,6 @@ pub fn run(native_window: *mut c_void) {
                         crate::perf_level_to_thermal_status(event.to_level()),
                     );
                 }
-                xr::Event::InstanceLossPending(_) => break,
                 _ => (),
             }
         }
