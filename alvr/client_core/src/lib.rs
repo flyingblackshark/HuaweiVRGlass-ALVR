@@ -39,6 +39,10 @@ use std::{
 use storage::Config;
 
 pub use logging_backend::init_logging;
+pub use storage::{
+    format_manual_server_addr, get_manual_server_address, parse_manual_server_addr,
+    set_manual_server_address,
+};
 
 pub enum ClientCoreEvent {
     UpdateHudMessage(String),
@@ -95,17 +99,29 @@ impl ClientCoreContext {
     pub fn new(capabilities: ClientCapabilities, additional_permissions: Vec<&str>) -> Self {
         dbg_client_core!("Create");
 
-        // Make sure to reset config in case of version compat mismatch.
-        if Config::load().protocol_id != alvr_common::protocol_id() {
-            // NB: Config::default() sets the current protocol ID
-            Config::default().store();
+        // Preserve user configuration (including manual_server_ip) across version updates.
+        let mut config = Config::load();
+        let mut config_changed = false;
+        if config.protocol_id != alvr_common::protocol_id() {
+            config.protocol_id = alvr_common::protocol_id();
+            config_changed = true;
+        }
+        if storage::sync_manual_server_override_to_config(&mut config) {
+            config_changed = true;
+        }
+        if config_changed {
+            config.store();
         }
 
         #[cfg(target_os = "android")]
         {
-            let mut permissions = additional_permissions;
-            permissions.push(alvr_system_info::MICROPHONE_PERMISSION);
-            alvr_system_info::try_get_permissions(&permissions);
+            // Avoid popping a 2D Android runtime permission dialog on top of HuaweiVrActivity
+            // while the VR Glass session is running, which pauses/stops the VR Activity.
+            if !capabilities.platform.is_huawei() {
+                let mut permissions = additional_permissions;
+                permissions.push(alvr_system_info::MICROPHONE_PERMISSION);
+                alvr_system_info::try_get_permissions(&permissions);
+            }
         }
 
         let platform = capabilities.platform;
@@ -273,7 +289,13 @@ impl ClientCoreContext {
     pub fn set_decoder_input_callback(&self, callback: Box<DecoderCallback>) {
         dbg_client_core!("set_decoder_input_callback");
 
-        *self.connection_context.decoder_callback.lock() = Some(callback);
+        {
+            let mut cb = self.connection_context.decoder_callback.lock();
+            self.connection_context
+                .awaiting_decoder_idr
+                .store(true, std::sync::atomic::Ordering::Release);
+            *cb = Some(callback);
+        }
 
         if let Some(sender) = &mut *self.connection_context.control_sender.lock() {
             sender.send_header(&ClientControlPacket::RequestIdr).ok();
