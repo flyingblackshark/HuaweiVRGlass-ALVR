@@ -53,6 +53,7 @@ void OvrDirectModeComponent::CreateSwapTextureSet(
     // D3D11_RESOURCE_MISC_SHARED_NTHANDLE;
     SharedTextureDesc.MiscFlags = D3D11_RESOURCE_MISC_SHARED;
 
+    std::lock_guard<std::mutex> lock(m_presentMutex);
     ProcessResource* processResource = new ProcessResource();
     processResource->pid = unPid;
     m_swapchainIndices[processResource] = 0;
@@ -64,9 +65,30 @@ void OvrDirectModeComponent::CreateSwapTextureSet(
         // LogDriver("texture%d %p res:%d %s", i, texture[i], hr, GetDxErrorStr(hr).c_str());
         if (FAILED(hr)) {
             Error("CreateSwapTextureSet CreateTexture2D %p %ls", hr, GetErrorStr(hr).c_str());
+            for (int j = 0; j < i; j++) {
+                m_handleMap.erase(processResource->sharedHandles[j]);
+            }
             m_swapchainIndices.erase(processResource);
             delete processResource;
             break;
+        }
+
+        if (SharedTextureDesc.BindFlags & D3D11_BIND_SHADER_RESOURCE) {
+            D3D11_SHADER_RESOURCE_VIEW_DESC srvDesc = {};
+            srvDesc.Format = SharedTextureDesc.Format;
+            srvDesc.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2D;
+            srvDesc.Texture2D.MostDetailedMip = 0;
+            srvDesc.Texture2D.MipLevels = 1;
+            HRESULT srvHr = m_pD3DRender->GetDevice()->CreateShaderResourceView(
+                processResource->textures[i].Get(), &srvDesc, &processResource->srvs[i]
+            );
+            if (FAILED(srvHr)) {
+                Warn(
+                    "CreateSwapTextureSet CreateShaderResourceView %p %ls",
+                    srvHr,
+                    GetErrorStr(srvHr).c_str()
+                );
+            }
         }
 
         IDXGIResource* pResource;
@@ -75,6 +97,9 @@ void OvrDirectModeComponent::CreateSwapTextureSet(
         );
         if (FAILED(hr)) {
             Error("CreateSwapTextureSet QueryInterface %p %ls", hr, GetErrorStr(hr).c_str());
+            for (int j = 0; j < i; j++) {
+                m_handleMap.erase(processResource->sharedHandles[j]);
+            }
             m_swapchainIndices.erase(processResource);
             delete processResource;
             break;
@@ -84,6 +109,9 @@ void OvrDirectModeComponent::CreateSwapTextureSet(
         hr = pResource->GetSharedHandle(&processResource->sharedHandles[i]);
         if (FAILED(hr)) {
             Error("CreateSwapTextureSet GetSharedHandle %p %ls", hr, GetErrorStr(hr).c_str());
+            for (int j = 0; j < i; j++) {
+                m_handleMap.erase(processResource->sharedHandles[j]);
+            }
             m_swapchainIndices.erase(processResource);
             delete processResource;
             pResource->Release();
@@ -111,13 +139,17 @@ void OvrDirectModeComponent::CreateSwapTextureSet(
 void OvrDirectModeComponent::DestroySwapTextureSet(vr::SharedTextureHandle_t sharedTextureHandle) {
     Debug("OvrDirectModeComponent::DestroySwapTextureSet %p", sharedTextureHandle);
 
+    std::lock_guard<std::mutex> lock(m_presentMutex);
+    m_keyedMutexCache.erase((HANDLE)sharedTextureHandle);
+
     auto it = m_handleMap.find((HANDLE)sharedTextureHandle);
     if (it != m_handleMap.end()) {
-        // Release all reference (a bit forcible)
+        // Release all references including cached SRVs
         ProcessResource* p = it->second.first;
-        m_handleMap.erase(p->sharedHandles[0]);
-        m_handleMap.erase(p->sharedHandles[1]);
-        m_handleMap.erase(p->sharedHandles[2]);
+        for (int i = 0; i < 3; i++) {
+            m_keyedMutexCache.erase(p->sharedHandles[i]);
+            m_handleMap.erase(p->sharedHandles[i]);
+        }
         m_swapchainIndices.erase(p);
         delete p;
     } else {
@@ -129,16 +161,22 @@ void OvrDirectModeComponent::DestroySwapTextureSet(vr::SharedTextureHandle_t sha
 void OvrDirectModeComponent::DestroyAllSwapTextureSets(uint32_t unPid) {
     Debug("OvrDirectModeComponent::DestroyAllSwapTextureSets pid=%d", unPid);
 
+    std::lock_guard<std::mutex> lock(m_presentMutex);
+    std::vector<ProcessResource*> toDelete;
     for (auto it = m_handleMap.begin(); it != m_handleMap.end();) {
         if (it->second.first->pid == unPid) {
+            m_keyedMutexCache.erase(it->first);
             if (it->second.second == 0) {
                 m_swapchainIndices.erase(it->second.first);
-                delete it->second.first;
+                toDelete.push_back(it->second.first);
             }
             m_handleMap.erase(it++);
         } else {
             ++it;
         }
+    }
+    for (ProcessResource* p : toDelete) {
+        delete p;
     }
 }
 
@@ -148,6 +186,7 @@ void OvrDirectModeComponent::GetNextSwapTextureSetIndex(
 ) {
     Debug("OvrDirectModeComponent::GetNextSwapTextureSetIndex");
 
+    std::lock_guard<std::mutex> lock(m_presentMutex);
     for (int eye = 0; eye < 2; eye++) {
         auto it = m_handleMap.find((HANDLE)sharedTextureHandles[eye]);
         if (it == m_handleMap.end()) {
@@ -244,9 +283,24 @@ void OvrDirectModeComponent::Present(vr::SharedTextureHandle_t syncTexture) {
         // Access to shared texture must be wrapped in AcquireSync/ReleaseSync
         // to ensure the compositor has finished rendering to it before it gets used.
         // This enforces scheduling of work on the gpu between processes.
-        if (SUCCEEDED(
-                pSyncTexture->QueryInterface(__uuidof(IDXGIKeyedMutex), (void**)&pKeyedMutex)
-            )) {
+        HANDLE syncHandle = (HANDLE)syncTexture;
+        auto mutexIt = m_keyedMutexCache.find(syncHandle);
+        if (mutexIt != m_keyedMutexCache.end()) {
+            pKeyedMutex = mutexIt->second.Get();
+        } else {
+            ComPtr<IDXGIKeyedMutex> queriedMutex;
+            if (SUCCEEDED(pSyncTexture->QueryInterface(
+                    __uuidof(IDXGIKeyedMutex), (void**)queriedMutex.GetAddressOf()
+                ))) {
+                if (m_keyedMutexCache.size() >= 64) {
+                    m_keyedMutexCache.clear();
+                }
+                pKeyedMutex = queriedMutex.Get();
+                m_keyedMutexCache.emplace(syncHandle, std::move(queriedMutex));
+            }
+        }
+
+        if (pKeyedMutex) {
             DWORD timeoutMs = Settings_Instance()->m_acquireSyncTimeoutMs;
             if (timeoutMs == 0) {
                 timeoutMs = 50;
@@ -290,7 +344,6 @@ void OvrDirectModeComponent::Present(vr::SharedTextureHandle_t syncTexture) {
                         (unsigned long long)totalDropped
                     );
                 }
-                pKeyedMutex->Release();
                 m_presentMutex.unlock();
                 return;
             }
@@ -302,7 +355,6 @@ void OvrDirectModeComponent::Present(vr::SharedTextureHandle_t syncTexture) {
     if (useMutex) {
         if (pKeyedMutex) {
             pKeyedMutex->ReleaseSync(0);
-            pKeyedMutex->Release();
         }
     }
 
@@ -326,7 +378,9 @@ void OvrDirectModeComponent::CopyTexture(uint32_t layerCount) {
     uint64_t presentationTime = GetTimestampUs();
 
     ID3D11Texture2D* pTexture[MAX_LAYERS][2];
+    ID3D11ShaderResourceView* pSrv[MAX_LAYERS][2];
     ComPtr<ID3D11Texture2D> Texture[MAX_LAYERS][2];
+    ComPtr<ID3D11ShaderResourceView> Srv[MAX_LAYERS][2];
     vr::VRTextureBounds_t bounds[MAX_LAYERS][2];
     vr::HmdMatrix34_t poses[MAX_LAYERS];
 
@@ -345,8 +399,7 @@ void OvrDirectModeComponent::CopyTexture(uint32_t layerCount) {
             );
         } else {
             Texture[i][0] = it->second.first->textures[it->second.second];
-            D3D11_TEXTURE2D_DESC desc;
-            Texture[i][0]->GetDesc(&desc);
+            Srv[i][0] = it->second.first->srvs[it->second.second];
 
             // Find right eye texture.
             HANDLE rightEyeTexture = (HANDLE)m_submitLayers[i][1].hTexture;
@@ -361,33 +414,32 @@ void OvrDirectModeComponent::CopyTexture(uint32_t layerCount) {
                     rightEyeTexture
                 );
                 Texture[i][0].Reset();
+                Srv[i][0].Reset();
             } else {
                 Texture[i][1] = it->second.first->textures[it->second.second];
+                Srv[i][1] = it->second.first->srvs[it->second.second];
             }
         }
 
         pTexture[i][0] = Texture[i][0].Get();
         pTexture[i][1] = Texture[i][1].Get();
+        pSrv[i][0] = Srv[i][0].Get();
+        pSrv[i][1] = Srv[i][1].Get();
         bounds[i][0] = m_submitLayers[i][0].bounds;
         bounds[i][1] = m_submitLayers[i][1].bounds;
         poses[i] = m_submitLayers[i][0].mHmdPose;
     }
 
-    // This can go away, but is useful to see it as a separate packet on the gpu in traces.
-    m_pD3DRender->GetContext()->Flush();
-
     if (m_pEncoder) {
-        // Wait for the encoder to be ready.  This is important because the encoder thread
-        // blocks on transmit which uses our shared d3d context (which is not thread safe).
-        m_pEncoder->WaitForEncode();
-
         std::string debugText;
 
         uint64_t submitFrameIndex = m_targetTimestampNs;
 
-        // Copy entire texture to staging so we can read the pixels to send to remote device.
+        // Compose eyes into the next free ring slot without waiting on the previous hardware
+        // encode.
         m_pEncoder->CopyToStaging(
             pTexture,
+            pSrv,
             bounds,
             poses,
             layerCount,
@@ -397,7 +449,5 @@ void OvrDirectModeComponent::CopyTexture(uint32_t layerCount) {
             "",
             debugText
         );
-
-        m_pD3DRender->GetContext()->Flush();
     }
 }

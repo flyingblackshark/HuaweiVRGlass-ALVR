@@ -108,6 +108,7 @@ VideoEncoderVPL::VideoEncoderVPL(std::shared_ptr<CD3DRender> d3dRender, int widt
     , m_useFullRange(true)
     , m_mfxCodecId(0)
     , m_forceNextIdr(false)
+    , m_clearExternalViewCache(false)
     , m_loader(nullptr)
     , m_session(nullptr)
     , m_encoderInitialized(false)
@@ -207,9 +208,7 @@ void VideoEncoderVPL::Initialize() {
 
         sts = MFXVideoENCODE_Init(m_session, &m_encodeParams);
         if (sts < MFX_ERR_NONE) {
-            throw MakeException(
-                "MFXVideoENCODE_Init failed: %s (%d)", MfxStatusToString(sts), sts
-            );
+            throw MakeException("MFXVideoENCODE_Init failed: %s (%d)", MfxStatusToString(sts), sts);
         }
         if (sts > MFX_ERR_NONE) {
             Warn(
@@ -226,7 +225,8 @@ void VideoEncoderVPL::Initialize() {
         mfxU32 requiredBytes = MIN_BITSTREAM_BUFFER_BYTES;
         if (sts >= MFX_ERR_NONE && actualParams.mfx.BufferSizeInKB > 0) {
             mfxU32 multiplier = std::max<mfxU32>(1, actualParams.mfx.BRCParamMultiplier);
-            mfxU32 vbvBytes = static_cast<mfxU32>(actualParams.mfx.BufferSizeInKB) * multiplier * 1000;
+            mfxU32 vbvBytes
+                = static_cast<mfxU32>(actualParams.mfx.BufferSizeInKB) * multiplier * 1000;
             requiredBytes = std::max<mfxU32>(requiredBytes, vbvBytes * 4);
         }
         m_bitstreamBuf.resize(requiredBytes);
@@ -256,7 +256,8 @@ void VideoEncoderVPL::CreateSession(const DXGI_ADAPTER_DESC& adapterDesc, int32_
     }
 
     auto configureBaseFilters = [this](mfxLoader loader) {
-        mfxStatus sts = AddConfigFilterU32(loader, "mfxImplDescription.Impl", MFX_IMPL_TYPE_HARDWARE);
+        mfxStatus sts
+            = AddConfigFilterU32(loader, "mfxImplDescription.Impl", MFX_IMPL_TYPE_HARDWARE);
         if (sts != MFX_ERR_NONE) {
             throw MakeException(
                 "MFXSetConfigFilterProperty(Impl) failed: %s (%d)", MfxStatusToString(sts), sts
@@ -415,7 +416,9 @@ void VideoEncoderVPL::InitVideoProcessor() {
         throw MakeException("CreateVideoProcessorEnumerator failed (hr=0x%08X)", hr);
     }
 
-    hr = m_videoDevice->CreateVideoProcessor(m_videoProcessorEnumerator.Get(), 0, &m_videoProcessor);
+    hr = m_videoDevice->CreateVideoProcessor(
+        m_videoProcessorEnumerator.Get(), 0, &m_videoProcessor
+    );
     if (FAILED(hr)) {
         throw MakeException("CreateVideoProcessor failed (hr=0x%08X)", hr);
     }
@@ -442,10 +445,7 @@ void VideoEncoderVPL::InitVideoProcessor() {
     inputViewDesc.Texture2D.ArraySlice = 0;
 
     hr = m_videoDevice->CreateVideoProcessorInputView(
-        m_rgbaStagingTexture.Get(),
-        m_videoProcessorEnumerator.Get(),
-        &inputViewDesc,
-        &m_vpInputView
+        m_rgbaStagingTexture.Get(), m_videoProcessorEnumerator.Get(), &inputViewDesc, &m_vpInputView
     );
     if (FAILED(hr)) {
         throw MakeException("CreateVideoProcessorInputView failed (hr=0x%08X)", hr);
@@ -512,7 +512,9 @@ void VideoEncoderVPL::InitVideoProcessor() {
         outputColorSpace.Nominal_Range = m_useFullRange
             ? D3D11_VIDEO_PROCESSOR_NOMINAL_RANGE_0_255
             : D3D11_VIDEO_PROCESSOR_NOMINAL_RANGE_16_235;
-        m_videoContext->VideoProcessorSetOutputColorSpace(m_videoProcessor.Get(), &outputColorSpace);
+        m_videoContext->VideoProcessorSetOutputColorSpace(
+            m_videoProcessor.Get(), &outputColorSpace
+        );
     }
 }
 
@@ -535,8 +537,7 @@ void VideoEncoderVPL::ConfigureBitrateAndVbv(uint64_t bitrateBps, uint32_t frame
     m_encodeParams.mfx.BufferSizeInKB
         = static_cast<mfxU16>(std::max<uint64_t>(1, vbvKB / multiplier));
     m_encodeParams.mfx.InitialDelayInKB = static_cast<mfxU16>(std::min<uint64_t>(
-        m_encodeParams.mfx.BufferSizeInKB,
-        std::max<uint64_t>(1, initialDelayKB / multiplier)
+        m_encodeParams.mfx.BufferSizeInKB, std::max<uint64_t>(1, initialDelayKB / multiplier)
     ));
     m_encodeParams.mfx.FrameInfo.FrameRateExtN = safeFramerate;
     m_encodeParams.mfx.FrameInfo.FrameRateExtD = 1;
@@ -723,6 +724,7 @@ void VideoEncoderVPL::UpdateBitrateAndFramerate(uint64_t bitrateBps, uint32_t fr
     );
     MFXVideoENCODE_Close(m_session);
     m_encoderInitialized = false;
+    m_clearExternalViewCache = true;
 
     sts = MFXVideoENCODE_Init(m_session, &m_encodeParams);
     if (sts < MFX_ERR_NONE) {
@@ -812,47 +814,12 @@ void VideoEncoderVPL::CopyToEncoderSurface(
     }
 }
 
-void VideoEncoderVPL::Transmit(
-    ID3D11Texture2D* pTexture, uint64_t presentationTime, uint64_t targetTimestampNs, bool insertIDR
+void VideoEncoderVPL::EncodeAcquiredSurface(
+    mfxFrameSurface1* encSurface,
+    uint64_t presentationTime,
+    uint64_t targetTimestampNs,
+    bool insertIDR
 ) {
-    if (!m_encoderInitialized || !m_session || !pTexture) {
-        return;
-    }
-
-    auto params = GetDynamicEncoderParams();
-    if (params.updated) {
-        uint32_t framerate
-            = std::max<uint32_t>(1, static_cast<uint32_t>(std::lround(params.framerate)));
-        UpdateBitrateAndFramerate(params.bitrate_bps, framerate);
-        if (!m_encoderInitialized) {
-            return;
-        }
-    }
-
-    ID3D11Texture2D* yuvTex = PrepareYuvTexture(pTexture);
-    if (!yuvTex) {
-        return;
-    }
-
-    mfxFrameSurface1* encSurface = nullptr;
-    mfxStatus sts = MFXMemory_GetSurfaceForEncode(m_session, &encSurface);
-    if (sts != MFX_ERR_NONE || !encSurface) {
-        Error(
-            "VideoEncoderVPL: MFXMemory_GetSurfaceForEncode failed: %s (%d)\n",
-            MfxStatusToString(sts),
-            sts
-        );
-        return;
-    }
-    SurfaceReleaser releaser { encSurface };
-
-    try {
-        CopyToEncoderSurface(yuvTex, encSurface);
-    } catch (Exception& e) {
-        Error("VideoEncoderVPL: %s\n", e.what());
-        return;
-    }
-
     encSurface->Data.TimeStamp = presentationTime;
 
     bool forceIdr = insertIDR || m_forceNextIdr;
@@ -867,6 +834,7 @@ void VideoEncoderVPL::Transmit(
     m_bitstream.DataOffset = 0;
     m_bitstream.DataLength = 0;
 
+    mfxStatus sts = MFX_ERR_NONE;
     mfxSyncPoint syncp = nullptr;
     for (int attempt = 0; attempt < MAX_DEVICE_BUSY_RETRIES; ++attempt) {
         sts = MFXVideoENCODE_EncodeFrameAsync(
@@ -878,9 +846,7 @@ void VideoEncoderVPL::Transmit(
         }
         if (sts == MFX_ERR_NOT_ENOUGH_BUFFER) {
             size_t newSize = m_bitstreamBuf.size() * 2;
-            Warn(
-                "VideoEncoderVPL: Bitstream buffer too small, resizing to %zu bytes\n", newSize
-            );
+            Warn("VideoEncoderVPL: Bitstream buffer too small, resizing to %zu bytes\n", newSize);
             m_bitstreamBuf.resize(newSize);
             m_bitstream.Data = m_bitstreamBuf.data();
             m_bitstream.MaxLength = static_cast<mfxU32>(m_bitstreamBuf.size());
@@ -929,6 +895,126 @@ void VideoEncoderVPL::Transmit(
         || (m_codec == ALVR_CODEC_AV1 && ((m_bitstream.FrameType & MFX_FRAMETYPE_I) != 0));
 
     ParseFrameNals(m_codec, data, len, targetTimestampNs, isIdr);
+}
+
+void VideoEncoderVPL::TransmitDirect(
+    const DirectYuvRenderCallback& renderCallback,
+    uint64_t presentationTime,
+    uint64_t targetTimestampNs,
+    bool insertIDR
+) {
+    if (!m_encoderInitialized || !m_session || !renderCallback) {
+        return;
+    }
+
+    auto params = GetDynamicEncoderParams();
+    if (params.updated) {
+        uint32_t framerate
+            = std::max<uint32_t>(1, static_cast<uint32_t>(std::lround(params.framerate)));
+        UpdateBitrateAndFramerate(params.bitrate_bps, framerate);
+        if (!m_encoderInitialized) {
+            return;
+        }
+    }
+
+    // Acquire oneVPL surface first so post-processing can write directly into its native texture.
+    mfxFrameSurface1* encSurface = nullptr;
+    mfxStatus sts = MFXMemory_GetSurfaceForEncode(m_session, &encSurface);
+    if (sts != MFX_ERR_NONE || !encSurface) {
+        Error(
+            "VideoEncoderVPL: MFXMemory_GetSurfaceForEncode failed: %s (%d)\n",
+            MfxStatusToString(sts),
+            sts
+        );
+        return;
+    }
+    SurfaceReleaser releaser { encSurface };
+
+    ID3D11Texture2D* nativeDstTex = nullptr;
+    mfxHDL nativeHandle = nullptr;
+    mfxResourceType resourceType = MFX_RESOURCE_SYSTEM_SURFACE;
+    if (encSurface->FrameInterface && encSurface->FrameInterface->GetNativeHandle) {
+        mfxStatus handleSts
+            = encSurface->FrameInterface->GetNativeHandle(encSurface, &nativeHandle, &resourceType);
+        if (handleSts == MFX_ERR_NONE && resourceType == MFX_RESOURCE_DX11_TEXTURE
+            && nativeHandle) {
+            nativeDstTex = static_cast<ID3D11Texture2D*>(nativeHandle);
+        }
+    }
+
+    const bool clearCache = m_clearExternalViewCache;
+    m_clearExternalViewCache = false;
+
+    ID3D11Texture2D* renderedTex = renderCallback(nativeDstTex, clearCache);
+    if (!renderedTex) {
+        return;
+    }
+
+    // If the driver surface did not support direct UAV/RTV writes, fall back to copying the
+    // cached intermediate YUV texture into the oneVPL surface and issuing the single frame Flush.
+    if (renderedTex != nativeDstTex) {
+        CD3DRender::ScopedContextLock contextLock(m_d3dRender.get());
+        ID3D11Texture2D* yuvTex = PrepareYuvTexture(renderedTex);
+        if (!yuvTex) {
+            return;
+        }
+        try {
+            CopyToEncoderSurface(yuvTex, encSurface);
+        } catch (Exception& e) {
+            Error("VideoEncoderVPL: %s\n", e.what());
+            return;
+        }
+        m_d3dRender->GetContext()->Flush();
+    }
+
+    EncodeAcquiredSurface(encSurface, presentationTime, targetTimestampNs, insertIDR);
+}
+
+void VideoEncoderVPL::Transmit(
+    ID3D11Texture2D* pTexture, uint64_t presentationTime, uint64_t targetTimestampNs, bool insertIDR
+) {
+    if (!m_encoderInitialized || !m_session || !pTexture) {
+        return;
+    }
+
+    auto params = GetDynamicEncoderParams();
+    if (params.updated) {
+        uint32_t framerate
+            = std::max<uint32_t>(1, static_cast<uint32_t>(std::lround(params.framerate)));
+        UpdateBitrateAndFramerate(params.bitrate_bps, framerate);
+        if (!m_encoderInitialized) {
+            return;
+        }
+    }
+
+    mfxFrameSurface1* encSurface = nullptr;
+    mfxStatus sts = MFXMemory_GetSurfaceForEncode(m_session, &encSurface);
+    if (sts != MFX_ERR_NONE || !encSurface) {
+        Error(
+            "VideoEncoderVPL: MFXMemory_GetSurfaceForEncode failed: %s (%d)\n",
+            MfxStatusToString(sts),
+            sts
+        );
+        return;
+    }
+    SurfaceReleaser releaser { encSurface };
+
+    {
+        CD3DRender::ScopedContextLock contextLock(m_d3dRender.get());
+        ID3D11Texture2D* yuvTex = PrepareYuvTexture(pTexture);
+        if (!yuvTex) {
+            return;
+        }
+
+        try {
+            CopyToEncoderSurface(yuvTex, encSurface);
+        } catch (Exception& e) {
+            Error("VideoEncoderVPL: %s\n", e.what());
+            return;
+        }
+    }
+
+    EncodeAcquiredSurface(encSurface, presentationTime, targetTimestampNs, insertIDR);
 }
 
 void VideoEncoderVPL::Shutdown() {

@@ -9,10 +9,14 @@ extern uint64_t g_DriverTestMode;
 
 using namespace d3d_render_utils;
 
+#include <algorithm>
+#include <cstring>
+
 static bool CompilePixelShaderFromSource(
     ID3D11Device* device,
     const unsigned char* sourcePtr,
     unsigned int sourceLen,
+    const char* sourceName,
     const char* entryPoint,
     ComPtr<ID3D11PixelShader>& outShader
 ) {
@@ -21,7 +25,7 @@ static bool CompilePixelShaderFromSource(
     HRESULT hr = D3DCompile(
         sourcePtr,
         sourceLen,
-        "rgbtoyuv420.hlsl",
+        sourceName,
         nullptr,
         nullptr,
         entryPoint,
@@ -32,11 +36,15 @@ static bool CompilePixelShaderFromSource(
         &errorBlob
     );
     if (FAILED(hr)) {
-        const char* errMsg = errorBlob
-            ? static_cast<const char*>(errorBlob->GetBufferPointer())
-            : "unknown error";
+        const char* errMsg
+            = errorBlob ? static_cast<const char*>(errorBlob->GetBufferPointer()) : "unknown error";
         Error(
-            "D3DCompile(%s) failed %p %ls: %s\n", entryPoint, hr, GetErrorStr(hr).c_str(), errMsg
+            "D3DCompile(%s:%s) failed %p %ls: %s\n",
+            sourceName,
+            entryPoint,
+            hr,
+            GetErrorStr(hr).c_str(),
+            errMsg
         );
         return false;
     }
@@ -45,10 +53,94 @@ static bool CompilePixelShaderFromSource(
         shaderBlob->GetBufferPointer(), shaderBlob->GetBufferSize(), nullptr, &outShader
     );
     if (FAILED(hr)) {
-        Error("CreatePixelShader(%s) failed %p %ls\n", entryPoint, hr, GetErrorStr(hr).c_str());
+        Error(
+            "CreatePixelShader(%s:%s) failed %p %ls\n",
+            sourceName,
+            entryPoint,
+            hr,
+            GetErrorStr(hr).c_str()
+        );
         return false;
     }
     return true;
+}
+
+static bool CompileComputeShaderFromSource(
+    ID3D11Device* device,
+    const unsigned char* sourcePtr,
+    unsigned int sourceLen,
+    const char* sourceName,
+    const char* entryPoint,
+    ComPtr<ID3D11ComputeShader>& outShader
+) {
+    ComPtr<ID3DBlob> shaderBlob;
+    ComPtr<ID3DBlob> errorBlob;
+    HRESULT hr = D3DCompile(
+        sourcePtr,
+        sourceLen,
+        sourceName,
+        nullptr,
+        nullptr,
+        entryPoint,
+        "cs_5_0",
+        D3DCOMPILE_ENABLE_STRICTNESS | D3DCOMPILE_OPTIMIZATION_LEVEL3,
+        0,
+        &shaderBlob,
+        &errorBlob
+    );
+    if (FAILED(hr)) {
+        const char* errMsg
+            = errorBlob ? static_cast<const char*>(errorBlob->GetBufferPointer()) : "unknown error";
+        Error(
+            "D3DCompile(%s:%s) failed %p %ls: %s\n",
+            sourceName,
+            entryPoint,
+            hr,
+            GetErrorStr(hr).c_str(),
+            errMsg
+        );
+        return false;
+    }
+
+    hr = device->CreateComputeShader(
+        shaderBlob->GetBufferPointer(), shaderBlob->GetBufferSize(), nullptr, &outShader
+    );
+    if (FAILED(hr)) {
+        Error(
+            "CreateComputeShader(%s:%s) failed %p %ls\n",
+            sourceName,
+            entryPoint,
+            hr,
+            GetErrorStr(hr).c_str()
+        );
+        return false;
+    }
+    return true;
+}
+
+static bool
+QuadCoversEyeViewport(const DirectX::XMFLOAT4 verts[4], float eyeWidth, float eyeHeight) {
+    if (eyeWidth <= 0.0f || eyeHeight <= 0.0f) {
+        return false;
+    }
+    float minX = 1e9f;
+    float maxX = -1e9f;
+    float minY = 1e9f;
+    float maxY = -1e9f;
+    for (int k = 0; k < 4; ++k) {
+        if (verts[k].w <= 0.0f) {
+            return false;
+        }
+        float ndcX = verts[k].x / verts[k].w;
+        float ndcY = verts[k].y / verts[k].w;
+        minX = std::min(minX, ndcX);
+        maxX = std::max(maxX, ndcX);
+        minY = std::min(minY, ndcY);
+        maxY = std::max(maxY, ndcY);
+    }
+    const float edgeX = 1.0f - (1.0f / eyeWidth);
+    const float edgeY = 1.0f - (1.0f / eyeHeight);
+    return minX <= -edgeX && maxX >= edgeX && minY <= -edgeY && maxY >= edgeY;
 }
 
 static const DirectX::XMFLOAT4X4 _identityMat = DirectX::XMFLOAT4X4(
@@ -134,16 +226,18 @@ FrameRender::FrameRender(std::shared_ptr<CD3DRender> pD3DRender)
     FrameRender::SetGpuPriority(m_pD3DRender->GetDevice());
 }
 
-FrameRender::~FrameRender() { }
+FrameRender::~FrameRender() { ClearExternalYuvViewCache(); }
 
 bool FrameRender::Startup() {
-    if (m_pStagingTexture) {
+    if (m_initialized) {
         return true;
     }
 
+    CD3DRender::ScopedContextLock contextLock(m_pD3DRender.get());
+
     //
-    // Create staging texture
-    // This is input texture of Video Encoder and is render target of both eyes.
+    // Create double-buffered composition ring textures
+    // Each slot is the render target for eye composition and input to post-processing.
     //
 
     D3D11_TEXTURE2D_DESC compositionTextureDesc;
@@ -159,21 +253,31 @@ bool FrameRender::Startup() {
     compositionTextureDesc.Usage = D3D11_USAGE_DEFAULT;
     compositionTextureDesc.BindFlags = D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_RENDER_TARGET;
 
-    ComPtr<ID3D11Texture2D> compositionTexture;
+    HRESULT hr = S_OK;
+    for (uint32_t slot = 0; slot < RING_SIZE; ++slot) {
+        hr = m_pD3DRender->GetDevice()->CreateTexture2D(
+            &compositionTextureDesc, NULL, &m_compositionTextures[slot]
+        );
+        if (FAILED(hr)) {
+            Error("Failed to create composition ring texture %u!\n", slot);
+            return false;
+        }
 
-    if (FAILED(m_pD3DRender->GetDevice()->CreateTexture2D(
-            &compositionTextureDesc, NULL, &compositionTexture
-        ))) {
-        Error("Failed to create staging texture!\n");
-        return false;
-    }
+        hr = m_pD3DRender->GetDevice()->CreateRenderTargetView(
+            m_compositionTextures[slot].Get(), NULL, &m_compositionRTVs[slot]
+        );
+        if (FAILED(hr)) {
+            Error("CreateRenderTargetView[%u] %p %ls\n", slot, hr, GetErrorStr(hr).c_str());
+            return false;
+        }
 
-    HRESULT hr = m_pD3DRender->GetDevice()->CreateRenderTargetView(
-        compositionTexture.Get(), NULL, &m_pRenderTargetView
-    );
-    if (FAILED(hr)) {
-        Error("CreateRenderTargetView %p %ls\n", hr, GetErrorStr(hr).c_str());
-        return false;
+        hr = m_pD3DRender->GetDevice()->CreateShaderResourceView(
+            m_compositionTextures[slot].Get(), NULL, &m_compositionSRVs[slot]
+        );
+        if (FAILED(hr)) {
+            Error("CreateShaderResourceView[%u] %p %ls\n", slot, hr, GetErrorStr(hr).c_str());
+            return false;
+        }
     }
 
     D3D11_DEPTH_STENCIL_DESC depthStencilDesc;
@@ -361,14 +465,14 @@ bool FrameRender::Startup() {
     // Set primitive topology
     m_pD3DRender->GetContext()->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
 
-    // Create the sample state
+    // Create the sample state (bilinear filtering for 2D eye composition)
     D3D11_SAMPLER_DESC sampDesc;
     ZeroMemory(&sampDesc, sizeof(sampDesc));
-    sampDesc.Filter = D3D11_FILTER_ANISOTROPIC;
+    sampDesc.Filter = D3D11_FILTER_MIN_MAG_LINEAR_MIP_POINT;
     sampDesc.AddressU = D3D11_TEXTURE_ADDRESS_WRAP;
     sampDesc.AddressV = D3D11_TEXTURE_ADDRESS_WRAP;
     sampDesc.AddressW = D3D11_TEXTURE_ADDRESS_WRAP;
-    sampDesc.MaxAnisotropy = D3D11_REQ_MAXANISOTROPY;
+    sampDesc.MaxAnisotropy = 1;
     sampDesc.ComparisonFunc = D3D11_COMPARISON_NEVER;
     sampDesc.MinLOD = 0;
     sampDesc.MaxLOD = D3D11_FLOAT32_MAX;
@@ -428,7 +532,7 @@ bool FrameRender::Startup() {
         return false;
     }
 
-    m_pStagingTexture = compositionTexture;
+    m_pStagingTexture = m_compositionTextures[0];
 
     std::vector<uint8_t> quadShaderCSO(
         QUAD_SHADER_CSO_PTR, QUAD_SHADER_CSO_PTR + QUAD_SHADER_CSO_LEN
@@ -437,17 +541,21 @@ bool FrameRender::Startup() {
 
     enableColorCorrection = Settings_Instance()->m_enableColorCorrection;
     if (enableColorCorrection) {
-        std::vector<uint8_t> colorCorrectionShaderCSO(
-            COLOR_CORRECTION_CSO_PTR, COLOR_CORRECTION_CSO_PTR + COLOR_CORRECTION_CSO_LEN
-        );
-
-        ComPtr<ID3D11Texture2D> colorCorrectedTexture = CreateTexture(
+        m_colorCorrectedTexture.Attach(CreateTexture(
             m_pD3DRender->GetDevice(),
             Settings_Instance()->m_renderWidth,
             Settings_Instance()->m_renderHeight,
             Settings_Instance()->m_enableHdr ? DXGI_FORMAT_R16G16B16A16_FLOAT
                                              : DXGI_FORMAT_R8G8B8A8_UNORM_SRGB
+        ));
+
+        hr = m_pD3DRender->GetDevice()->CreateShaderResourceView(
+            m_colorCorrectedTexture.Get(), NULL, &m_colorCorrectedSRV
         );
+        if (FAILED(hr)) {
+            Error("CreateShaderResourceView(colorCorrected) %p %ls\n", hr, GetErrorStr(hr).c_str());
+            return false;
+        }
 
         struct ColorCorrection {
             float renderWidth;
@@ -463,21 +571,45 @@ bool FrameRender::Startup() {
             (float)Settings_Instance()->m_renderWidth, (float)Settings_Instance()->m_renderHeight,
             Settings_Instance()->m_brightness,         Settings_Instance()->m_contrast + 1.f,
             Settings_Instance()->m_saturation + 1.f,   Settings_Instance()->m_gamma,
-            Settings_Instance()->m_sharpening
+            Settings_Instance()->m_sharpening,         0.0f
         };
-        ComPtr<ID3D11Buffer> colorCorrectionBuffer
-            = CreateBuffer(m_pD3DRender->GetDevice(), colorCorrectionStruct);
-
-        m_colorCorrectionPipeline = std::make_unique<RenderPipeline>(m_pD3DRender->GetDevice());
-        m_colorCorrectionPipeline->Initialize(
-            { m_pStagingTexture.Get() },
-            m_quadVertexShader.Get(),
-            colorCorrectionShaderCSO,
-            colorCorrectedTexture.Get(),
-            colorCorrectionBuffer.Get()
+        ComPtr<ID3D11Buffer> colorCorrectionBuffer;
+        colorCorrectionBuffer.Attach(CreateBuffer(m_pD3DRender->GetDevice(), colorCorrectionStruct)
         );
 
-        m_pStagingTexture = colorCorrectedTexture;
+        m_colorCorrectionPipeline = std::make_unique<RenderPipeline>(m_pD3DRender->GetDevice());
+
+        ComPtr<ID3D11PixelShader> colorCorrectionPS;
+        if (COLOR_CORRECTION_HLSL_PTR && COLOR_CORRECTION_HLSL_LEN > 0
+            && CompilePixelShaderFromSource(
+                m_pD3DRender->GetDevice(),
+                COLOR_CORRECTION_HLSL_PTR,
+                COLOR_CORRECTION_HLSL_LEN,
+                "ColorCorrectionPixelShader.hlsl",
+                "main",
+                colorCorrectionPS
+            )) {
+            m_colorCorrectionPipeline->Initialize(
+                { m_pStagingTexture.Get() },
+                m_quadVertexShader.Get(),
+                colorCorrectionPS.Get(),
+                m_colorCorrectedTexture.Get(),
+                colorCorrectionBuffer.Get()
+            );
+        } else {
+            std::vector<uint8_t> colorCorrectionShaderCSO(
+                COLOR_CORRECTION_CSO_PTR, COLOR_CORRECTION_CSO_PTR + COLOR_CORRECTION_CSO_LEN
+            );
+            m_colorCorrectionPipeline->Initialize(
+                { m_pStagingTexture.Get() },
+                m_quadVertexShader.Get(),
+                colorCorrectionShaderCSO,
+                m_colorCorrectedTexture.Get(),
+                colorCorrectionBuffer.Get()
+            );
+        }
+
+        m_pStagingTexture = m_colorCorrectedTexture;
     }
 
     enableFFE = Settings_Instance()->m_enableFoveatedEncoding;
@@ -485,35 +617,97 @@ bool FrameRender::Startup() {
         m_ffr = std::make_unique<FFR>(m_pD3DRender->GetDevice());
         m_ffr->Initialize(m_pStagingTexture.Get());
 
+        hr = m_pD3DRender->GetDevice()->CreateShaderResourceView(
+            m_ffr->GetOutputTexture(), NULL, &m_ffrOutputSRV
+        );
+        if (FAILED(hr)) {
+            Error("CreateShaderResourceView(ffrOutput) %p %ls\n", hr, GetErrorStr(hr).c_str());
+            return false;
+        }
+
         m_pStagingTexture = m_ffr->GetOutputTexture();
     }
 
-    Debug("Staging Texture created\n");
+    m_initialized = true;
+    Debug("Staging Texture ring created\n");
 
     return true;
 }
 
+void FrameRender::ClearExternalYuvViewCache() {
+    m_externalYuvUavs.clear();
+    m_externalYuvRtvs.clear();
+}
+
 bool FrameRender::EnableYuvOutput() {
-    if (m_yuvPipeline) {
+    if (m_yuvOutputEnabled) {
         return true;
     }
-    if (!m_pStagingTexture || !m_quadVertexShader) {
+    if (!m_initialized || !m_pStagingTexture || !m_quadVertexShader) {
         Error("EnableYuvOutput called before FrameRender::Startup completed.\n");
         return false;
     }
 
+    CD3DRender::ScopedContextLock contextLock(m_pD3DRender.get());
+
     uint32_t texWidth, texHeight;
     GetEncodingResolution(&texWidth, &texHeight);
 
-    ComPtr<ID3D11Texture2D> yuvTexture = CreateTexture(
-        m_pD3DRender->GetDevice(),
-        texWidth,
-        texHeight,
-        Settings_Instance()->m_use10bitEncoder ? DXGI_FORMAT_P010 : DXGI_FORMAT_NV12
-    );
+    m_yuvFormat = Settings_Instance()->m_use10bitEncoder ? DXGI_FORMAT_P010 : DXGI_FORMAT_NV12;
+    const DXGI_FORMAT yPlaneFormat
+        = (m_yuvFormat == DXGI_FORMAT_NV12) ? DXGI_FORMAT_R8_UNORM : DXGI_FORMAT_R16_UNORM;
+    const DXGI_FORMAT uvPlaneFormat
+        = (m_yuvFormat == DXGI_FORMAT_NV12) ? DXGI_FORMAT_R8G8_UNORM : DXGI_FORMAT_R16G16_UNORM;
+
+    // Try allocating the cached intermediate YUV texture with UAV + RTV + SRV bind flags so the
+    // fused compute shader can write directly into it (and fall back to RTV-only if unsupported).
+    D3D11_TEXTURE2D_DESC yuvDesc = {};
+    yuvDesc.Width = texWidth;
+    yuvDesc.Height = texHeight;
+    yuvDesc.MipLevels = 1;
+    yuvDesc.ArraySize = 1;
+    yuvDesc.Format = m_yuvFormat;
+    yuvDesc.SampleDesc.Count = 1;
+    yuvDesc.SampleDesc.Quality = 0;
+    yuvDesc.Usage = D3D11_USAGE_DEFAULT;
+    yuvDesc.BindFlags
+        = D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_UNORDERED_ACCESS;
+
+    HRESULT hr = m_pD3DRender->GetDevice()->CreateTexture2D(&yuvDesc, nullptr, &m_yuvTexture);
+    if (FAILED(hr)) {
+        yuvDesc.BindFlags = D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE;
+        hr = m_pD3DRender->GetDevice()->CreateTexture2D(&yuvDesc, nullptr, &m_yuvTexture);
+        if (FAILED(hr)) {
+            Error("Failed to create YUV output texture %p %ls\n", hr, GetErrorStr(hr).c_str());
+            return false;
+        }
+        m_yuvTextureHasUav = false;
+    } else {
+        D3D11_UNORDERED_ACCESS_VIEW_DESC uavDescY = {};
+        uavDescY.Format = yPlaneFormat;
+        uavDescY.ViewDimension = D3D11_UAV_DIMENSION_TEXTURE2D;
+        uavDescY.Texture2D.MipSlice = 0;
+
+        D3D11_UNORDERED_ACCESS_VIEW_DESC uavDescUV = {};
+        uavDescUV.Format = uvPlaneFormat;
+        uavDescUV.ViewDimension = D3D11_UAV_DIMENSION_TEXTURE2D;
+        uavDescUV.Texture2D.MipSlice = 0;
+
+        HRESULT hrY = m_pD3DRender->GetDevice()->CreateUnorderedAccessView(
+            m_yuvTexture.Get(), &uavDescY, &m_yuvUavY
+        );
+        HRESULT hrUV = m_pD3DRender->GetDevice()->CreateUnorderedAccessView(
+            m_yuvTexture.Get(), &uavDescUV, &m_yuvUavUV
+        );
+        m_yuvTextureHasUav = SUCCEEDED(hrY) && SUCCEEDED(hrUV);
+        if (!m_yuvTextureHasUav) {
+            m_yuvUavY.Reset();
+            m_yuvUavUV.Reset();
+        }
+    }
 
     D3D11_TEXTURE2D_DESC inputDesc = {};
-    m_pStagingTexture->GetDesc(&inputDesc);
+    m_compositionTextures[0]->GetDesc(&inputDesc);
     float applySrgbOetf = (inputDesc.Format == DXGI_FORMAT_R8G8B8A8_UNORM_SRGB) ? 1.0f : 0.0f;
 
     struct YUVParams {
@@ -582,12 +776,80 @@ bool FrameRender::EnableYuvOutput() {
         paramStruct = use10bit ? paramStruct_bt709_10bit_full : paramStruct_bt709_8bit_full;
     }
 
+    // Populate fused compute shader parameters (exact parity with ColorCorrection, FFR, and YUV)
+    m_fusedParams = {};
+    std::memcpy(m_fusedParams.offset, paramStruct.offset, sizeof(m_fusedParams.offset));
+    std::memcpy(m_fusedParams.yCoeff, paramStruct.yCoeff, sizeof(m_fusedParams.yCoeff));
+    std::memcpy(m_fusedParams.uCoeff, paramStruct.uCoeff, sizeof(m_fusedParams.uCoeff));
+    std::memcpy(m_fusedParams.vCoeff, paramStruct.vCoeff, sizeof(m_fusedParams.vCoeff));
+    m_fusedParams.renderWidth = Settings_Instance()->m_renderWidth;
+    m_fusedParams.renderHeight = Settings_Instance()->m_renderHeight;
+    m_fusedParams.encodedWidth = texWidth;
+    m_fusedParams.encodedHeight = texHeight;
+    m_fusedParams.enableColorCorrection = enableColorCorrection ? 1u : 0u;
+    m_fusedParams.enableFoveatedEncoding = enableFFE ? 1u : 0u;
+    m_fusedParams.applySrgbOetf = applySrgbOetf;
+    m_fusedParams.sharpening = Settings_Instance()->m_sharpening;
+    m_fusedParams.brightness = Settings_Instance()->m_brightness;
+    m_fusedParams.contrast = Settings_Instance()->m_contrast + 1.0f;
+    m_fusedParams.saturation = Settings_Instance()->m_saturation + 1.0f;
+    m_fusedParams.gamma = Settings_Instance()->m_gamma;
+
+    auto fovVars = FFR::CalculateFoveationVars();
+    m_fusedParams.eyeWidthRatio = fovVars.eyeWidthRatio;
+    m_fusedParams.eyeHeightRatio = fovVars.eyeHeightRatio;
+    m_fusedParams.centerSizeX = fovVars.centerSizeX;
+    m_fusedParams.centerSizeY = fovVars.centerSizeY;
+    m_fusedParams.centerShiftLeftX = fovVars.centerShiftLeftX;
+    m_fusedParams.centerShiftLeftY = fovVars.centerShiftLeftY;
+    m_fusedParams.centerShiftRightX = fovVars.centerShiftRightX;
+    m_fusedParams.centerShiftRightY = fovVars.centerShiftRightY;
+    m_fusedParams.edgeRatioX = fovVars.edgeRatioX;
+    m_fusedParams.edgeRatioY = fovVars.edgeRatioY;
+
+    if (FUSED_POSTPROCESS_YUV_HLSL_PTR && FUSED_POSTPROCESS_YUV_HLSL_LEN > 0) {
+        if (CompileComputeShaderFromSource(
+                m_pD3DRender->GetDevice(),
+                FUSED_POSTPROCESS_YUV_HLSL_PTR,
+                FUSED_POSTPROCESS_YUV_HLSL_LEN,
+                "FusedPostProcessYuv.hlsl",
+                "main",
+                m_fusedYuvComputeShader
+            )) {
+            m_fusedParamsBuffer.Attach(
+                CreateBuffer(m_pD3DRender->GetDevice(), m_fusedParams, D3D11_USAGE_DEFAULT)
+            );
+
+            D3D11_SAMPLER_DESC fusedSampDesc = {};
+            fusedSampDesc.Filter = D3D11_FILTER_MIN_MAG_LINEAR_MIP_POINT;
+            fusedSampDesc.AddressU = D3D11_TEXTURE_ADDRESS_CLAMP;
+            fusedSampDesc.AddressV = D3D11_TEXTURE_ADDRESS_CLAMP;
+            fusedSampDesc.AddressW = D3D11_TEXTURE_ADDRESS_CLAMP;
+            fusedSampDesc.MaxAnisotropy = 1;
+            fusedSampDesc.ComparisonFunc = D3D11_COMPARISON_NEVER;
+            fusedSampDesc.MinLOD = 0;
+            fusedSampDesc.MaxLOD = D3D11_FLOAT32_MAX;
+            hr = m_pD3DRender->GetDevice()->CreateSamplerState(
+                &fusedSampDesc, &m_fusedSamplerLinear
+            );
+            if (FAILED(hr)) {
+                Warn(
+                    "Failed to create fused compute sampler %p %ls; falling back to RTV YUV\n",
+                    hr,
+                    GetErrorStr(hr).c_str()
+                );
+                m_fusedYuvComputeShader.Reset();
+            }
+        }
+    }
+
     ComPtr<ID3D11PixelShader> pixelShaderY;
     ComPtr<ID3D11PixelShader> pixelShaderUV;
     if (!CompilePixelShaderFromSource(
             m_pD3DRender->GetDevice(),
             RGBTOYUV420_HLSL_PTR,
             RGBTOYUV420_HLSL_LEN,
+            "rgbtoyuv420.hlsl",
             "mainY",
             pixelShaderY
         )
@@ -595,13 +857,15 @@ bool FrameRender::EnableYuvOutput() {
             m_pD3DRender->GetDevice(),
             RGBTOYUV420_HLSL_PTR,
             RGBTOYUV420_HLSL_LEN,
+            "rgbtoyuv420.hlsl",
             "mainUV",
             pixelShaderUV
         )) {
         return false;
     }
 
-    ComPtr<ID3D11Buffer> paramBuffer = CreateBuffer(m_pD3DRender->GetDevice(), paramStruct);
+    ComPtr<ID3D11Buffer> paramBuffer;
+    paramBuffer.Attach(CreateBuffer(m_pD3DRender->GetDevice(), paramStruct));
 
     m_yuvPipeline = std::make_unique<RenderPipelineYUV>(m_pD3DRender->GetDevice());
     m_yuvPipeline->Initialize(
@@ -609,13 +873,19 @@ bool FrameRender::EnableYuvOutput() {
         m_quadVertexShader.Get(),
         pixelShaderY.Get(),
         pixelShaderUV.Get(),
-        yuvTexture.Get(),
+        m_yuvTexture.Get(),
         paramBuffer.Get()
     );
 
-    m_pStagingTexture = yuvTexture;
+    m_pStagingTexture = m_yuvTexture;
+    m_yuvOutputEnabled = true;
 
-    Debug("YUV output pipeline created\n");
+    Info(
+        "YUV output pipeline created (fusedCompute=%s, cachedYuvUav=%s, format=%s)\n",
+        m_fusedYuvComputeShader ? "enabled" : "disabled",
+        m_yuvTextureHasUav ? "yes" : "no",
+        m_yuvFormat == DXGI_FORMAT_P010 ? "P010" : "NV12"
+    );
 
     return true;
 }
@@ -632,25 +902,27 @@ void FrameRender::SetViewParams(
     m_eyeToHead[1] = eyeToHeadRight;
 }
 
-bool FrameRender::RenderFrame(
+bool FrameRender::ComposeFrame(
+    uint32_t slotIndex,
     ID3D11Texture2D* pTexture[][2],
+    ID3D11ShaderResourceView* pSrvs[][2],
     vr::VRTextureBounds_t bounds[][2],
     vr::HmdMatrix34_t poses[],
     int layerCount,
     bool recentering,
-    uint64_t targetTimestampNs,
     const std::string& message,
     const std::string& debugText
 ) {
-    // Set render target
-    m_pD3DRender->GetContext()->OMSetRenderTargets(1, m_pRenderTargetView.GetAddressOf(), NULL);
+    if (!m_initialized || slotIndex >= RING_SIZE) {
+        return false;
+    }
 
-    m_pD3DRender->GetContext()->OMSetDepthStencilState(m_depthStencilState.Get(), 0);
+    CD3DRender::ScopedContextLock contextLock(m_pD3DRender.get());
+    ID3D11DeviceContext* context = m_pD3DRender->GetContext();
 
-    // Clear the back buffer
-    m_pD3DRender->GetContext()->ClearRenderTargetView(
-        m_pRenderTargetView.Get(), DirectX::Colors::MidnightBlue
-    );
+    // Set render target for the active ring slot
+    context->OMSetRenderTargets(1, m_compositionRTVs[slotIndex].GetAddressOf(), NULL);
+    context->OMSetDepthStencilState(m_depthStencilState.Get(), 0);
 
     // Overlay recentering texture on top of all layers.
     int recenterLayer = -1;
@@ -682,24 +954,82 @@ bool FrameRender::RenderFrame(
         = DirectX::XMMatrixInverse(nullptr, HmdMatrix_AsDxMatPosOnly(m_eyeToHead[0]));
     DirectX::XMMATRIX hmdToEyeMatR
         = DirectX::XMMatrixInverse(nullptr, HmdMatrix_AsDxMatPosOnly(m_eyeToHead[1]));
-    DirectX::XMMATRIX hmdPoseForTargetTs
-        = HmdMatrix_AsDxMatOrientOnly(poses[0]); // Set to HmdMatrix_AsDxMat to debug the rendering
-
-    // I think the negative Y basis is a handedness thing?
     DirectX::XMMATRIX identityMat = DirectX::XMLoadFloat4x4(&_identityMat);
+    DirectX::XMMATRIX hmdPoseForTargetTs = (layerCount > 0 && recenterLayer != 0)
+        ? HmdMatrix_AsDxMatOrientOnly(poses[0])
+        : identityMat;
+
+    bool needsClear = true;
+
+    const auto depth = 700.0f;
+    const auto m = 1.0f;
+    const DirectX::XMVECTORF32 vertsL_VF32[4]
+        = { { { { -1.0f * -m_viewProj[0].vTopLeft.v[0] * depth * m,
+                  1.0f * -m_viewProj[0].vTopLeft.v[1] * depth * m,
+                  -depth,
+                  1.0f } } },
+            { { { 1.0f * m_viewProj[0].vBottomRight.v[0] * depth * m,
+                  -1.0f * m_viewProj[0].vBottomRight.v[1] * depth * m,
+                  -depth,
+                  1.0f } } },
+            { { { 1.0f * m_viewProj[0].vBottomRight.v[0] * depth * m,
+                  1.0f * -m_viewProj[0].vTopLeft.v[1] * depth * m,
+                  -depth,
+                  1.0f } } },
+            { { { -1.0f * -m_viewProj[0].vTopLeft.v[0] * depth * m,
+                  -1.0f * m_viewProj[0].vBottomRight.v[1] * depth * m,
+                  -depth,
+                  1.0f } } } };
+
+    const DirectX::XMVECTORF32 vertsR_VF32[4]
+        = { { { { -1.0f * -m_viewProj[1].vTopLeft.v[0] * depth * m,
+                  1.0f * -m_viewProj[1].vTopLeft.v[1] * depth * m,
+                  -depth,
+                  1.0f } } },
+            { { { 1.0f * m_viewProj[1].vBottomRight.v[0] * depth * m,
+                  -1.0f * m_viewProj[1].vBottomRight.v[1] * depth * m,
+                  -depth,
+                  1.0f } } },
+            { { { 1.0f * m_viewProj[1].vBottomRight.v[0] * depth * m,
+                  1.0f * -m_viewProj[1].vTopLeft.v[1] * depth * m,
+                  -depth,
+                  1.0f } } },
+            { { { -1.0f * -m_viewProj[1].vTopLeft.v[0] * depth * m,
+                  -1.0f * m_viewProj[1].vBottomRight.v[1] * depth * m,
+                  -depth,
+                  1.0f } } } };
+
+    // Bind static composition pipeline state once per frame instead of per layer
+    context->IASetInputLayout(m_pVertexLayout.Get());
+    UINT stride = sizeof(SimpleVertex);
+    UINT offset = 0;
+    context->IASetVertexBuffers(0, 1, m_pVertexBuffer.GetAddressOf(), &stride, &offset);
+    context->IASetIndexBuffer(m_pIndexBuffer.Get(), DXGI_FORMAT_R16_UINT, 0);
+    context->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+    context->PSSetConstantBuffers(0, 1, m_pFrameRenderCBuffer.GetAddressOf());
+    context->VSSetShader(m_pVertexShader.Get(), nullptr, 0);
+    context->PSSetShader(m_pPixelShader.Get(), nullptr, 0);
+    context->PSSetSamplers(0, 1, m_pSamplerLinear.GetAddressOf());
 
     for (int i = 0; i < layerCount; i++) {
         ID3D11Texture2D* textures[2];
+        ID3D11ShaderResourceView* cachedSrvs[2] = { nullptr, nullptr };
         vr::VRTextureBounds_t bound[2];
 
         if (i == recenterLayer) {
             textures[0] = (ID3D11Texture2D*)m_recenterTexture.Get();
             textures[1] = (ID3D11Texture2D*)m_recenterTexture.Get();
+            cachedSrvs[0] = m_recenterResourceView.Get();
+            cachedSrvs[1] = m_recenterResourceView.Get();
             bound[0].uMin = bound[0].vMin = bound[1].uMin = bound[1].vMin = 0.0f;
             bound[0].uMax = bound[0].vMax = bound[1].uMax = bound[1].vMax = 1.0f;
         } else {
             textures[0] = pTexture[i][0];
             textures[1] = pTexture[i][1];
+            if (pSrvs != nullptr) {
+                cachedSrvs[0] = pSrvs[i][0];
+                cachedSrvs[1] = pSrvs[i][1];
+            }
             bound[0] = bounds[i][0];
             bound[1] = bounds[i][1];
         }
@@ -717,61 +1047,39 @@ bool FrameRender::RenderFrame(
         D3D11_TEXTURE2D_DESC srcDesc;
         textures[0]->GetDesc(&srcDesc);
 
-        D3D11_SHADER_RESOURCE_VIEW_DESC SRVDesc = {};
-        SRVDesc.Format = srcDesc.Format;
-        SRVDesc.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2D;
-        SRVDesc.Texture2D.MostDetailedMip = 0;
-        SRVDesc.Texture2D.MipLevels = 1;
+        ComPtr<ID3D11ShaderResourceView> fallbackSrv[2];
+        ID3D11ShaderResourceView* shaderResourceView[2] = { cachedSrvs[0], cachedSrvs[1] };
 
-        ComPtr<ID3D11ShaderResourceView> pShaderResourceView[2];
+        if (shaderResourceView[0] == nullptr || shaderResourceView[1] == nullptr) {
+            D3D11_SHADER_RESOURCE_VIEW_DESC SRVDesc = {};
+            SRVDesc.Format = srcDesc.Format;
+            SRVDesc.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2D;
+            SRVDesc.Texture2D.MostDetailedMip = 0;
+            SRVDesc.Texture2D.MipLevels = 1;
 
-        HRESULT hr = m_pD3DRender->GetDevice()->CreateShaderResourceView(
-            textures[0], &SRVDesc, pShaderResourceView[0].ReleaseAndGetAddressOf()
-        );
-        if (FAILED(hr)) {
-            Error("CreateShaderResourceView %p %ls\n", hr, GetErrorStr(hr).c_str());
-            return false;
-        }
-        hr = m_pD3DRender->GetDevice()->CreateShaderResourceView(
-            textures[1], &SRVDesc, pShaderResourceView[1].ReleaseAndGetAddressOf()
-        );
-        if (FAILED(hr)) {
-            Error("CreateShaderResourceView %p %ls\n", hr, GetErrorStr(hr).c_str());
-            return false;
-        }
-
-        if (i == 0) {
-            m_pD3DRender->GetContext()->OMSetBlendState(m_pBlendStateFirst.Get(), NULL, 0xffffffff);
-        } else {
-            m_pD3DRender->GetContext()->OMSetBlendState(m_pBlendState.Get(), NULL, 0xffffffff);
-        }
-
-        uint32_t inputColorAdjust = 0;
-        if (Settings_Instance()->m_enableHdr) {
-            if (SRVDesc.Format == DXGI_FORMAT_R8G8B8A8_UNORM_SRGB
-                || SRVDesc.Format == DXGI_FORMAT_B8G8R8A8_UNORM_SRGB
-                || SRVDesc.Format == DXGI_FORMAT_B8G8R8X8_UNORM_SRGB) {
-                inputColorAdjust = 1; // do sRGB manually
-            }
-            if (Settings_Instance()->m_forceHdrSrgbCorrection) {
-                inputColorAdjust = 1;
-            }
-            if (Settings_Instance()->m_clampHdrExtendedRange) {
-                inputColorAdjust |= 0x10; // Clamp values to 0.0 to 1.0
-            }
-        } else {
-            if (SRVDesc.Format != DXGI_FORMAT_R8G8B8A8_UNORM_SRGB
-                && SRVDesc.Format != DXGI_FORMAT_B8G8R8A8_UNORM_SRGB
-                && SRVDesc.Format != DXGI_FORMAT_B8G8R8X8_UNORM_SRGB) {
-                inputColorAdjust = 2; // undo sRGB?
-
-                if (Settings_Instance()->m_forceHdrSrgbCorrection) {
-                    inputColorAdjust = 0;
+            if (shaderResourceView[0] == nullptr) {
+                HRESULT hr = m_pD3DRender->GetDevice()->CreateShaderResourceView(
+                    textures[0], &SRVDesc, fallbackSrv[0].ReleaseAndGetAddressOf()
+                );
+                if (FAILED(hr)) {
+                    Error("CreateShaderResourceView %p %ls\n", hr, GetErrorStr(hr).c_str());
+                    ID3D11RenderTargetView* nullRtv = nullptr;
+                    context->OMSetRenderTargets(1, &nullRtv, nullptr);
+                    return false;
                 }
+                shaderResourceView[0] = fallbackSrv[0].Get();
             }
-
-            if (Settings_Instance()->m_clampHdrExtendedRange) {
-                inputColorAdjust |= 0x10; // Clamp values to 0.0 to 1.0
+            if (shaderResourceView[1] == nullptr) {
+                HRESULT hr = m_pD3DRender->GetDevice()->CreateShaderResourceView(
+                    textures[1], &SRVDesc, fallbackSrv[1].ReleaseAndGetAddressOf()
+                );
+                if (FAILED(hr)) {
+                    Error("CreateShaderResourceView %p %ls\n", hr, GetErrorStr(hr).c_str());
+                    ID3D11RenderTargetView* nullRtv = nullptr;
+                    context->OMSetRenderTargets(1, &nullRtv, nullptr);
+                    return false;
+                }
+                shaderResourceView[1] = fallbackSrv[1].Get();
             }
         }
 
@@ -783,8 +1091,6 @@ bool FrameRender::RenderFrame(
             = (i == recenterLayer) ? identityMat : HmdMatrix_AsDxMatOrientOnly(poses[i]);
         DirectX::XMMATRIX framePoseInv = DirectX::XMMatrixInverse(nullptr, framePose);
 
-        // framePose is the position of the layer in space, ie an identity matrix
-        // would place the quad perpendicular in the floor at 0,0,0
         DirectX::XMMATRIX viewMatDiff
             = DirectX::XMMatrixInverse(nullptr, hmdPoseForTargetTs * framePoseInv);
 
@@ -796,57 +1102,64 @@ bool FrameRender::RenderFrame(
             transformMatR = identityMat;
         }
 
-        const auto depth = 700.0f;
-        const auto m = 1.0f;
         DirectX::XMFLOAT4 vertsL[4];
         DirectX::XMFLOAT4 vertsR[4];
 
-        DirectX::XMVECTORF32 vertsL_VF32[4]
-            = { { { { -1.0f * -m_viewProj[0].vTopLeft.v[0] * depth * m,
-                      1.0f * -m_viewProj[0].vTopLeft.v[1] * depth * m,
-                      -depth,
-                      1.0f } } },
-                { { { 1.0f * m_viewProj[0].vBottomRight.v[0] * depth * m,
-                      -1.0f * m_viewProj[0].vBottomRight.v[1] * depth * m,
-                      -depth,
-                      1.0f } } },
-                { { { 1.0f * m_viewProj[0].vBottomRight.v[0] * depth * m,
-                      1.0f * -m_viewProj[0].vTopLeft.v[1] * depth * m,
-                      -depth,
-                      1.0f } } },
-                { { { -1.0f * -m_viewProj[0].vTopLeft.v[0] * depth * m,
-                      -1.0f * m_viewProj[0].vBottomRight.v[1] * depth * m,
-                      -depth,
-                      1.0f } } } };
-
-        for (int i = 0; i < 4; i++) {
+        for (int v = 0; v < 4; v++) {
             DirectX::XMStoreFloat4(
-                &vertsL[i], DirectX::XMVector3Transform(vertsL_VF32[i], transformMatL)
+                &vertsL[v], DirectX::XMVector3Transform(vertsL_VF32[v], transformMatL)
+            );
+            DirectX::XMStoreFloat4(
+                &vertsR[v], DirectX::XMVector3Transform(vertsR_VF32[v], transformMatR)
             );
         }
 
-        DirectX::XMVECTORF32 vertsR_VF32[4]
-            = { { { { -1.0f * -m_viewProj[1].vTopLeft.v[0] * depth * m,
-                      1.0f * -m_viewProj[1].vTopLeft.v[1] * depth * m,
-                      -depth,
-                      1.0f } } },
-                { { { 1.0f * m_viewProj[1].vBottomRight.v[0] * depth * m,
-                      -1.0f * m_viewProj[1].vBottomRight.v[1] * depth * m,
-                      -depth,
-                      1.0f } } },
-                { { { 1.0f * m_viewProj[1].vBottomRight.v[0] * depth * m,
-                      1.0f * -m_viewProj[1].vTopLeft.v[1] * depth * m,
-                      -depth,
-                      1.0f } } },
-                { { { -1.0f * -m_viewProj[1].vTopLeft.v[0] * depth * m,
-                      -1.0f * m_viewProj[1].vBottomRight.v[1] * depth * m,
-                      -depth,
-                      1.0f } } } };
+        // Skip ClearRenderTargetView when opaque layer 0 covers both eye viewports completely.
+        if (needsClear) {
+            bool layer0FullCoverage = (i == 0)
+                && QuadCoversEyeViewport(vertsL, m_viewportL.Width, m_viewportL.Height)
+                && QuadCoversEyeViewport(vertsR, m_viewportR.Width, m_viewportR.Height);
+            if (!layer0FullCoverage) {
+                context->ClearRenderTargetView(
+                    m_compositionRTVs[slotIndex].Get(), DirectX::Colors::MidnightBlue
+                );
+            }
+            needsClear = false;
+        }
 
-        for (int i = 0; i < 4; i++) {
-            DirectX::XMStoreFloat4(
-                &vertsR[i], DirectX::XMVector3Transform(vertsR_VF32[i], transformMatR)
-            );
+        if (i == 0) {
+            context->OMSetBlendState(m_pBlendStateFirst.Get(), NULL, 0xffffffff);
+        } else {
+            context->OMSetBlendState(m_pBlendState.Get(), NULL, 0xffffffff);
+        }
+
+        uint32_t inputColorAdjust = 0;
+        if (Settings_Instance()->m_enableHdr) {
+            if (srcDesc.Format == DXGI_FORMAT_R8G8B8A8_UNORM_SRGB
+                || srcDesc.Format == DXGI_FORMAT_B8G8R8A8_UNORM_SRGB
+                || srcDesc.Format == DXGI_FORMAT_B8G8R8X8_UNORM_SRGB) {
+                inputColorAdjust = 1; // do sRGB manually
+            }
+            if (Settings_Instance()->m_forceHdrSrgbCorrection) {
+                inputColorAdjust = 1;
+            }
+            if (Settings_Instance()->m_clampHdrExtendedRange) {
+                inputColorAdjust |= 0x10; // Clamp values to 0.0 to 1.0
+            }
+        } else {
+            if (srcDesc.Format != DXGI_FORMAT_R8G8B8A8_UNORM_SRGB
+                && srcDesc.Format != DXGI_FORMAT_B8G8R8A8_UNORM_SRGB
+                && srcDesc.Format != DXGI_FORMAT_B8G8R8X8_UNORM_SRGB) {
+                inputColorAdjust = 2; // undo sRGB?
+
+                if (Settings_Instance()->m_forceHdrSrgbCorrection) {
+                    inputColorAdjust = 0;
+                }
+            }
+
+            if (Settings_Instance()->m_clampHdrExtendedRange) {
+                inputColorAdjust |= 0x10; // Clamp values to 0.0 to 1.0
+            }
         }
 
         // We discard the z value because we never want any clipping,
@@ -881,85 +1194,319 @@ bool FrameRender::RenderFrame(
         };
 
         D3D11_MAPPED_SUBRESOURCE mapped = { 0 };
-        hr = m_pD3DRender->GetContext()->Map(
-            m_pVertexBuffer.Get(), 0, D3D11_MAP_WRITE_DISCARD, 0, &mapped
-        );
+        HRESULT hr = context->Map(m_pVertexBuffer.Get(), 0, D3D11_MAP_WRITE_DISCARD, 0, &mapped);
         if (FAILED(hr)) {
             Error("Map %p %ls\n", hr, GetErrorStr(hr).c_str());
+            ID3D11RenderTargetView* nullRtv = nullptr;
+            context->OMSetRenderTargets(1, &nullRtv, nullptr);
             return false;
         }
         memcpy(mapped.pData, vertices, sizeof(vertices));
+        context->Unmap(m_pVertexBuffer.Get(), 0);
 
-        m_pD3DRender->GetContext()->Unmap(m_pVertexBuffer.Get(), 0);
-
-        // Set the input layout
-        m_pD3DRender->GetContext()->IASetInputLayout(m_pVertexLayout.Get());
-
-        //
-        // Set buffers
-        //
-
-        UINT stride = sizeof(SimpleVertex);
-        UINT offset = 0;
-        m_pD3DRender->GetContext()->IASetVertexBuffers(
-            0, 1, m_pVertexBuffer.GetAddressOf(), &stride, &offset
-        );
-
-        m_pD3DRender->GetContext()->IASetIndexBuffer(m_pIndexBuffer.Get(), DXGI_FORMAT_R16_UINT, 0);
-        m_pD3DRender->GetContext()->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
-        m_pD3DRender->GetContext()->PSSetConstantBuffers(
-            0, 1, m_pFrameRenderCBuffer.GetAddressOf()
-        );
-
-        //
-        // Set shaders
-        //
-
-        m_pD3DRender->GetContext()->VSSetShader(m_pVertexShader.Get(), nullptr, 0);
-        m_pD3DRender->GetContext()->PSSetShader(m_pPixelShader.Get(), nullptr, 0);
-
-        ID3D11ShaderResourceView* shaderResourceView[2]
-            = { pShaderResourceView[0].Get(), pShaderResourceView[1].Get() };
-        m_pD3DRender->GetContext()->PSSetShaderResources(0, 2, shaderResourceView);
-
-        m_pD3DRender->GetContext()->PSSetSamplers(0, 1, m_pSamplerLinear.GetAddressOf());
-
-        //
-        // Draw
-        //
+        context->PSSetShaderResources(0, 2, shaderResourceView);
 
         // Left eye
-        m_pD3DRender->GetContext()->RSSetViewports(1, &m_viewportL);
-        m_pD3DRender->GetContext()->RSSetScissorRects(1, &m_scissorL);
-        m_pD3DRender->GetContext()->DrawIndexed(VERTEX_INDEX_COUNT / 2, 0, 0);
+        context->RSSetViewports(1, &m_viewportL);
+        context->RSSetScissorRects(1, &m_scissorL);
+        context->DrawIndexed(VERTEX_INDEX_COUNT / 2, 0, 0);
 
         // Right eye
-        m_pD3DRender->GetContext()->RSSetViewports(1, &m_viewportR);
-        m_pD3DRender->GetContext()->RSSetScissorRects(1, &m_scissorR);
-        m_pD3DRender->GetContext()->DrawIndexed(
-            VERTEX_INDEX_COUNT / 2, (VERTEX_INDEX_COUNT / 2), 0
+        context->RSSetViewports(1, &m_viewportR);
+        context->RSSetScissorRects(1, &m_scissorR);
+        context->DrawIndexed(VERTEX_INDEX_COUNT / 2, (VERTEX_INDEX_COUNT / 2), 0);
+    }
+
+    if (needsClear) {
+        context->ClearRenderTargetView(
+            m_compositionRTVs[slotIndex].Get(), DirectX::Colors::MidnightBlue
         );
     }
 
-    // Restore full viewport/scissor rect for the rest
-    m_pD3DRender->GetContext()->RSSetViewports(1, &m_viewport);
-    m_pD3DRender->GetContext()->RSSetScissorRects(1, &m_scissor);
-
-    if (enableColorCorrection) {
-        m_colorCorrectionPipeline->Render();
-    }
-
-    if (enableFFE) {
-        m_ffr->Render(targetTimestampNs);
-    }
-
-    if (m_yuvPipeline) {
-        m_yuvPipeline->Render();
-    }
-
-    m_pD3DRender->GetContext()->Flush();
+    // Restore full viewport/scissor rect and unbind SRVs + RTV to prevent hazards on post-process
+    context->RSSetViewports(1, &m_viewport);
+    context->RSSetScissorRects(1, &m_scissor);
+    ID3D11ShaderResourceView* nullSrvs[2] = { nullptr, nullptr };
+    context->PSSetShaderResources(0, 2, nullSrvs);
+    ID3D11RenderTargetView* nullRtv = nullptr;
+    context->OMSetRenderTargets(1, &nullRtv, nullptr);
 
     return true;
+}
+
+ID3D11ShaderResourceView*
+FrameRender::RenderRgbaPostProcess(uint32_t slotIndex, uint64_t targetTimestampNs) {
+    ID3D11ShaderResourceView* currentSrv = m_compositionSRVs[slotIndex].Get();
+
+    if (enableColorCorrection && m_colorCorrectionPipeline) {
+        m_colorCorrectionPipeline->Render(nullptr, currentSrv);
+        currentSrv = m_colorCorrectedSRV.Get();
+    }
+
+    if (enableFFE && m_ffr) {
+        m_ffr->Render(targetTimestampNs, currentSrv);
+        currentSrv = m_ffrOutputSRV.Get();
+    }
+
+    return currentSrv;
+}
+
+bool FrameRender::DispatchFusedYuvCompute(
+    ID3D11ShaderResourceView* inputSrv,
+    ID3D11UnorderedAccessView* uavY,
+    ID3D11UnorderedAccessView* uavUV,
+    uint64_t targetTimestampNs
+) {
+    if (!m_fusedYuvComputeShader || !m_fusedParamsBuffer || !m_fusedSamplerLinear || !inputSrv
+        || !uavY || !uavUV) {
+        return false;
+    }
+
+    ID3D11DeviceContext* context = m_pD3DRender->GetContext();
+
+    if (enableFFE) {
+        auto fovVars = FFR::ResolveAndReportFoveationVars(targetTimestampNs);
+        m_fusedParams.centerShiftLeftX = fovVars.centerShiftLeftX;
+        m_fusedParams.centerShiftLeftY = fovVars.centerShiftLeftY;
+        m_fusedParams.centerShiftRightX = fovVars.centerShiftRightX;
+        m_fusedParams.centerShiftRightY = fovVars.centerShiftRightY;
+        context->UpdateSubresource(m_fusedParamsBuffer.Get(), 0, nullptr, &m_fusedParams, 0, 0);
+    }
+
+    ID3D11UnorderedAccessView* uavs[2] = { uavY, uavUV };
+    context->CSSetShader(m_fusedYuvComputeShader.Get(), nullptr, 0);
+    context->CSSetConstantBuffers(0, 1, m_fusedParamsBuffer.GetAddressOf());
+    context->CSSetSamplers(0, 1, m_fusedSamplerLinear.GetAddressOf());
+    context->CSSetShaderResources(0, 1, &inputSrv);
+    context->CSSetUnorderedAccessViews(0, 2, uavs, nullptr);
+
+    const UINT groupsX = (m_fusedParams.encodedWidth + 15) / 16;
+    const UINT groupsY = (m_fusedParams.encodedHeight + 15) / 16;
+    context->Dispatch(groupsX, groupsY, 1);
+
+    // Unbind compute resources so subsequent encoder/composition passes see no hazards
+    ID3D11UnorderedAccessView* nullUavs[2] = { nullptr, nullptr };
+    ID3D11ShaderResourceView* nullSrv = nullptr;
+    context->CSSetUnorderedAccessViews(0, 2, nullUavs, nullptr);
+    context->CSSetShaderResources(0, 1, &nullSrv);
+    context->CSSetShader(nullptr, nullptr, 0);
+
+    return true;
+}
+
+bool FrameRender::GetOrCreateExternalYuvUavs(
+    ID3D11Texture2D* targetTex,
+    DXGI_FORMAT format,
+    ID3D11UnorderedAccessView** outUavY,
+    ID3D11UnorderedAccessView** outUavUV
+) {
+    auto it = m_externalYuvUavs.find(targetTex);
+    if (it != m_externalYuvUavs.end()) {
+        *outUavY = it->second.uavY.Get();
+        *outUavUV = it->second.uavUV.Get();
+        return (*outUavY != nullptr && *outUavUV != nullptr);
+    }
+
+    // Cap cache size in case an encoder pool cycles unexpected addresses
+    if (m_externalYuvUavs.size() >= 32) {
+        m_externalYuvUavs.clear();
+    }
+
+    const DXGI_FORMAT yFormat
+        = (format == DXGI_FORMAT_NV12) ? DXGI_FORMAT_R8_UNORM : DXGI_FORMAT_R16_UNORM;
+    const DXGI_FORMAT uvFormat
+        = (format == DXGI_FORMAT_NV12) ? DXGI_FORMAT_R8G8_UNORM : DXGI_FORMAT_R16G16_UNORM;
+
+    D3D11_UNORDERED_ACCESS_VIEW_DESC uavDescY = {};
+    uavDescY.Format = yFormat;
+    uavDescY.ViewDimension = D3D11_UAV_DIMENSION_TEXTURE2D;
+    uavDescY.Texture2D.MipSlice = 0;
+
+    D3D11_UNORDERED_ACCESS_VIEW_DESC uavDescUV = {};
+    uavDescUV.Format = uvFormat;
+    uavDescUV.ViewDimension = D3D11_UAV_DIMENSION_TEXTURE2D;
+    uavDescUV.Texture2D.MipSlice = 0;
+
+    ExternalYuvUavPair pair;
+    HRESULT hrY
+        = m_pD3DRender->GetDevice()->CreateUnorderedAccessView(targetTex, &uavDescY, &pair.uavY);
+    HRESULT hrUV
+        = m_pD3DRender->GetDevice()->CreateUnorderedAccessView(targetTex, &uavDescUV, &pair.uavUV);
+    if (FAILED(hrY) || FAILED(hrUV)) {
+        return false;
+    }
+
+    *outUavY = pair.uavY.Get();
+    *outUavUV = pair.uavUV.Get();
+    m_externalYuvUavs.emplace(targetTex, std::move(pair));
+    return true;
+}
+
+bool FrameRender::GetOrCreateExternalYuvRtvs(
+    ID3D11Texture2D* targetTex,
+    DXGI_FORMAT format,
+    ID3D11RenderTargetView** outRtvY,
+    ID3D11RenderTargetView** outRtvUV
+) {
+    auto it = m_externalYuvRtvs.find(targetTex);
+    if (it != m_externalYuvRtvs.end()) {
+        *outRtvY = it->second.rtvY.Get();
+        *outRtvUV = it->second.rtvUV.Get();
+        return (*outRtvY != nullptr && *outRtvUV != nullptr);
+    }
+
+    if (m_externalYuvRtvs.size() >= 32) {
+        m_externalYuvRtvs.clear();
+    }
+
+    const DXGI_FORMAT yFormat
+        = (format == DXGI_FORMAT_NV12) ? DXGI_FORMAT_R8_UNORM : DXGI_FORMAT_R16_UNORM;
+    const DXGI_FORMAT uvFormat
+        = (format == DXGI_FORMAT_NV12) ? DXGI_FORMAT_R8G8_UNORM : DXGI_FORMAT_R16G16_UNORM;
+
+    D3D11_RENDER_TARGET_VIEW_DESC rtvDescY = {};
+    rtvDescY.Format = yFormat;
+    rtvDescY.ViewDimension = D3D11_RTV_DIMENSION_TEXTURE2D;
+    rtvDescY.Texture2D.MipSlice = 0;
+
+    D3D11_RENDER_TARGET_VIEW_DESC rtvDescUV = {};
+    rtvDescUV.Format = uvFormat;
+    rtvDescUV.ViewDimension = D3D11_RTV_DIMENSION_TEXTURE2D;
+    rtvDescUV.Texture2D.MipSlice = 0;
+
+    ExternalYuvRtvPair pair;
+    HRESULT hrY
+        = m_pD3DRender->GetDevice()->CreateRenderTargetView(targetTex, &rtvDescY, &pair.rtvY);
+    HRESULT hrUV
+        = m_pD3DRender->GetDevice()->CreateRenderTargetView(targetTex, &rtvDescUV, &pair.rtvUV);
+    if (FAILED(hrY) || FAILED(hrUV)) {
+        return false;
+    }
+
+    *outRtvY = pair.rtvY.Get();
+    *outRtvUV = pair.rtvUV.Get();
+    m_externalYuvRtvs.emplace(targetTex, std::move(pair));
+    return true;
+}
+
+ID3D11Texture2D* FrameRender::PostProcessFrame(
+    uint32_t slotIndex,
+    uint64_t targetTimestampNs,
+    ID3D11Texture2D* preferredYuvTarget,
+    bool clearExternalViewCache
+) {
+    if (!m_initialized || slotIndex >= RING_SIZE) {
+        return nullptr;
+    }
+
+    CD3DRender::ScopedContextLock contextLock(m_pD3DRender.get());
+    ID3D11DeviceContext* context = m_pD3DRender->GetContext();
+
+    if (clearExternalViewCache) {
+        ClearExternalYuvViewCache();
+    }
+
+    if (m_yuvOutputEnabled) {
+        uint32_t encWidth = 0;
+        uint32_t encHeight = 0;
+        GetEncodingResolution(&encWidth, &encHeight);
+
+        if (preferredYuvTarget != nullptr) {
+            D3D11_TEXTURE2D_DESC dstDesc = {};
+            preferredYuvTarget->GetDesc(&dstDesc);
+            const bool compatibleTarget = (dstDesc.ArraySize == 1)
+                && (dstDesc.Format == m_yuvFormat) && (dstDesc.Width >= encWidth)
+                && (dstDesc.Height >= encHeight);
+
+            if (compatibleTarget) {
+                // Path 1: Direct UAV fused compute write into native encoder surface (zero copy)
+                if ((dstDesc.BindFlags & D3D11_BIND_UNORDERED_ACCESS) != 0
+                    && m_fusedYuvComputeShader) {
+                    ID3D11UnorderedAccessView* uavY = nullptr;
+                    ID3D11UnorderedAccessView* uavUV = nullptr;
+                    if (GetOrCreateExternalYuvUavs(preferredYuvTarget, m_yuvFormat, &uavY, &uavUV)
+                        && DispatchFusedYuvCompute(
+                            m_compositionSRVs[slotIndex].Get(), uavY, uavUV, targetTimestampNs
+                        )) {
+                        context->Flush();
+                        return preferredYuvTarget;
+                    }
+                }
+
+                // Path 2: Direct RTV write into native encoder surface (zero copy)
+                if ((dstDesc.BindFlags & D3D11_BIND_RENDER_TARGET) != 0 && m_yuvPipeline) {
+                    ID3D11RenderTargetView* rtvY = nullptr;
+                    ID3D11RenderTargetView* rtvUV = nullptr;
+                    if (GetOrCreateExternalYuvRtvs(
+                            preferredYuvTarget, m_yuvFormat, &rtvY, &rtvUV
+                        )) {
+                        ID3D11ShaderResourceView* yuvInputSrv
+                            = RenderRgbaPostProcess(slotIndex, targetTimestampNs);
+                        m_yuvPipeline->Render(context, yuvInputSrv, rtvY, rtvUV);
+                        context->Flush();
+                        return preferredYuvTarget;
+                    }
+                }
+            }
+        }
+
+        // Path 3: Render into cached intermediate YUV texture (fused compute if UAV-capable, else
+        // RTV)
+        if (m_fusedYuvComputeShader && m_yuvTextureHasUav) {
+            DispatchFusedYuvCompute(
+                m_compositionSRVs[slotIndex].Get(),
+                m_yuvUavY.Get(),
+                m_yuvUavUV.Get(),
+                targetTimestampNs
+            );
+        } else if (m_yuvPipeline) {
+            ID3D11ShaderResourceView* yuvInputSrv
+                = RenderRgbaPostProcess(slotIndex, targetTimestampNs);
+            m_yuvPipeline->Render(context, yuvInputSrv);
+        }
+
+        // If the caller will copy m_yuvTexture -> preferredYuvTarget, let the caller issue the
+        // single Flush() after the copy; otherwise flush once here.
+        if (preferredYuvTarget == nullptr) {
+            context->Flush();
+        }
+        return m_yuvTexture.Get();
+    }
+
+    // Non-YUV path (NVENC / AMF / SW SDR RGBA)
+    if (!enableColorCorrection && !enableFFE) {
+        context->Flush();
+        return m_compositionTextures[slotIndex].Get();
+    }
+
+    RenderRgbaPostProcess(slotIndex, targetTimestampNs);
+    context->Flush();
+    if (enableFFE && m_ffr) {
+        return m_ffr->GetOutputTexture();
+    }
+    return m_colorCorrectedTexture.Get();
+}
+
+bool FrameRender::RenderFrame(
+    ID3D11Texture2D* pTexture[][2],
+    vr::VRTextureBounds_t bounds[][2],
+    vr::HmdMatrix34_t poses[],
+    int layerCount,
+    bool recentering,
+    uint64_t targetTimestampNs,
+    const std::string& message,
+    const std::string& debugText
+) {
+    if (!ComposeFrame(
+            0, pTexture, nullptr, bounds, poses, layerCount, recentering, message, debugText
+        )) {
+        return false;
+    }
+    ID3D11Texture2D* outTex = PostProcessFrame(0, targetTimestampNs, nullptr, false);
+    if (outTex) {
+        m_pStagingTexture = outTex;
+    }
+    return outTex != nullptr;
 }
 
 ComPtr<ID3D11Texture2D> FrameRender::GetTexture() { return m_pStagingTexture; }

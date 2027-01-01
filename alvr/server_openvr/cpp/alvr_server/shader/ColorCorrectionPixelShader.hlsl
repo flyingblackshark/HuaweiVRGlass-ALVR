@@ -23,7 +23,7 @@ SamplerState bilinearSampler {
 };
 
 float3 GetSharpenNeighborComponent(float2 uv, float xoff, float yoff) {
-	return sourceTexture.Sample(bilinearSampler, uv + float2(xoff, yoff)).rgb * sharpenNeighbourWeight;
+	return sourceTexture.SampleLevel(bilinearSampler, uv + float2(xoff, yoff), 0).rgb * sharpenNeighbourWeight;
 }
 
 float3 blendLighten(float3 base, float3 blend) {
@@ -33,15 +33,18 @@ float3 blendLighten(float3 base, float3 blend) {
 // https://forum.unity.com/threads/hue-saturation-brightness-contrast-shader.260649/
 float4 main(float2 uv : TEXCOORD0) : SV_Target{
 	// sharpening
-	float3 pixel = sourceTexture.Sample(bilinearSampler, uv).rgb * (sharpening + 1.);
-	pixel += GetSharpenNeighborComponent(uv, -DX, -DY);
-	pixel += GetSharpenNeighborComponent(uv, 0, -DY);
-	pixel += GetSharpenNeighborComponent(uv, +DX, -DY);
-	pixel += GetSharpenNeighborComponent(uv, +DX, 0);
-	pixel += GetSharpenNeighborComponent(uv, +DX, +DY);
-	pixel += GetSharpenNeighborComponent(uv, 0, +DY);
-	pixel += GetSharpenNeighborComponent(uv, -DX, +DY);
-	pixel += GetSharpenNeighborComponent(uv, -DX, 0);
+	float3 pixel = sourceTexture.SampleLevel(bilinearSampler, uv, 0).rgb;
+	if (sharpening != 0.0) {
+		pixel *= (sharpening + 1.);
+		pixel += GetSharpenNeighborComponent(uv, -DX, -DY);
+		pixel += GetSharpenNeighborComponent(uv, 0, -DY);
+		pixel += GetSharpenNeighborComponent(uv, +DX, -DY);
+		pixel += GetSharpenNeighborComponent(uv, +DX, 0);
+		pixel += GetSharpenNeighborComponent(uv, +DX, +DY);
+		pixel += GetSharpenNeighborComponent(uv, 0, +DY);
+		pixel += GetSharpenNeighborComponent(uv, -DX, +DY);
+		pixel += GetSharpenNeighborComponent(uv, -DX, 0);
+	}
 
 	pixel += brightness;                                                                            // brightness
 	pixel = (pixel - 0.5) * contrast + 0.5f;                                                        // contast

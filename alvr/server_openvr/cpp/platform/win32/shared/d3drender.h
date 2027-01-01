@@ -6,7 +6,9 @@
 #pragma once
 
 #include <d3d11.h>
+#include <d3d11_4.h>
 #include <dxgi1_6.h>
+#include <mutex>
 #include <stdint.h>
 #include <vector>
 #include <string>
@@ -53,7 +55,45 @@ public:
 
 	ID3D11Device *GetDevice() { return m_pD3D11Device; }
 	ID3D11DeviceContext *GetContext() { return m_pD3D11Context; }
+	ID3D11Multithread *GetMultithread() { return m_pD3D11Multithread; }
 	IDXGISwapChain *GetSwapChain() { return m_pDXGISwapChain; }
+
+	class ScopedContextLock
+	{
+	public:
+		explicit ScopedContextLock( CD3DRender *pRender )
+			: m_pRender( pRender )
+			, m_pMultithread( pRender ? pRender->GetMultithread() : NULL )
+		{
+			if ( m_pMultithread )
+			{
+				m_pMultithread->Enter();
+			}
+			else if ( m_pRender )
+			{
+				m_pRender->m_contextFallbackMutex.lock();
+			}
+		}
+
+		~ScopedContextLock()
+		{
+			if ( m_pMultithread )
+			{
+				m_pMultithread->Leave();
+			}
+			else if ( m_pRender )
+			{
+				m_pRender->m_contextFallbackMutex.unlock();
+			}
+		}
+
+		ScopedContextLock( const ScopedContextLock & ) = delete;
+		ScopedContextLock &operator=( const ScopedContextLock & ) = delete;
+
+	private:
+		CD3DRender *m_pRender;
+		ID3D11Multithread *m_pMultithread;
+	};
 
 	bool GetAdapterLuid( int32_t nAdapterIndex, uint64_t *pAdapterLuid );
 
@@ -68,6 +108,8 @@ private:
 	IDXGISwapChain *m_pDXGISwapChain;
 	ID3D11Device *m_pD3D11Device;
 	ID3D11DeviceContext *m_pD3D11Context;
+	ID3D11Multithread *m_pD3D11Multithread;
+	std::recursive_mutex m_contextFallbackMutex;
 	uint32_t m_nDisplayWidth, m_nDisplayHeight;
 	int32_t m_nDisplayX, m_nDisplayY;
 

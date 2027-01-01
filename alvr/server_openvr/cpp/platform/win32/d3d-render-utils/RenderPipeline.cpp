@@ -93,7 +93,9 @@ void RenderPipeline::Initialize(
     );
 }
 
-void RenderPipeline::Render(ID3D11DeviceContext* otherContext) {
+void RenderPipeline::Render(
+    ID3D11DeviceContext* otherContext, ID3D11ShaderResourceView* inputSrvOverride
+) {
     ID3D11DeviceContext* context = otherContext != nullptr ? otherContext : mImmediateContext.Get();
 
     context->OMSetRenderTargets(1, mRenderTargetView.GetAddressOf(), nullptr);
@@ -105,17 +107,32 @@ void RenderPipeline::Render(ID3D11DeviceContext* otherContext) {
         context->PSSetConstantBuffers(0, 1, mShaderBuffer.GetAddressOf());
     }
 
-    std::vector<ID3D11ShaderResourceView*> inputTextureViewPtrs;
-    for (auto texView : mInputTextureViews) {
-        inputTextureViewPtrs.push_back(texView.Get());
+    UINT numInputViews = 0;
+    if (inputSrvOverride != nullptr) {
+        numInputViews = 1;
+        context->PSSetShaderResources(0, 1, &inputSrvOverride);
+    } else if (!mInputTextureViews.empty()) {
+        std::vector<ID3D11ShaderResourceView*> inputTextureViewPtrs;
+        inputTextureViewPtrs.reserve(mInputTextureViews.size());
+        for (const auto& texView : mInputTextureViews) {
+            inputTextureViewPtrs.push_back(texView.Get());
+        }
+        numInputViews = (UINT)inputTextureViewPtrs.size();
+        context->PSSetShaderResources(0, numInputViews, inputTextureViewPtrs.data());
     }
-    context->PSSetShaderResources(0, (UINT)mInputTextureViews.size(), &inputTextureViewPtrs[0]);
 
     context->VSSetShader(mVertexShader.Get(), nullptr, 0);
     context->PSSetShader(mPixelShader.Get(), nullptr, 0);
 
     context->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP);
     context->Draw(4, 0);
+
+    if (numInputViews > 0) {
+        std::vector<ID3D11ShaderResourceView*> nullSrvs(numInputViews, nullptr);
+        context->PSSetShaderResources(0, numInputViews, nullSrvs.data());
+    }
+    ID3D11RenderTargetView* nullRtv = nullptr;
+    context->OMSetRenderTargets(1, &nullRtv, nullptr);
 
     if (mGenerateMipmaps) {
         context->GenerateMips(mRenderTargetResourceView.Get());

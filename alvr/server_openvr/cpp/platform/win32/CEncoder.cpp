@@ -51,12 +51,10 @@ int EffectiveSoftwareCodec() {
 } // namespace
 
 CEncoder::CEncoder()
-    : m_bExiting(false)
-    , m_targetTimestampNs(0) {
-    m_encodeFinished.Set();
-}
+    : m_bExiting(false) { }
 
 CEncoder::~CEncoder() {
+    m_FrameRender.reset();
     if (m_videoEncoder) {
         m_videoEncoder->Shutdown();
         m_videoEncoder.reset();
@@ -224,6 +222,7 @@ void CEncoder::SetViewParams(
 
 bool CEncoder::CopyToStaging(
     ID3D11Texture2D* pTexture[][2],
+    ID3D11ShaderResourceView* pSrvs[][2],
     vr::VRTextureBounds_t bounds[][2],
     vr::HmdMatrix34_t poses[],
     int layerCount,
@@ -233,51 +232,146 @@ bool CEncoder::CopyToStaging(
     const std::string& message,
     const std::string& debugText
 ) {
-    m_presentationTime = presentationTime;
-    m_targetTimestampNs = targetTimestampNs;
-    m_FrameRender->Startup();
+    if (!m_FrameRender) {
+        return false;
+    }
+    if (!m_FrameRender->Startup()) {
+        return false;
+    }
 
-    m_FrameRender->RenderFrame(
-        pTexture, bounds, poses, layerCount, recentering, targetTimestampNs, message, debugText
+    int writeSlot = 0;
+    {
+        std::lock_guard<std::mutex> lock(m_ringMutex);
+        if (m_encodingSlot >= 0) {
+            writeSlot = 1 - m_encodingSlot;
+        } else {
+            writeSlot = 1 - m_lastWrittenSlot;
+        }
+        // If overwriting an unread idle slot under backpressure, clear m_latestReadySlot so the
+        // encoder thread cannot claim this slot while ComposeFrame is writing into it.
+        if (m_latestReadySlot == writeSlot) {
+            m_latestReadySlot = -1;
+        }
+    }
+
+    bool composed = m_FrameRender->ComposeFrame(
+        static_cast<uint32_t>(writeSlot),
+        pTexture,
+        pSrvs,
+        bounds,
+        poses,
+        layerCount,
+        recentering,
+        message,
+        debugText
     );
-    return true;
+
+    {
+        std::lock_guard<std::mutex> lock(m_ringMutex);
+        if (composed) {
+            m_slots[writeSlot].presentationTime = presentationTime;
+            m_slots[writeSlot].targetTimestampNs = targetTimestampNs;
+            m_slots[writeSlot].valid = true;
+            m_pendingSlot = writeSlot;
+            m_lastWrittenSlot = writeSlot;
+        } else {
+            m_pendingSlot = -1;
+        }
+    }
+
+    return composed;
 }
 
 void CEncoder::Run() {
     Debug("CEncoder: Start thread. Id=%d\n", GetCurrentThreadId());
     SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_MOST_URGENT);
 
-    while (!m_bExiting) {
-        m_newFrameReady.Wait();
-        if (m_bExiting)
-            break;
-
-        if (m_videoEncoder && m_FrameRender && m_FrameRender->GetTexture()) {
-            m_videoEncoder->Transmit(
-                m_FrameRender->GetTexture().Get(),
-                m_presentationTime,
-                m_targetTimestampNs,
-                m_scheduler.CheckIDRInsertion()
-            );
+    while (true) {
+        int slot = -1;
+        uint64_t presentationTime = 0;
+        uint64_t targetTimestampNs = 0;
+        {
+            std::unique_lock<std::mutex> lock(m_ringMutex);
+            m_ringCv.wait(lock, [this]() { return m_bExiting || m_latestReadySlot >= 0; });
+            if (m_bExiting) {
+                break;
+            }
+            slot = m_latestReadySlot;
+            m_latestReadySlot = -1;
+            m_encodingSlot = slot;
+            presentationTime = m_slots[slot].presentationTime;
+            targetTimestampNs = m_slots[slot].targetTimestampNs;
         }
 
-        m_encodeFinished.Set();
+        if (m_videoEncoder && m_FrameRender) {
+            const bool insertIDR = m_scheduler.CheckIDRInsertion();
+            if (m_videoEncoder->SupportsDirectYuvOutput()) {
+                m_videoEncoder->TransmitDirect(
+                    [this, slot, targetTimestampNs](
+                        ID3D11Texture2D* preferredYuvTarget, bool clearCache
+                    ) -> ID3D11Texture2D* {
+                        return m_FrameRender->PostProcessFrame(
+                            static_cast<uint32_t>(slot),
+                            targetTimestampNs,
+                            preferredYuvTarget,
+                            clearCache
+                        );
+                    },
+                    presentationTime,
+                    targetTimestampNs,
+                    insertIDR
+                );
+            } else {
+                ID3D11Texture2D* outTex = m_FrameRender->PostProcessFrame(
+                    static_cast<uint32_t>(slot), targetTimestampNs, nullptr, false
+                );
+                if (outTex) {
+                    m_videoEncoder->Transmit(
+                        outTex, presentationTime, targetTimestampNs, insertIDR
+                    );
+                }
+            }
+        }
+
+        {
+            std::lock_guard<std::mutex> lock(m_ringMutex);
+            m_encodingSlot = -1;
+        }
+        m_ringCv.notify_all();
     }
 }
 
 void CEncoder::Stop() {
-    m_bExiting = true;
-    m_newFrameReady.Set();
+    {
+        std::lock_guard<std::mutex> lock(m_ringMutex);
+        m_bExiting = true;
+    }
+    m_ringCv.notify_all();
     Join();
     m_FrameRender.reset();
 }
 
 void CEncoder::NewFrameReady() {
-    m_encodeFinished.Reset();
-    m_newFrameReady.Set();
+    bool notify = false;
+    {
+        std::lock_guard<std::mutex> lock(m_ringMutex);
+        if (m_pendingSlot >= 0) {
+            m_latestReadySlot = m_pendingSlot;
+            m_pendingSlot = -1;
+            notify = true;
+        }
+    }
+    if (notify) {
+        m_ringCv.notify_one();
+    }
 }
 
-void CEncoder::WaitForEncode() { m_encodeFinished.Wait(); }
+void CEncoder::WaitForEncode() {
+    std::unique_lock<std::mutex> lock(m_ringMutex);
+    m_ringCv.wait(lock, [this]() {
+        return m_bExiting || (m_encodingSlot < 0 && m_latestReadySlot < 0);
+    });
+}
 
 void CEncoder::OnStreamStart() { m_scheduler.OnStreamStart(); }
 

@@ -42,8 +42,11 @@ namespace
 		return false;
 	}
 
-	bool CreateDevice( IDXGIAdapter *pDXGIAdapter, ID3D11Device **pD3D11Device, ID3D11DeviceContext **pD3D11Context )
+	bool CreateDevice( IDXGIAdapter *pDXGIAdapter, ID3D11Device **pD3D11Device, ID3D11DeviceContext **pD3D11Context, ID3D11Multithread **pD3D11Multithread )
 	{
+		if ( pD3D11Multithread )
+			*pD3D11Multithread = NULL;
+
 		UINT creationFlags = D3D11_CREATE_DEVICE_VIDEO_SUPPORT;
 #if _DEBUG
 		creationFlags |= D3D11_CREATE_DEVICE_DEBUG;
@@ -91,7 +94,11 @@ namespace
 		if (SUCCEEDED(hr)) {
 			Info("Successfully got ID3D11Multithread interface. Setting SetMultithreadProtected(TRUE)");
 			D3D11Multithread->SetMultithreadProtected(TRUE);
-			D3D11Multithread->Release();
+			if ( pD3D11Multithread ) {
+				*pD3D11Multithread = D3D11Multithread;
+			} else {
+				D3D11Multithread->Release();
+			}
 		}
 		else {
 			Warn("Failed to get ID3D11Multithread interface (hr=0x%08X). Ignore.", (unsigned int)hr);
@@ -132,6 +139,7 @@ CD3DRender::CD3DRender()
 	, m_pDXGISwapChain( NULL )
 	, m_pD3D11Device( NULL )
 	, m_pD3D11Context( NULL )
+	, m_pD3D11Multithread( NULL )
 	, m_nDisplayWidth( 0 )
 	, m_nDisplayHeight( 0 )
 	, m_nDisplayX( 0 )
@@ -403,7 +411,7 @@ bool CD3DRender::Initialize( int32_t nAdapterIndex )
 					continue;
 				}
 
-				bool bSuccess = CreateDevice( pAdapter1, &m_pD3D11Device, &m_pD3D11Context );
+				bool bSuccess = CreateDevice( pAdapter1, &m_pD3D11Device, &m_pD3D11Context, &m_pD3D11Multithread );
 				pAdapter1->Release();
 				if ( bSuccess )
 					return true;
@@ -428,7 +436,7 @@ bool CD3DRender::Initialize( int32_t nAdapterIndex )
 		if ( FAILED( m_pDXGIFactory->EnumAdapters( 0, &pFallbackAdapter ) ) )
 			return false;
 
-		bool bSuccess = CreateDevice( pFallbackAdapter, &m_pD3D11Device, &m_pD3D11Context );
+		bool bSuccess = CreateDevice( pFallbackAdapter, &m_pD3D11Device, &m_pD3D11Context, &m_pD3D11Multithread );
 		pFallbackAdapter->Release();
 		return bSuccess;
 	}
@@ -439,7 +447,7 @@ bool CD3DRender::Initialize( int32_t nAdapterIndex )
 	if ( FAILED( m_pDXGIFactory->EnumAdapters( static_cast<UINT>( nAdapterIndex ), &pDXGIAdapter ) ) )
 		return false;
 
-	bool bSuccess = CreateDevice( pDXGIAdapter, &m_pD3D11Device, &m_pD3D11Context );
+	bool bSuccess = CreateDevice( pDXGIAdapter, &m_pD3D11Device, &m_pD3D11Context, &m_pD3D11Multithread );
 
 	pDXGIAdapter->Release();
 
@@ -462,7 +470,7 @@ bool CD3DRender::Initialize( uint32_t nDisplayWidth, uint32_t nDisplayHeight )
 	if ( !FindDXGIOutput( m_pDXGIFactory, m_nDisplayWidth, m_nDisplayHeight, &pDXGIAdapter, &m_pDXGIOutput, &m_nDisplayX, &m_nDisplayY ) )
 		return false;
 
-	bool bSuccess = CreateDevice( pDXGIAdapter, &m_pD3D11Device, &m_pD3D11Context );
+	bool bSuccess = CreateDevice( pDXGIAdapter, &m_pD3D11Device, &m_pD3D11Context, &m_pD3D11Multithread );
 
 	pDXGIAdapter->Release();
 
@@ -479,6 +487,7 @@ void CD3DRender::Shutdown()
 		SAFE_RELEASE( entry.m_pTexture );
 	}
 	m_SharedTextureCache.clear();
+	SAFE_RELEASE( m_pD3D11Multithread );
 	SAFE_RELEASE( m_pD3D11Context );
 	SAFE_RELEASE( m_pD3D11Device );
 	SAFE_RELEASE( m_pDXGISwapChain );

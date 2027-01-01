@@ -200,6 +200,7 @@ void VideoEncoderSW::Transmit(
         );
         if (!m_scalerContext) {
             Error("Couldn't initialize SWScaler.");
+            CD3DRender::ScopedContextLock contextLock(m_d3dRender.get());
             m_d3dRender->GetContext()->Unmap(m_stagingTex.Get(), 0);
             return;
         }
@@ -226,6 +227,7 @@ void VideoEncoderSW::Transmit(
         )
         == 0) {
         Error("SWScale failed.");
+        CD3DRender::ScopedContextLock contextLock(m_d3dRender.get());
         m_d3dRender->GetContext()->Unmap(m_stagingTex.Get(), 0);
         return;
     }
@@ -238,6 +240,7 @@ void VideoEncoderSW::Transmit(
     int err;
     if ((err = avcodec_send_frame(m_codecContext, m_encoderFrame)) < 0) {
         Error("Encoding frame failed: err code %d", err);
+        CD3DRender::ScopedContextLock contextLock(m_d3dRender.get());
         m_d3dRender->GetContext()->Unmap(m_stagingTex.Get(), 0);
         return;
     }
@@ -262,7 +265,10 @@ void VideoEncoderSW::Transmit(
     }
 
     // Unmap the copied texture and delete it
-    m_d3dRender->GetContext()->Unmap(m_stagingTex.Get(), 0);
+    {
+        CD3DRender::ScopedContextLock contextLock(m_d3dRender.get());
+        m_d3dRender->GetContext()->Unmap(m_stagingTex.Get(), 0);
+    }
 }
 
 HRESULT VideoEncoderSW::SetupStagingTexture(ID3D11Texture2D* pTexture) {
@@ -283,6 +289,7 @@ HRESULT VideoEncoderSW::SetupStagingTexture(ID3D11Texture2D* pTexture) {
 }
 
 HRESULT VideoEncoderSW::CopyTexture(ID3D11Texture2D* pTexture) {
+    CD3DRender::ScopedContextLock contextLock(m_d3dRender.get());
     m_d3dRender->GetContext()->CopyResource(m_stagingTex.Get(), pTexture);
     return m_d3dRender->GetContext()->Map(
         m_stagingTex.Get(), 0, D3D11_MAP_READ, 0, &m_stagingTexMap

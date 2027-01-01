@@ -26,12 +26,29 @@ public:
 
     virtual bool RequiresYuvInput() const { return false; }
 
+    using DirectYuvRenderCallback
+        = std::function<ID3D11Texture2D*(ID3D11Texture2D* preferredYuvTarget, bool clearCache)>;
+
+    virtual bool SupportsDirectYuvOutput() const { return false; }
+
     virtual void Transmit(
         ID3D11Texture2D* pTexture,
         uint64_t presentationTime,
         uint64_t targetTimestampNs,
         bool insertIDR
     ) = 0;
+
+    virtual void TransmitDirect(
+        const DirectYuvRenderCallback& renderCallback,
+        uint64_t presentationTime,
+        uint64_t targetTimestampNs,
+        bool insertIDR
+    ) {
+        ID3D11Texture2D* pTexture = renderCallback(nullptr, false);
+        if (pTexture) {
+            Transmit(pTexture, presentationTime, targetTimestampNs, insertIDR);
+        }
+    }
 
     static VideoColorSignalInfo GetColorSignalInfo(bool enableHdr, bool useFullRange);
 };

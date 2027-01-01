@@ -9,9 +9,11 @@
 #include "VideoEncoderNVENC.h"
 #include "VideoEncoderVPL.h"
 #include "alvr_server/Utils.h"
+#include <condition_variable>
 #include <d3d11.h>
 #include <d3d11_1.h>
 #include <map>
+#include <mutex>
 #include <wincodec.h>
 #include <wincodecsdk.h>
 #include <wrl.h>
@@ -45,6 +47,7 @@ public:
 
     bool CopyToStaging(
         ID3D11Texture2D* pTexture[][2],
+        ID3D11ShaderResourceView* pSrvs[][2],
         vr::VRTextureBounds_t bounds[][2],
         vr::HmdMatrix34_t poses[],
         int layerCount,
@@ -70,12 +73,22 @@ public:
     void CaptureFrame();
 
 private:
-    CThreadEvent m_newFrameReady, m_encodeFinished;
-    std::shared_ptr<VideoEncoder> m_videoEncoder;
-    bool m_bExiting;
-    uint64_t m_presentationTime;
-    uint64_t m_targetTimestampNs;
+    struct StagingSlot {
+        uint64_t presentationTime = 0;
+        uint64_t targetTimestampNs = 0;
+        bool valid = false;
+    };
 
+    std::mutex m_ringMutex;
+    std::condition_variable m_ringCv;
+    StagingSlot m_slots[FrameRender::RING_SIZE];
+    int m_encodingSlot = -1;
+    int m_latestReadySlot = -1;
+    int m_pendingSlot = -1;
+    int m_lastWrittenSlot = static_cast<int>(FrameRender::RING_SIZE) - 1;
+    bool m_bExiting = false;
+
+    std::shared_ptr<VideoEncoder> m_videoEncoder;
     std::shared_ptr<FrameRender> m_FrameRender;
 
     IDRScheduler m_scheduler;

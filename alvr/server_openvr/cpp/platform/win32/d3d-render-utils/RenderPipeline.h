@@ -27,7 +27,10 @@ public:
         bool overrideAlpha = false
     );
 
-    void Render(ID3D11DeviceContext* otherContext = nullptr);
+    void Render(
+        ID3D11DeviceContext* otherContext = nullptr,
+        ID3D11ShaderResourceView* inputSrvOverride = nullptr
+    );
 
 private:
     D3D11_VIEWPORT mViewport;

@@ -6,31 +6,11 @@
 using Microsoft::WRL::ComPtr;
 using namespace d3d_render_utils;
 
-namespace {
+static_assert(
+    sizeof(FFR::FoveationVars) == 64, "FoveationVars must match the HLSL constant buffer"
+);
 
-struct FoveationVars {
-    uint32_t targetEyeWidth;
-    uint32_t targetEyeHeight;
-    uint32_t optimizedEyeWidth;
-    uint32_t optimizedEyeHeight;
-
-    float eyeWidthRatio;
-    float eyeHeightRatio;
-
-    float centerSizeX;
-    float centerSizeY;
-    float centerShiftLeftX;
-    float centerShiftLeftY;
-    float centerShiftRightX;
-    float centerShiftRightY;
-    float edgeRatioX;
-    float edgeRatioY;
-    float padding[2];
-};
-
-static_assert(sizeof(FoveationVars) == 64, "FoveationVars must match the HLSL constant buffer");
-
-FoveationVars CalculateFoveationVars() {
+FFR::FoveationVars FFR::CalculateFoveationVars() {
     const auto* settings = Settings_Instance();
     const auto& params = settings->m_foveatedEncoding;
 
@@ -50,6 +30,27 @@ FoveationVars CalculateFoveationVars() {
              params.edgeRatio[1],
              { 0.0f, 0.0f } };
 }
+
+FFR::FoveationVars FFR::ResolveAndReportFoveationVars(uint64_t targetTimestampNs) {
+    auto fovVars = CalculateFoveationVars();
+    const auto centers = GetEyeTrackedFoveationCenters(targetTimestampNs);
+    if (centers.valid) {
+        fovVars.centerShiftLeftX = centers.centerShifts[0][0];
+        fovVars.centerShiftLeftY = centers.centerShifts[0][1];
+        fovVars.centerShiftRightX = centers.centerShifts[1][0];
+        fovVars.centerShiftRightY = centers.centerShifts[1][1];
+    }
+
+    // Publish the same centers that were uploaded for this frame, without re-aligning them.
+    ReportEncoderFoveationCenters(
+        targetTimestampNs,
+        fovVars.centerShiftLeftX,
+        fovVars.centerShiftLeftY,
+        fovVars.centerShiftRightX,
+        fovVars.centerShiftRightY
+    );
+
+    return fovVars;
 }
 
 void FFR::GetOptimizedResolution(uint32_t* width, uint32_t* height) {
@@ -99,28 +100,12 @@ void FFR::Initialize(ID3D11Texture2D* compositionTexture) {
     }
 }
 
-void FFR::Render(uint64_t targetTimestampNs) {
-    auto fovVars = CalculateFoveationVars();
-    const auto centers = GetEyeTrackedFoveationCenters(targetTimestampNs);
-    if (centers.valid) {
-        fovVars.centerShiftLeftX = centers.centerShifts[0][0];
-        fovVars.centerShiftLeftY = centers.centerShifts[0][1];
-        fovVars.centerShiftRightX = centers.centerShifts[1][0];
-        fovVars.centerShiftRightY = centers.centerShifts[1][1];
-    }
+void FFR::Render(uint64_t targetTimestampNs, ID3D11ShaderResourceView* inputSrvOverride) {
+    auto fovVars = ResolveAndReportFoveationVars(targetTimestampNs);
     UpdateBuffer(mImmediateContext.Get(), mFoveatedRenderingBuffer.Get(), &fovVars);
 
-    // Publish the same centers that were uploaded for this frame, without re-aligning them.
-    ReportEncoderFoveationCenters(
-        targetTimestampNs,
-        fovVars.centerShiftLeftX,
-        fovVars.centerShiftLeftY,
-        fovVars.centerShiftRightX,
-        fovVars.centerShiftRightY
-    );
-
     for (auto& p : mPipelines) {
-        p.Render();
+        p.Render(nullptr, inputSrvOverride);
     }
 }
 

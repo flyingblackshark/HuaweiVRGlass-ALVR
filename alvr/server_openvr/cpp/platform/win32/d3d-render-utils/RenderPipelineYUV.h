@@ -25,7 +25,12 @@ public:
         ID3D11Buffer* shaderBuffer = nullptr
     );
 
-    void Render(ID3D11DeviceContext* otherContext = nullptr);
+    void Render(
+        ID3D11DeviceContext* otherContext = nullptr,
+        ID3D11ShaderResourceView* inputSrvOverride = nullptr,
+        ID3D11RenderTargetView* overrideRtvY = nullptr,
+        ID3D11RenderTargetView* overrideRtvUV = nullptr
+    );
 
 private:
     D3D11_VIEWPORT mViewportY;

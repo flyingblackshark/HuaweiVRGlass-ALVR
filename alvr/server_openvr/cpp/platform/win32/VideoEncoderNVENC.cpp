@@ -119,7 +119,10 @@ void VideoEncoderNVENC::Transmit(
 
     ID3D11Texture2D* pInputTexture
         = reinterpret_cast<ID3D11Texture2D*>(encoderInputFrame->inputPtr);
-    m_pD3DRender->GetContext()->CopyResource(pInputTexture, pTexture);
+    {
+        CD3DRender::ScopedContextLock contextLock(m_pD3DRender.get());
+        m_pD3DRender->GetContext()->CopyResource(pInputTexture, pTexture);
+    }
 
     NV_ENC_PIC_PARAMS picParams = {};
     if (insertIDR) {

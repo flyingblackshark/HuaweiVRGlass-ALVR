@@ -134,19 +134,31 @@ void RenderPipelineYUV::Initialize(
     );
 }
 
-void RenderPipelineYUV::Render(ID3D11DeviceContext* otherContext) {
+void RenderPipelineYUV::Render(
+    ID3D11DeviceContext* otherContext,
+    ID3D11ShaderResourceView* inputSrvOverride,
+    ID3D11RenderTargetView* overrideRtvY,
+    ID3D11RenderTargetView* overrideRtvUV
+) {
     ID3D11DeviceContext* context = otherContext != nullptr ? otherContext : mImmediateContext.Get();
 
     if (mShaderBuffer != nullptr) {
         context->PSSetConstantBuffers(0, 1, mShaderBuffer.GetAddressOf());
     }
 
-    std::vector<ID3D11ShaderResourceView*> inputTextureViewPtrs;
-    inputTextureViewPtrs.reserve(mInputTextureViews.size());
-    for (const auto& texView : mInputTextureViews) {
-        inputTextureViewPtrs.push_back(texView.Get());
+    UINT numInputViews = 0;
+    if (inputSrvOverride != nullptr) {
+        numInputViews = 1;
+        context->PSSetShaderResources(0, 1, &inputSrvOverride);
+    } else if (!mInputTextureViews.empty()) {
+        std::vector<ID3D11ShaderResourceView*> inputTextureViewPtrs;
+        inputTextureViewPtrs.reserve(mInputTextureViews.size());
+        for (const auto& texView : mInputTextureViews) {
+            inputTextureViewPtrs.push_back(texView.Get());
+        }
+        numInputViews = (UINT)inputTextureViewPtrs.size();
+        context->PSSetShaderResources(0, numInputViews, inputTextureViewPtrs.data());
     }
-    context->PSSetShaderResources(0, (UINT)inputTextureViewPtrs.size(), inputTextureViewPtrs.data());
     context->PSSetSamplers(0, 1, mSamplerLinear.GetAddressOf());
 
     context->OMSetBlendState(nullptr, nullptr, 0xffffffff);
@@ -154,20 +166,29 @@ void RenderPipelineYUV::Render(ID3D11DeviceContext* otherContext) {
     context->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP);
 
     // Pass 1: Full-resolution luminance (Y) plane
-    ID3D11RenderTargetView* rtvY = mRenderTargetViewY.Get();
+    ID3D11RenderTargetView* rtvY
+        = overrideRtvY != nullptr ? overrideRtvY : mRenderTargetViewY.Get();
     context->OMSetRenderTargets(1, &rtvY, nullptr);
     context->RSSetViewports(1, &mViewportY);
     context->PSSetShader(mPixelShaderY.Get(), nullptr, 0);
     context->Draw(4, 0);
 
     // Pass 2: Half-resolution chrominance (UV) plane
-    ID3D11RenderTargetView* rtvUV = mRenderTargetViewUV.Get();
+    ID3D11RenderTargetView* rtvUV
+        = overrideRtvUV != nullptr ? overrideRtvUV : mRenderTargetViewUV.Get();
     context->OMSetRenderTargets(1, &rtvUV, nullptr);
     context->RSSetViewports(1, &mViewportUV);
     context->PSSetShader(mPixelShaderUV.Get(), nullptr, 0);
     context->Draw(4, 0);
 
-    if (mGenerateMipmaps) {
+    if (numInputViews > 0) {
+        std::vector<ID3D11ShaderResourceView*> nullSrvs(numInputViews, nullptr);
+        context->PSSetShaderResources(0, numInputViews, nullSrvs.data());
+    }
+    ID3D11RenderTargetView* nullRtv = nullptr;
+    context->OMSetRenderTargets(1, &nullRtv, nullptr);
+
+    if (mGenerateMipmaps && overrideRtvY == nullptr && overrideRtvUV == nullptr) {
         context->GenerateMips(mRenderTargetResourceViewY.Get());
         context->GenerateMips(mRenderTargetResourceViewUV.Get());
     }

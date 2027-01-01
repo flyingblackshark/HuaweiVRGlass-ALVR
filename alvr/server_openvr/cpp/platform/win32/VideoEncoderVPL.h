@@ -19,9 +19,17 @@ public:
     void Initialize() override;
     void Shutdown() override;
     bool RequiresYuvInput() const override { return true; }
+    bool SupportsDirectYuvOutput() const override { return true; }
 
     void Transmit(
         ID3D11Texture2D* pTexture,
+        uint64_t presentationTime,
+        uint64_t targetTimestampNs,
+        bool insertIDR
+    ) override;
+
+    void TransmitDirect(
+        const DirectYuvRenderCallback& renderCallback,
         uint64_t presentationTime,
         uint64_t targetTimestampNs,
         bool insertIDR
@@ -35,6 +43,12 @@ private:
     void UpdateBitrateAndFramerate(uint64_t bitrateBps, uint32_t framerate);
     ID3D11Texture2D* PrepareYuvTexture(ID3D11Texture2D* pTexture);
     void CopyToEncoderSurface(ID3D11Texture2D* srcYuvTex, mfxFrameSurface1* dstSurface);
+    void EncodeAcquiredSurface(
+        mfxFrameSurface1* encSurface,
+        uint64_t presentationTime,
+        uint64_t targetTimestampNs,
+        bool insertIDR
+    );
 
     std::shared_ptr<CD3DRender> m_d3dRender;
 
@@ -48,6 +62,7 @@ private:
     bool m_useFullRange;
     mfxU32 m_mfxCodecId;
     bool m_forceNextIdr;
+    bool m_clearExternalViewCache;
 
     mfxLoader m_loader;
     mfxSession m_session;

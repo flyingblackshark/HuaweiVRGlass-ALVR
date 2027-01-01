@@ -7,6 +7,8 @@
 #include "alvr_server/bindings.h"
 
 #include <mutex>
+#include <unordered_map>
+#include <vector>
 
 class OvrDirectModeComponent : public vr::IVRDriverDirectModeComponent {
 public:
@@ -58,11 +60,13 @@ private:
     // Resource for each process
     struct ProcessResource {
         ComPtr<ID3D11Texture2D> textures[3];
+        ComPtr<ID3D11ShaderResourceView> srvs[3];
         HANDLE sharedHandles[3];
         uint32_t pid;
     };
     std::map<HANDLE, std::pair<ProcessResource*, int>> m_handleMap;
     std::map<ProcessResource*, uint32_t> m_swapchainIndices;
+    std::unordered_map<HANDLE, ComPtr<IDXGIKeyedMutex>> m_keyedMutexCache;
 
     static const int MAX_LAYERS = 10;
     int m_submitLayer;
