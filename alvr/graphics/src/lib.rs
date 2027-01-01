@@ -11,7 +11,7 @@ use alvr_common::{
 };
 use glow::{self as gl, HasContext};
 use khronos_egl as egl;
-use std::{ffi::c_void, ptr};
+use std::{collections::VecDeque, ffi::c_void, ptr, rc::Rc};
 use wgpu::{
     Device, Extent3d, Instance, Queue, Texture, TextureDescriptor, TextureDimension, TextureFormat,
     TextureUsages, TextureView,
@@ -21,6 +21,132 @@ pub const SDR_FORMAT: TextureFormat = TextureFormat::Rgba8Unorm;
 pub const SDR_FORMAT_GL: u32 = gl::RGBA8;
 pub const GL_TEXTURE_EXTERNAL_OES: u32 = 0x8D65;
 pub const MAX_IMMEDIATE_SIZE: u32 = 128;
+
+#[cfg(target_os = "android")]
+#[link(name = "android")]
+unsafe extern "C" {
+    fn AHardwareBuffer_acquire(buffer: *const c_void);
+    fn AHardwareBuffer_release(buffer: *const c_void);
+}
+
+const HARDWARE_BUFFER_IMAGE_CACHE_CAPACITY: usize = 16;
+
+unsafe fn acquire_hardware_buffer(buffer: *const c_void) {
+    #[cfg(target_os = "android")]
+    unsafe {
+        AHardwareBuffer_acquire(buffer);
+    }
+    #[cfg(not(target_os = "android"))]
+    {
+        let _ = buffer;
+    }
+}
+
+unsafe fn release_hardware_buffer(buffer: *const c_void) {
+    #[cfg(target_os = "android")]
+    unsafe {
+        AHardwareBuffer_release(buffer);
+    }
+    #[cfg(not(target_os = "android"))]
+    {
+        let _ = buffer;
+    }
+}
+
+struct CachedHardwareBufferEntry {
+    buffer: usize,
+    image: egl::EGLImage,
+}
+
+pub(crate) struct HardwareBufferImageCache {
+    context: Rc<GraphicsContext>,
+    capacity: usize,
+    entries: VecDeque<CachedHardwareBufferEntry>,
+    bound_buffer: Option<usize>,
+}
+
+impl HardwareBufferImageCache {
+    pub(crate) fn new(context: Rc<GraphicsContext>) -> Self {
+        Self {
+            context,
+            capacity: HARDWARE_BUFFER_IMAGE_CACHE_CAPACITY,
+            entries: VecDeque::with_capacity(HARDWARE_BUFFER_IMAGE_CACHE_CAPACITY),
+            bound_buffer: None,
+        }
+    }
+
+    pub(crate) unsafe fn bind_to_texture(
+        &mut self,
+        buffer: *const c_void,
+        texture: gl::Texture,
+    ) -> bool {
+        if buffer.is_null() {
+            return false;
+        }
+
+        let key = buffer as usize;
+        if let Some(index) = self.entries.iter().position(|entry| entry.buffer == key) {
+            let entry = self.entries.remove(index).unwrap();
+            let image = entry.image;
+            self.entries.push_back(entry);
+
+            if self.bound_buffer != Some(key) {
+                unsafe {
+                    self.context
+                        .bind_hardware_buffer_image_to_texture(image, texture);
+                }
+                self.bound_buffer = Some(key);
+            }
+
+            return true;
+        }
+
+        let Some(image) = (unsafe { self.context.create_hardware_buffer_image(buffer) }) else {
+            return false;
+        };
+        unsafe { acquire_hardware_buffer(buffer) };
+
+        if self.entries.len() >= self.capacity
+            && let Some(evicted) = self.entries.pop_front()
+        {
+            if self.bound_buffer == Some(evicted.buffer) {
+                self.bound_buffer = None;
+            }
+            unsafe {
+                self.context.destroy_hardware_buffer_image(evicted.image);
+                release_hardware_buffer(evicted.buffer as *const c_void);
+            }
+        }
+
+        self.entries
+            .push_back(CachedHardwareBufferEntry { buffer: key, image });
+        unsafe {
+            self.context
+                .bind_hardware_buffer_image_to_texture(image, texture);
+        }
+        self.bound_buffer = Some(key);
+
+        true
+    }
+
+    pub(crate) unsafe fn clear(&mut self) {
+        self.bound_buffer = None;
+        while let Some(entry) = self.entries.pop_front() {
+            unsafe {
+                self.context.destroy_hardware_buffer_image(entry.image);
+                release_hardware_buffer(entry.buffer as *const c_void);
+            }
+        }
+    }
+}
+
+impl Drop for HardwareBufferImageCache {
+    fn drop(&mut self) {
+        unsafe {
+            self.clear();
+        }
+    }
+}
 
 type CreateImageFn = unsafe extern "C" fn(
     egl::EGLDisplay,
@@ -371,6 +497,69 @@ impl GraphicsContext {
 
     /// # Safety
     /// `buffer` must be a valid AHardwareBuffer.
+    pub(crate) unsafe fn create_hardware_buffer_image(
+        &self,
+        buffer: *const c_void,
+    ) -> Option<egl::EGLImage> {
+        const EGL_NATIVE_BUFFER_ANDROID: u32 = 0x3140;
+
+        if buffer.is_null() {
+            return None;
+        }
+
+        let client_buffer = unsafe { (self.get_native_client_buffer)(buffer) };
+        if client_buffer.is_null() {
+            alvr_common::warn!("eglGetNativeClientBufferANDROID returned null");
+            return None;
+        }
+
+        let image = unsafe {
+            (self.create_image)(
+                self.egl_display.as_ptr(),
+                egl::NO_CONTEXT,
+                EGL_NATIVE_BUFFER_ANDROID,
+                client_buffer,
+                ptr::null(),
+            )
+        };
+        if image.is_null() {
+            alvr_common::warn!("eglCreateImageKHR returned EGL_NO_IMAGE");
+            return None;
+        }
+
+        Some(image)
+    }
+
+    /// # Safety
+    /// `image` must be a valid `EGLImageKHR` and `texture` a valid GL texture.
+    pub(crate) unsafe fn bind_hardware_buffer_image_to_texture(
+        &self,
+        image: egl::EGLImage,
+        texture: gl::Texture,
+    ) {
+        unsafe {
+            self.gl_context
+                .bind_texture(GL_TEXTURE_EXTERNAL_OES, Some(texture));
+        }
+        #[cfg(debug_assertions)]
+        check_error(&self.gl_context, "bind texture OES");
+
+        unsafe { (self.image_target_texture_2d)(GL_TEXTURE_EXTERNAL_OES, image) };
+        #[cfg(debug_assertions)]
+        check_error(&self.gl_context, "image_target_texture_2d");
+    }
+
+    /// # Safety
+    /// `image` must have been created by this graphics context.
+    pub(crate) unsafe fn destroy_hardware_buffer_image(&self, image: egl::EGLImage) {
+        let destroyed = unsafe { (self.destroy_image)(self.egl_display.as_ptr(), image) };
+        if destroyed == egl::FALSE {
+            alvr_common::warn!("eglDestroyImageKHR returned EGL_FALSE");
+        }
+    }
+
+    /// # Safety
+    /// `buffer` must be a valid AHardwareBuffer.
     /// `texture` must be a valid GL texture.
     pub unsafe fn render_ahardwarebuffer_using_texture(
         &self,
@@ -378,36 +567,10 @@ impl GraphicsContext {
         texture: gl::Texture,
         render_cb: impl FnOnce(),
     ) {
-        const EGL_NATIVE_BUFFER_ANDROID: u32 = 0x3140;
-
-        if !buffer.is_null() {
-            let client_buffer = unsafe { (self.get_native_client_buffer)(buffer) };
-            check_error(&self.gl_context, "get_native_client_buffer");
-
-            let image = unsafe {
-                (self.create_image)(
-                    self.egl_display.as_ptr(),
-                    egl::NO_CONTEXT,
-                    EGL_NATIVE_BUFFER_ANDROID,
-                    client_buffer,
-                    ptr::null(),
-                )
-            };
-            check_error(&self.gl_context, "create_image");
-
-            unsafe {
-                self.gl_context
-                    .bind_texture(GL_TEXTURE_EXTERNAL_OES, Some(texture))
-            };
-            check_error(&self.gl_context, "bind texture OES");
-
-            unsafe { (self.image_target_texture_2d)(GL_TEXTURE_EXTERNAL_OES, image) };
-            check_error(&self.gl_context, "image_target_texture_2d");
-
+        if let Some(image) = unsafe { self.create_hardware_buffer_image(buffer) } {
+            unsafe { self.bind_hardware_buffer_image_to_texture(image, texture) };
             render_cb();
-
-            unsafe { (self.destroy_image)(self.egl_display.as_ptr(), image) };
-            check_error(&self.gl_context, "destroy_image");
+            unsafe { self.destroy_hardware_buffer_image(image) };
         }
     }
 }

@@ -308,6 +308,7 @@ impl StreamContext {
         };
 
         if let Some(config) = maybe_config {
+            self.renderer.clear_hardware_buffer_cache();
             let (mut sink, source) = video_decoder::create_decoder(config.clone(), {
                 let ctx = Arc::clone(&self.core_context);
                 move |maybe_timestamp: Result<Duration>| match maybe_timestamp {

@@ -1,11 +1,13 @@
 #[cfg(target_os = "android")]
 mod egl_context;
+pub mod ffe;
 pub mod lobby_texture;
 #[cfg(target_os = "android")]
 mod renderer;
 
 #[cfg(target_os = "android")]
 pub use egl_context::*;
+pub use ffe::*;
 pub use lobby_texture::*;
 #[cfg(target_os = "android")]
 pub use renderer::*;
@@ -103,6 +105,7 @@ mod tests {
             assert!(shader.starts_with("#version 300 es"));
         }
         assert!(HUAWEI_STREAM_FRAGMENT_SHADER.contains("FIX_LIMITED_RANGE"));
-        assert!(HUAWEI_STREAM_FRAGMENT_SHADER.contains("precision highp float;"));
+        assert!(HUAWEI_STREAM_FRAGMENT_SHADER.contains("precision mediump float;"));
+        assert!(HUAWEI_STREAM_FRAGMENT_SHADER.contains("in highp vec2 eye_uv;"));
     }
 }

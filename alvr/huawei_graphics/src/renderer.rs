@@ -1,16 +1,36 @@
 use crate::{
     GL_TEXTURE_EXTERNAL_OES, HUAWEI_LOBBY_FRAGMENT_SHADER, HUAWEI_LOBBY_VERTEX_SHADER,
-    HUAWEI_STREAM_FRAGMENT_SHADER, HUAWEI_STREAM_VERTEX_SHADER, HuaweiEglContext,
-    ImportedHardwareBuffer, ck, create_program,
+    HUAWEI_STREAM_VERTEX_SHADER, HardwareBufferImageCache, HuaweiEglContext, ck, create_program,
+    ffe::build_huawei_stream_fragment_shader,
     lobby_texture::{HUAWEI_LOBBY_TEXTURE_SIDE, render_huawei_lobby_texture},
 };
-use alvr_common::glam::UVec2;
+use alvr_common::{AlvrFoveatedEncodingParams, glam::UVec2};
 use glow::{self as gl, HasContext};
 use std::{
     cell::{Cell, RefCell},
     ffi::c_void,
     rc::Rc,
 };
+
+fn pre_draw_invalidation_attachments(is_default_fbo: bool) -> [u32; 3] {
+    if is_default_fbo {
+        [gl::COLOR, gl::DEPTH, gl::STENCIL]
+    } else {
+        [
+            gl::COLOR_ATTACHMENT0,
+            gl::DEPTH_ATTACHMENT,
+            gl::STENCIL_ATTACHMENT,
+        ]
+    }
+}
+
+fn post_draw_invalidation_attachments(is_default_fbo: bool) -> [u32; 2] {
+    if is_default_fbo {
+        [gl::DEPTH, gl::STENCIL]
+    } else {
+        [gl::DEPTH_ATTACHMENT, gl::STENCIL_ATTACHMENT]
+    }
+}
 
 struct HuaweiLobbyResources {
     program: gl::Program,
@@ -138,34 +158,63 @@ impl HuaweiFramebufferRenderer {
     }
 }
 
+impl Drop for HuaweiFramebufferRenderer {
+    fn drop(&mut self) {
+        unsafe {
+            if self.context.has_current_egl_context()
+                && let Some(resources) = self.resources.borrow_mut().take()
+            {
+                let gl = &self.context.gl_context;
+                gl.delete_program(resources.program);
+                gl.delete_texture(resources.texture);
+            }
+        }
+    }
+}
+
 struct HuaweiStreamResources {
     program: gl::Program,
     view_idx_uloc: gl::UniformLocation,
     surface_texture: gl::Texture,
 }
 
-/// Stream renderer for Huawei's legacy framebuffer-on-acquire path with dual-eye `AHardwareBuffer`
-/// reuse across eye 0 and eye 1.
+/// Stream renderer for Huawei's legacy framebuffer-on-acquire path with LRU `EGLImageKHR`
+/// pooling, framebuffer invalidation, and single-pass GLES FFE inverse-UV remapping.
 pub struct HuaweiStreamRenderer {
     context: Rc<HuaweiEglContext>,
+    base_view_resolution: UVec2,
     view_resolution: UVec2,
+    foveated_encoding: Option<AlvrFoveatedEncodingParams>,
     fix_limited_range: bool,
     resources: RefCell<Option<HuaweiStreamResources>>,
-    imported_frame: RefCell<Option<ImportedHardwareBuffer>>,
+    image_cache: RefCell<HardwareBufferImageCache>,
+    cached_is_default_fbo: Cell<Option<bool>>,
 }
 
 impl HuaweiStreamRenderer {
     pub fn new(
         context: Rc<HuaweiEglContext>,
-        view_resolution: UVec2,
+        base_view_resolution: UVec2,
+        target_view_resolution: UVec2,
+        foveated_encoding: Option<AlvrFoveatedEncodingParams>,
         fix_limited_range: bool,
     ) -> Self {
+        let image_cache = HardwareBufferImageCache::new(Rc::clone(&context));
         Self {
             context,
-            view_resolution,
+            base_view_resolution,
+            view_resolution: target_view_resolution,
+            foveated_encoding,
             fix_limited_range,
             resources: RefCell::new(None),
-            imported_frame: RefCell::new(None),
+            image_cache: RefCell::new(image_cache),
+            cached_is_default_fbo: Cell::new(None),
+        }
+    }
+
+    pub fn clear_hardware_buffer_cache(&self) {
+        unsafe {
+            self.image_cache.borrow_mut().clear();
         }
     }
 
@@ -175,16 +224,42 @@ impl HuaweiStreamRenderer {
         }
 
         let gl = &self.context.gl_context;
-
-        let mut fragment_lines: Vec<&str> = HUAWEI_STREAM_FRAGMENT_SHADER.lines().collect();
-        if self.fix_limited_range {
-            fragment_lines.insert(1, "#line 0 1\n#define FIX_LIMITED_RANGE");
-        }
-
-        let program = create_program(gl, HUAWEI_STREAM_VERTEX_SHADER, &fragment_lines.join("\n"));
+        let fragment_source = build_huawei_stream_fragment_shader(
+            self.base_view_resolution,
+            self.foveated_encoding,
+            self.fix_limited_range,
+        );
+        let program = create_program(gl, HUAWEI_STREAM_VERTEX_SHADER, &fragment_source);
 
         unsafe {
             let surface_texture = ck!(gl.create_texture().unwrap());
+            ck!(gl.active_texture(gl::TEXTURE0));
+            ck!(gl.bind_texture(GL_TEXTURE_EXTERNAL_OES, Some(surface_texture)));
+            ck!(gl.tex_parameter_i32(
+                GL_TEXTURE_EXTERNAL_OES,
+                gl::TEXTURE_MIN_FILTER,
+                gl::LINEAR as i32,
+            ));
+            ck!(gl.tex_parameter_i32(
+                GL_TEXTURE_EXTERNAL_OES,
+                gl::TEXTURE_MAG_FILTER,
+                gl::LINEAR as i32,
+            ));
+            ck!(gl.tex_parameter_i32(
+                GL_TEXTURE_EXTERNAL_OES,
+                gl::TEXTURE_WRAP_S,
+                gl::CLAMP_TO_EDGE as i32,
+            ));
+            ck!(gl.tex_parameter_i32(
+                GL_TEXTURE_EXTERNAL_OES,
+                gl::TEXTURE_WRAP_T,
+                gl::CLAMP_TO_EDGE as i32,
+            ));
+
+            ck!(gl.use_program(Some(program)));
+            if let Some(tex_uloc) = ck!(gl.get_uniform_location(program, "tex")) {
+                ck!(gl.uniform_1_i32(Some(&tex_uloc), 0));
+            }
             let view_idx_uloc = ck!(gl.get_uniform_location(program, "view_idx")).unwrap();
 
             self.resources.replace(Some(HuaweiStreamResources {
@@ -202,6 +277,16 @@ impl HuaweiStreamRenderer {
         let gl = &self.context.gl_context;
 
         unsafe {
+            // Query framebuffer binding only once to avoid per-frame GLES pipeline stalls.
+            let is_default_fbo = match self.cached_is_default_fbo.get() {
+                Some(v) => v,
+                None => {
+                    let is_default = gl.get_parameter_i32(gl::FRAMEBUFFER_BINDING) == 0;
+                    self.cached_is_default_fbo.set(Some(is_default));
+                    is_default
+                }
+            };
+
             gl.disable(gl::SCISSOR_TEST);
             gl.disable(gl::STENCIL_TEST);
             gl.disable(gl::DEPTH_TEST);
@@ -215,12 +300,6 @@ impl HuaweiStreamRenderer {
             );
             gl.color_mask(true, true, true, true);
 
-            if eye == 0
-                && let Some(stale_import) = self.imported_frame.borrow_mut().take()
-            {
-                self.context.release_imported_hardware_buffer(stale_import);
-            }
-
             if hardware_buffer.is_null() {
                 gl.clear_color(0.02, 0.24, 0.32, 1.0);
                 gl.clear(gl::COLOR_BUFFER_BIT);
@@ -229,30 +308,52 @@ impl HuaweiStreamRenderer {
                 let resources = self.resources.borrow();
                 let resources = resources.as_ref().unwrap();
 
-                if self.imported_frame.borrow().is_none() {
-                    self.imported_frame
-                        .replace(self.context.import_ahardwarebuffer_to_texture(
-                            hardware_buffer,
-                            resources.surface_texture,
-                        ));
-                }
+                let bound = {
+                    let mut cache = self.image_cache.borrow_mut();
+                    if eye == 0 || !cache.is_bound(hardware_buffer) {
+                        cache.bind_to_texture(hardware_buffer, resources.surface_texture)
+                    } else {
+                        true
+                    }
+                };
 
-                ck!(gl.use_program(Some(resources.program)));
-                ck!(gl.active_texture(gl::TEXTURE0));
-                ck!(gl.bind_texture(GL_TEXTURE_EXTERNAL_OES, Some(resources.surface_texture)));
-                ck!(gl.bind_sampler(0, None));
-                ck!(gl.uniform_1_i32(Some(&resources.view_idx_uloc), eye as i32));
-                ck!(gl.draw_arrays(gl::TRIANGLE_STRIP, 0, 4));
+                if bound {
+                    ck!(gl.invalidate_framebuffer(
+                        gl::DRAW_FRAMEBUFFER,
+                        &pre_draw_invalidation_attachments(is_default_fbo),
+                    ));
+                    ck!(gl.use_program(Some(resources.program)));
+                    ck!(gl.active_texture(gl::TEXTURE0));
+                    ck!(gl.bind_texture(GL_TEXTURE_EXTERNAL_OES, Some(resources.surface_texture)));
+                    ck!(gl.bind_sampler(0, None));
+                    ck!(gl.uniform_1_i32(Some(&resources.view_idx_uloc), eye as i32));
+                    ck!(gl.draw_arrays(gl::TRIANGLE_STRIP, 0, 4));
+                    ck!(gl.invalidate_framebuffer(
+                        gl::DRAW_FRAMEBUFFER,
+                        &post_draw_invalidation_attachments(is_default_fbo),
+                    ));
+                } else {
+                    gl.clear_color(0.02, 0.24, 0.32, 1.0);
+                    gl.clear(gl::COLOR_BUFFER_BIT);
+                }
             }
 
             gl.flush();
+        }
+    }
+}
 
-            if eye == 1
-                && let Some(imported_frame) = self.imported_frame.borrow_mut().take()
+impl Drop for HuaweiStreamRenderer {
+    fn drop(&mut self) {
+        unsafe {
+            if self.context.has_current_egl_context()
+                && let Some(resources) = self.resources.borrow_mut().take()
             {
-                self.context
-                    .release_imported_hardware_buffer(imported_frame);
+                let gl = &self.context.gl_context;
+                gl.delete_program(resources.program);
+                gl.delete_texture(resources.surface_texture);
             }
+            self.image_cache.borrow_mut().clear();
         }
     }
 }

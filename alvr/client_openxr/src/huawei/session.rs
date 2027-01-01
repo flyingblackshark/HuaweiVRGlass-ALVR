@@ -124,7 +124,7 @@ pub fn run(native_window: *mut c_void) {
             default_view_resolution,
             max_view_resolution,
             refresh_rates: vec![HUAWEI_REFRESH_RATE_HZ],
-            foveated_encoding: false,
+            foveated_encoding: true,
             encoder_high_profile: true,
             encoder_10_bits: false,
             encoder_av1: false,
@@ -206,7 +206,9 @@ pub fn run(native_window: *mut c_void) {
                     swapchains = create_swapchain_pair(&xr_session, resolution, GL_RGBA8);
                     stream_renderer = Some(HuaweiStreamRenderer::new(
                         Rc::clone(&egl_context),
+                        parsed.view_resolution,
                         resolution,
+                        parsed.foveated_encoding_config,
                         !parsed.enable_hdr,
                     ));
                     interaction_context
@@ -242,6 +244,9 @@ pub fn run(native_window: *mut c_void) {
                         );
                 }
                 ClientCoreEvent::DecoderConfig { codec, config_nal } => {
+                    if let Some(renderer) = &stream_renderer {
+                        renderer.clear_hardware_buffer_cache();
+                    }
                     if let Some(cfg) = &stream_config {
                         let (mut sink, source) = video_decoder::create_decoder(
                             VideoDecoderConfig {

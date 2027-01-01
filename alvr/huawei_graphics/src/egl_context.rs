@@ -1,7 +1,21 @@
 use crate::{GL_TEXTURE_EXTERNAL_OES, check_error};
 use glow::{self as gl, HasContext};
 use khronos_egl as egl;
-use std::{ffi::c_void, mem, ptr};
+use std::{collections::VecDeque, ffi::c_void, mem, ptr, rc::Rc};
+
+#[cfg(target_os = "android")]
+#[link(name = "android")]
+unsafe extern "C" {
+    fn AHardwareBuffer_acquire(buffer: *const c_void);
+    fn AHardwareBuffer_release(buffer: *const c_void);
+}
+
+#[cfg(target_os = "android")]
+#[link(name = "EGL")]
+unsafe extern "C" {
+    fn eglGetCurrentContext() -> egl::EGLContext;
+    fn eglGetCurrentDisplay() -> egl::EGLDisplay;
+}
 
 type CreateImageFn = unsafe extern "C" fn(
     egl::EGLDisplay,
@@ -14,8 +28,110 @@ type DestroyImageFn = unsafe extern "C" fn(egl::EGLDisplay, egl::EGLImage) -> eg
 type GetNativeClientBufferFn = unsafe extern "C" fn(*const c_void) -> egl::EGLClientBuffer;
 type ImageTargetTexture2DFn = unsafe extern "C" fn(egl::Enum, egl::EGLImage);
 
-pub(crate) struct ImportedHardwareBuffer {
+const HARDWARE_BUFFER_IMAGE_CACHE_CAPACITY: usize = 16;
+
+struct CachedHardwareBufferEntry {
+    buffer: usize,
     image: egl::EGLImage,
+}
+
+pub(crate) struct HardwareBufferImageCache {
+    context: Rc<HuaweiEglContext>,
+    capacity: usize,
+    entries: VecDeque<CachedHardwareBufferEntry>,
+    bound_buffer: Option<usize>,
+}
+
+impl HardwareBufferImageCache {
+    pub(crate) fn new(context: Rc<HuaweiEglContext>) -> Self {
+        Self {
+            context,
+            capacity: HARDWARE_BUFFER_IMAGE_CACHE_CAPACITY,
+            entries: VecDeque::with_capacity(HARDWARE_BUFFER_IMAGE_CACHE_CAPACITY),
+            bound_buffer: None,
+        }
+    }
+
+    pub(crate) fn is_bound(&self, buffer: *const c_void) -> bool {
+        !buffer.is_null() && self.bound_buffer == Some(buffer as usize)
+    }
+
+    /// # Safety
+    /// `buffer` must be null or point to a valid `AHardwareBuffer`.
+    /// `texture` must be a valid GL texture in the current EGL context.
+    pub(crate) unsafe fn bind_to_texture(
+        &mut self,
+        buffer: *const c_void,
+        texture: gl::Texture,
+    ) -> bool {
+        if buffer.is_null() {
+            return false;
+        }
+
+        let key = buffer as usize;
+        if let Some(index) = self.entries.iter().position(|entry| entry.buffer == key) {
+            let entry = self.entries.remove(index).unwrap();
+            let image = entry.image;
+            self.entries.push_back(entry);
+
+            if self.bound_buffer != Some(key) {
+                unsafe {
+                    self.context
+                        .bind_hardware_buffer_image_to_texture(image, texture);
+                }
+                self.bound_buffer = Some(key);
+            }
+
+            return true;
+        }
+
+        let Some(image) = (unsafe { self.context.create_hardware_buffer_image(buffer) }) else {
+            return false;
+        };
+        unsafe { AHardwareBuffer_acquire(buffer) };
+
+        if self.entries.len() >= self.capacity
+            && let Some(evicted) = self.entries.pop_front()
+        {
+            if self.bound_buffer == Some(evicted.buffer) {
+                self.bound_buffer = None;
+            }
+            unsafe {
+                self.context.destroy_hardware_buffer_image(evicted.image);
+                AHardwareBuffer_release(evicted.buffer as *const c_void);
+            }
+        }
+
+        self.entries
+            .push_back(CachedHardwareBufferEntry { buffer: key, image });
+        unsafe {
+            self.context
+                .bind_hardware_buffer_image_to_texture(image, texture);
+        }
+        self.bound_buffer = Some(key);
+
+        true
+    }
+
+    /// # Safety
+    /// Safe to call without a current EGL context because `eglDestroyImageKHR` only requires display.
+    pub(crate) unsafe fn clear(&mut self) {
+        self.bound_buffer = None;
+        while let Some(entry) = self.entries.pop_front() {
+            unsafe {
+                self.context.destroy_hardware_buffer_image(entry.image);
+                AHardwareBuffer_release(entry.buffer as *const c_void);
+            }
+        }
+    }
+}
+
+impl Drop for HardwareBufferImageCache {
+    fn drop(&mut self) {
+        unsafe {
+            self.clear();
+        }
+    }
 }
 
 /// Direct EGL 1.4 + GLES 3 context matching Huawei HVRSDK 3.5.x's `egl_environment.cpp`.
@@ -125,6 +241,16 @@ impl HuaweiEglContext {
             .expect("failed to restore Huawei EGL context");
     }
 
+    pub fn has_current_egl_context(&self) -> bool {
+        unsafe {
+            let current_context = eglGetCurrentContext();
+            let current_display = eglGetCurrentDisplay();
+            !current_context.is_null()
+                && current_context == self.context.as_ptr()
+                && current_display == self.display.as_ptr()
+        }
+    }
+
     pub fn get_proc_address(&self, name: &str) -> *const c_void {
         self.egl
             .get_proc_address(name)
@@ -132,12 +258,11 @@ impl HuaweiEglContext {
     }
 
     /// # Safety
-    /// `buffer` must be a valid `AHardwareBuffer` pointer and `texture` a valid GL texture.
-    pub(crate) unsafe fn import_ahardwarebuffer_to_texture(
+    /// `buffer` must be a valid `AHardwareBuffer` pointer.
+    pub(crate) unsafe fn create_hardware_buffer_image(
         &self,
         buffer: *const c_void,
-        texture: gl::Texture,
-    ) -> Option<ImportedHardwareBuffer> {
+    ) -> Option<egl::EGLImage> {
         const EGL_NATIVE_BUFFER_ANDROID: u32 = 0x3140;
 
         if buffer.is_null() {
@@ -145,7 +270,10 @@ impl HuaweiEglContext {
         }
 
         let client_buffer = unsafe { (self.get_native_client_buffer)(buffer) };
-        check_error(&self.gl_context, "get_native_client_buffer");
+        if client_buffer.is_null() {
+            alvr_common::warn!("eglGetNativeClientBufferANDROID returned null");
+            return None;
+        }
 
         let image = unsafe {
             (self.create_image)(
@@ -156,27 +284,49 @@ impl HuaweiEglContext {
                 ptr::null(),
             )
         };
-        check_error(&self.gl_context, "create_image");
+        if image.is_null() {
+            alvr_common::warn!("eglCreateImageKHR returned EGL_NO_IMAGE");
+            return None;
+        }
 
+        Some(image)
+    }
+
+    /// # Safety
+    /// `image` must be a valid `EGLImageKHR` and `texture` a valid GL texture in current context.
+    pub(crate) unsafe fn bind_hardware_buffer_image_to_texture(
+        &self,
+        image: egl::EGLImage,
+        texture: gl::Texture,
+    ) {
         unsafe {
             self.gl_context
                 .bind_texture(GL_TEXTURE_EXTERNAL_OES, Some(texture));
         }
+        #[cfg(debug_assertions)]
         check_error(&self.gl_context, "bind texture OES");
 
         unsafe { (self.image_target_texture_2d)(GL_TEXTURE_EXTERNAL_OES, image) };
+        #[cfg(debug_assertions)]
         check_error(&self.gl_context, "image_target_texture_2d");
-
-        Some(ImportedHardwareBuffer { image })
     }
 
     /// # Safety
-    /// `imported_buffer` must have been created by this context and its draw calls submitted.
-    pub(crate) unsafe fn release_imported_hardware_buffer(
-        &self,
-        imported_buffer: ImportedHardwareBuffer,
-    ) {
-        unsafe { (self.destroy_image)(self.display.as_ptr(), imported_buffer.image) };
-        check_error(&self.gl_context, "destroy_image");
+    /// `image` must have been created by this context.
+    pub(crate) unsafe fn destroy_hardware_buffer_image(&self, image: egl::EGLImage) {
+        let destroyed = unsafe { (self.destroy_image)(self.display.as_ptr(), image) };
+        if destroyed == egl::FALSE {
+            alvr_common::warn!("eglDestroyImageKHR returned EGL_FALSE");
+        }
+    }
+}
+
+impl Drop for HuaweiEglContext {
+    fn drop(&mut self) {
+        if self.has_current_egl_context() {
+            let _ = self.egl.make_current(self.display, None, None, None);
+        }
+        let _ = self.egl.destroy_surface(self.display, self.surface);
+        let _ = self.egl.destroy_context(self.display, self.context);
     }
 }

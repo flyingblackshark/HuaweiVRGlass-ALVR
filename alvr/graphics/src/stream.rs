@@ -281,6 +281,10 @@ impl StreamRenderer {
         }
     }
 
+    pub fn clear_hardware_buffer_cache(&self) {
+        self.staging_renderer.clear_hardware_buffer_cache();
+    }
+
     /// Runtime foveation centers must already be encoder-aligned. `None` uses the negotiated centers.
     ///
     /// # Safety
