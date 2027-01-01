@@ -20,6 +20,8 @@ pub const HUAWEI_LOBBY_FRAGMENT_SHADER: &str =
     include_str!("../resources/huawei_lobby_fragment.glsl");
 pub const HUAWEI_STREAM_VERTEX_SHADER: &str =
     include_str!("../resources/huawei_stream_vertex.glsl");
+pub const HUAWEI_STREAM_FFE_VERTEX_SHADER: &str =
+    include_str!("../resources/huawei_stream_ffe_vertex.glsl");
 pub const HUAWEI_STREAM_FRAGMENT_SHADER: &str =
     include_str!("../resources/huawei_stream_fragment.glsl");
 
@@ -100,12 +102,17 @@ mod tests {
             HUAWEI_LOBBY_VERTEX_SHADER,
             HUAWEI_LOBBY_FRAGMENT_SHADER,
             HUAWEI_STREAM_VERTEX_SHADER,
+            HUAWEI_STREAM_FFE_VERTEX_SHADER,
             HUAWEI_STREAM_FRAGMENT_SHADER,
         ] {
             assert!(shader.starts_with("#version 300 es"));
         }
         assert!(HUAWEI_STREAM_FRAGMENT_SHADER.contains("FIX_LIMITED_RANGE"));
         assert!(HUAWEI_STREAM_FRAGMENT_SHADER.contains("precision mediump float;"));
-        assert!(HUAWEI_STREAM_FRAGMENT_SHADER.contains("in highp vec2 eye_uv;"));
+        assert!(HUAWEI_STREAM_FRAGMENT_SHADER.contains("in highp vec2 stereo_uv;"));
+        assert!(HUAWEI_STREAM_FRAGMENT_SHADER.contains("texture(tex, stereo_uv)"));
+        assert!(!HUAWEI_STREAM_FRAGMENT_SHADER.contains("ENABLE_FFE"));
+        assert!(!HUAWEI_STREAM_FRAGMENT_SHADER.contains("sqrt("));
+        assert!(!HUAWEI_STREAM_FRAGMENT_SHADER.contains("view_idx"));
     }
 }
