@@ -33,7 +33,8 @@ private:
     void FillEncodeParams(uint64_t bitrateBps, uint32_t framerate);
     void QueryAndNegotiateEncodeParams();
     void SyncExtParamPointers();
-    void ConfigureBitrateAndVbv(uint64_t bitrateBps, uint32_t framerate);
+    void ConfigureBitrateAndVbv(uint64_t bitrateBps, uint32_t framerate, bool configureVbv);
+    void SyncEncodeParams();
     void UpdateBitrateAndFramerate(uint64_t bitrateBps, uint32_t framerate);
     ID3D11Texture2D* PrepareYuvTexture(ID3D11Texture2D* pTexture);
     void CopyToEncoderSurface(ID3D11Texture2D* srcYuvTex, mfxFrameSurface1* dstSurface);
@@ -62,6 +63,7 @@ private:
     mfxExtVideoSignalInfo m_extVideoSignalInfo;
     mfxExtAV1BitstreamParam m_extAv1BitstreamParam;
     mfxExtAV1TileParam m_extAv1TileParam;
+    mfxExtEncoderResetOption m_extEncoderResetOption;
     std::vector<mfxExtBuffer*> m_extBuffers;
 
     std::vector<mfxU8> m_bitstreamBuf;
