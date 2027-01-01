@@ -812,6 +812,7 @@ void VideoEncoderVPL::CopyToEncoderSurface(
         srcBox.back = 1;
         context->CopySubresourceRegion(dstTex, 0, 0, 0, 0, srcYuvTex, 0, &srcBox);
     }
+    context->Flush();
 }
 
 void VideoEncoderVPL::EncodeAcquiredSurface(
@@ -964,7 +965,6 @@ void VideoEncoderVPL::TransmitDirect(
             Error("VideoEncoderVPL: %s\n", e.what());
             return;
         }
-        m_d3dRender->GetContext()->Flush();
     }
 
     EncodeAcquiredSurface(encSurface, presentationTime, targetTimestampNs, insertIDR);

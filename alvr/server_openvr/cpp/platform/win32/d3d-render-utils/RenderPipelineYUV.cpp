@@ -142,6 +142,15 @@ void RenderPipelineYUV::Render(
 ) {
     ID3D11DeviceContext* context = otherContext != nullptr ? otherContext : mImmediateContext.Get();
 
+    // Bind Pass 1 RTV BEFORE binding input SRVs so D3D11 unbinds the previous pass's RTV
+    // (composition / color-correction / FFR output). Calling PSSetShaderResources while the
+    // input texture is still bound as an active RTV triggers D3D11 hazard prevention, which
+    // silently forces PS SRV slot 0 to NULL and produces an all-black YUV frame.
+    ID3D11RenderTargetView* rtvY
+        = overrideRtvY != nullptr ? overrideRtvY : mRenderTargetViewY.Get();
+    context->OMSetRenderTargets(1, &rtvY, nullptr);
+    context->OMSetBlendState(nullptr, nullptr, 0xffffffff);
+
     if (mShaderBuffer != nullptr) {
         context->PSSetConstantBuffers(0, 1, mShaderBuffer.GetAddressOf());
     }
@@ -161,14 +170,10 @@ void RenderPipelineYUV::Render(
     }
     context->PSSetSamplers(0, 1, mSamplerLinear.GetAddressOf());
 
-    context->OMSetBlendState(nullptr, nullptr, 0xffffffff);
     context->VSSetShader(mVertexShader.Get(), nullptr, 0);
     context->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP);
 
-    // Pass 1: Full-resolution luminance (Y) plane
-    ID3D11RenderTargetView* rtvY
-        = overrideRtvY != nullptr ? overrideRtvY : mRenderTargetViewY.Get();
-    context->OMSetRenderTargets(1, &rtvY, nullptr);
+    // Pass 1: Full-resolution luminance (Y) plane (rtvY already bound above)
     context->RSSetViewports(1, &mViewportY);
     context->PSSetShader(mPixelShaderY.Get(), nullptr, 0);
     context->Draw(4, 0);
@@ -181,12 +186,14 @@ void RenderPipelineYUV::Render(
     context->PSSetShader(mPixelShaderUV.Get(), nullptr, 0);
     context->Draw(4, 0);
 
+    // Unbind YUV RTV and input SRVs so encoder copies and the next frame's composition pass
+    // start with clean D3D11 resource state.
+    ID3D11RenderTargetView* nullRtv = nullptr;
+    context->OMSetRenderTargets(1, &nullRtv, nullptr);
     if (numInputViews > 0) {
         std::vector<ID3D11ShaderResourceView*> nullSrvs(numInputViews, nullptr);
         context->PSSetShaderResources(0, numInputViews, nullSrvs.data());
     }
-    ID3D11RenderTargetView* nullRtv = nullptr;
-    context->OMSetRenderTargets(1, &nullRtv, nullptr);
 
     if (mGenerateMipmaps && overrideRtvY == nullptr && overrideRtvUV == nullptr) {
         context->GenerateMips(mRenderTargetResourceViewY.Get());
