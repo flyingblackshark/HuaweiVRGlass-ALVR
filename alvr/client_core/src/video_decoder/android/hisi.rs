@@ -11,15 +11,24 @@ use std::{collections::VecDeque, sync::Arc, time::Duration};
 
 pub const AVC_DECODER_NAME: &str = "OMX.hisi.video.decoder.avc";
 pub const HEVC_DECODER_NAME: &str = "OMX.hisi.video.decoder.hevc";
-pub const INPUT_DEQUEUE_TIMEOUT: Duration = Duration::from_millis(5);
+pub const INPUT_DEQUEUE_TIMEOUT: Duration = Duration::from_millis(15);
 pub const OUTPUT_DEQUEUE_TIMEOUT: Duration = Duration::from_millis(20);
-pub const IMAGE_READER_MAX_IMAGES: usize = 4;
+pub const IMAGE_READER_MAX_IMAGES: usize = 5;
 pub const MAX_BOUNDED_OPERATING_RATE: i32 = 240;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum OptionDecision {
     Apply,
+    Clamp(MediacodecProperty),
     Skip(&'static str),
+}
+
+pub fn output_error_backoff(error_counter: u32) -> Duration {
+    match error_counter {
+        0 | 1 => Duration::from_millis(2),
+        2 => Duration::from_millis(5),
+        _ => Duration::from_millis(10),
+    }
 }
 
 pub fn decoder_name_for_codec(codec: CodecType) -> Option<&'static str> {
@@ -41,28 +50,49 @@ pub fn filter_mediacodec_option(key: &str, prop: &MediacodecProperty) -> OptionD
 
     match key {
         "priority" => OptionDecision::Apply,
-        "operating-rate" => {
-            let is_bounded = match prop.ty {
-                MediacodecPropType::Int32 => prop
-                    .value
-                    .parse::<i32>()
-                    .is_ok_and(|rate| (1..=MAX_BOUNDED_OPERATING_RATE).contains(&rate)),
-                MediacodecPropType::Int64 => prop
-                    .value
-                    .parse::<i64>()
-                    .is_ok_and(|rate| (1..=i64::from(MAX_BOUNDED_OPERATING_RATE)).contains(&rate)),
-                MediacodecPropType::Float => prop.value.parse::<f32>().is_ok_and(|rate| {
-                    rate.is_finite() && rate > 0.0 && rate <= MAX_BOUNDED_OPERATING_RATE as f32
-                }),
-                MediacodecPropType::String => false,
-            };
-
-            if is_bounded {
-                OptionDecision::Apply
-            } else {
-                OptionDecision::Skip("unbounded or invalid operating-rate")
-            }
-        }
+        "operating-rate" => match prop.ty {
+            MediacodecPropType::Int32 => match prop.value.parse::<i32>() {
+                Ok(rate) if (1..=MAX_BOUNDED_OPERATING_RATE).contains(&rate) => {
+                    OptionDecision::Apply
+                }
+                Ok(rate) if rate > MAX_BOUNDED_OPERATING_RATE => {
+                    OptionDecision::Clamp(MediacodecProperty {
+                        ty: MediacodecPropType::Int32,
+                        value: MAX_BOUNDED_OPERATING_RATE.to_string(),
+                    })
+                }
+                _ => OptionDecision::Skip("invalid operating-rate"),
+            },
+            MediacodecPropType::Int64 => match prop.value.parse::<i64>() {
+                Ok(rate) if (1..=i64::from(MAX_BOUNDED_OPERATING_RATE)).contains(&rate) => {
+                    OptionDecision::Apply
+                }
+                Ok(rate) if rate > i64::from(MAX_BOUNDED_OPERATING_RATE) => {
+                    OptionDecision::Clamp(MediacodecProperty {
+                        ty: MediacodecPropType::Int64,
+                        value: MAX_BOUNDED_OPERATING_RATE.to_string(),
+                    })
+                }
+                _ => OptionDecision::Skip("invalid operating-rate"),
+            },
+            MediacodecPropType::Float => match prop.value.parse::<f32>() {
+                Ok(rate)
+                    if rate.is_finite()
+                        && rate > 0.0
+                        && rate <= MAX_BOUNDED_OPERATING_RATE as f32 =>
+                {
+                    OptionDecision::Apply
+                }
+                Ok(rate) if rate.is_finite() && rate > MAX_BOUNDED_OPERATING_RATE as f32 => {
+                    OptionDecision::Clamp(MediacodecProperty {
+                        ty: MediacodecPropType::Float,
+                        value: MAX_BOUNDED_OPERATING_RATE.to_string(),
+                    })
+                }
+                _ => OptionDecision::Skip("invalid operating-rate"),
+            },
+            MediacodecPropType::String => OptionDecision::Skip("invalid operating-rate"),
+        },
         _ => OptionDecision::Skip("not in HiSilicon allowlist"),
     }
 }
@@ -92,8 +122,9 @@ impl HuaweiDecoderProfile {
 
     pub fn queue_capacity(&self, default_capacity: usize) -> usize {
         if self.enabled {
-            // acquire_latest_image needs at least two unacquired slots to discard stale frames.
-            IMAGE_READER_MAX_IMAGES.saturating_sub(2).max(1)
+            // Reserve 1 slot for `retained_frame` and 2 unacquired slots so `acquire_latest_image`
+            // can discard stale frames without exhausting the ImageReader pool.
+            IMAGE_READER_MAX_IMAGES.saturating_sub(3).max(1)
         } else {
             default_capacity
         }
@@ -200,6 +231,27 @@ mod tests {
         }
     }
 
+    fn int64_prop(value: i64) -> MediacodecProperty {
+        MediacodecProperty {
+            ty: MediacodecPropType::Int64,
+            value: value.to_string(),
+        }
+    }
+
+    fn float_prop(value: &str) -> MediacodecProperty {
+        MediacodecProperty {
+            ty: MediacodecPropType::Float,
+            value: value.to_string(),
+        }
+    }
+
+    fn string_prop(value: &str) -> MediacodecProperty {
+        MediacodecProperty {
+            ty: MediacodecPropType::String,
+            value: value.to_string(),
+        }
+    }
+
     #[test]
     fn maps_supported_codecs_to_hisilicon_decoders() {
         assert_eq!(
@@ -226,13 +278,137 @@ mod tests {
             filter_mediacodec_option("operating-rate", &int32_prop(70)),
             OptionDecision::Apply
         );
-        assert!(matches!(
+        assert_eq!(
             filter_mediacodec_option("operating-rate", &int32_prop(i32::MAX)),
-            OptionDecision::Skip(_)
-        ));
+            OptionDecision::Clamp(int32_prop(MAX_BOUNDED_OPERATING_RATE))
+        );
         assert!(matches!(
             filter_mediacodec_option("vendor.qti-ext-dec-low-latency.enable", &int32_prop(1)),
             OptionDecision::Skip(_)
         ));
+    }
+
+    #[test]
+    fn clamps_and_validates_operating_rate_options() {
+        // Int32: positive <= 240 applies, > 240 clamps, <= 0 or unparseable skips.
+        assert_eq!(
+            filter_mediacodec_option("operating-rate", &int32_prop(1)),
+            OptionDecision::Apply
+        );
+        assert_eq!(
+            filter_mediacodec_option("operating-rate", &int32_prop(MAX_BOUNDED_OPERATING_RATE)),
+            OptionDecision::Apply
+        );
+        assert_eq!(
+            filter_mediacodec_option(
+                "operating-rate",
+                &int32_prop(MAX_BOUNDED_OPERATING_RATE + 1)
+            ),
+            OptionDecision::Clamp(int32_prop(MAX_BOUNDED_OPERATING_RATE))
+        );
+        assert_eq!(
+            filter_mediacodec_option("operating-rate", &int32_prop(i32::MAX)),
+            OptionDecision::Clamp(int32_prop(MAX_BOUNDED_OPERATING_RATE))
+        );
+        assert!(matches!(
+            filter_mediacodec_option("operating-rate", &int32_prop(0)),
+            OptionDecision::Skip(_)
+        ));
+        assert!(matches!(
+            filter_mediacodec_option("operating-rate", &int32_prop(-1)),
+            OptionDecision::Skip(_)
+        ));
+        assert!(matches!(
+            filter_mediacodec_option("operating-rate", &int32_prop(i32::MIN)),
+            OptionDecision::Skip(_)
+        ));
+        assert!(matches!(
+            filter_mediacodec_option(
+                "operating-rate",
+                &MediacodecProperty {
+                    ty: MediacodecPropType::Int32,
+                    value: "not-a-number".to_string(),
+                }
+            ),
+            OptionDecision::Skip(_)
+        ));
+
+        // Int64: positive <= 240 applies, > 240 clamps, <= 0 skips.
+        assert_eq!(
+            filter_mediacodec_option("operating-rate", &int64_prop(120)),
+            OptionDecision::Apply
+        );
+        assert_eq!(
+            filter_mediacodec_option("operating-rate", &int64_prop(i64::MAX)),
+            OptionDecision::Clamp(int64_prop(i64::from(MAX_BOUNDED_OPERATING_RATE)))
+        );
+        assert!(matches!(
+            filter_mediacodec_option("operating-rate", &int64_prop(0)),
+            OptionDecision::Skip(_)
+        ));
+        assert!(matches!(
+            filter_mediacodec_option("operating-rate", &int64_prop(-10)),
+            OptionDecision::Skip(_)
+        ));
+
+        // Float: finite positive <= 240 applies, finite > 240 clamps, non-positive or non-finite skips.
+        assert_eq!(
+            filter_mediacodec_option("operating-rate", &float_prop("240.0")),
+            OptionDecision::Apply
+        );
+        assert_eq!(
+            filter_mediacodec_option("operating-rate", &float_prop("300.5")),
+            OptionDecision::Clamp(float_prop(&MAX_BOUNDED_OPERATING_RATE.to_string()))
+        );
+        for invalid in ["0.0", "-1.0", "NaN", "inf", "-inf", "abc"] {
+            assert!(
+                matches!(
+                    filter_mediacodec_option("operating-rate", &float_prop(invalid)),
+                    OptionDecision::Skip(_)
+                ),
+                "expected float operating-rate {invalid} to be skipped"
+            );
+        }
+
+        // String is always skipped.
+        assert!(matches!(
+            filter_mediacodec_option("operating-rate", &string_prop("240")),
+            OptionDecision::Skip(_)
+        ));
+    }
+
+    #[test]
+    fn huawei_queue_capacity_preserves_image_reader_slot_invariants() {
+        let huawei = HuaweiDecoderProfile {
+            enabled: true,
+            use_hisi_decoder: true,
+        };
+        let max_images = huawei.image_reader_max_images(10);
+        let capacity = huawei.queue_capacity(10);
+
+        assert_eq!(max_images, IMAGE_READER_MAX_IMAGES);
+        assert_eq!(max_images, 5);
+        assert_eq!(capacity, 2);
+        // 1 slot pinned by `retained_frame` + 2 unacquired slots for `acquire_latest_image`.
+        assert!(capacity + 1 + 2 <= max_images);
+        assert_eq!(huawei.input_dequeue_timeout(), Duration::from_millis(15));
+
+        let non_huawei = HuaweiDecoderProfile {
+            enabled: false,
+            use_hisi_decoder: false,
+        };
+        assert_eq!(non_huawei.image_reader_max_images(10), 10);
+        assert_eq!(non_huawei.queue_capacity(4), 4);
+        assert_eq!(non_huawei.input_dequeue_timeout(), Duration::ZERO);
+    }
+
+    #[test]
+    fn caps_output_error_backoff_durations() {
+        assert_eq!(output_error_backoff(1), Duration::from_millis(2));
+        assert_eq!(output_error_backoff(2), Duration::from_millis(5));
+        assert_eq!(output_error_backoff(3), Duration::from_millis(10));
+        assert_eq!(output_error_backoff(4), Duration::from_millis(10));
+        assert_eq!(output_error_backoff(10), Duration::from_millis(10));
+        assert_eq!(output_error_backoff(u32::MAX), Duration::from_millis(10));
     }
 }
