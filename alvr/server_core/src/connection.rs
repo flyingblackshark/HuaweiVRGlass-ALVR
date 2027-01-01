@@ -1173,6 +1173,7 @@ fn connection_pipeline(
     let control_sender = Arc::new(Mutex::new(
         socket.request_stream(CONTROL, SocketTransport::Tcp),
     ));
+    *ctx.control_sender.lock() = Some(Arc::clone(&control_sender));
 
     let real_time_update_thread = thread::spawn({
         let control_sender = Arc::clone(&control_sender);
@@ -1502,6 +1503,7 @@ fn connection_pipeline(
     // This requests shutdown from threads
     *ctx.video_channel_sender.lock() = None;
     *ctx.haptics_sender.lock() = None;
+    *ctx.control_sender.lock() = None;
 
     *ctx.video_recording_file.lock() = None;
 

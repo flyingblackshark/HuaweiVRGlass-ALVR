@@ -111,6 +111,7 @@ pub struct ConnectionContext {
     bitrate_manager: Mutex<BitrateManager>,
     tracking_manager: RwLock<TrackingManager>,
     decoder_config: Mutex<Option<DecoderInitializationConfig>>,
+    control_sender: Mutex<Option<Arc<Mutex<StreamSender<ServerControlPacket>>>>>,
     video_mirror_sender: Mutex<Option<broadcast::Sender<Vec<u8>>>>,
     video_recording_file: Mutex<Option<File>>,
     connection_threads: Mutex<Vec<JoinHandle<()>>>,
@@ -120,7 +121,12 @@ pub struct ConnectionContext {
 }
 
 pub fn create_recording_file(connection_context: &ConnectionContext, settings: &Settings) {
-    let codec = settings.video.preferred_codec;
+    let codec = connection_context
+        .decoder_config
+        .lock()
+        .as_ref()
+        .map(|config| config.codec)
+        .unwrap_or(settings.video.preferred_codec);
     let ext = match codec {
         CodecType::H264 => "h264",
         CodecType::Hevc => "h265",
@@ -229,6 +235,7 @@ impl ServerCoreContext {
                 initial_settings.connection.statistics_history_size,
             )),
             decoder_config: Mutex::new(None),
+            control_sender: Mutex::new(None),
             video_mirror_sender: Mutex::new(None),
             video_recording_file: Mutex::new(None),
             connection_threads: Mutex::new(Vec::new()),
@@ -376,6 +383,26 @@ impl ServerCoreContext {
     pub fn set_video_config_nals(&self, config_buffer: Vec<u8>, codec: CodecType) {
         dbg_server_core!("set_video_config_nals");
 
+        let preferred_codec = SESSION_MANAGER.read().settings().video.preferred_codec;
+        if codec != preferred_codec {
+            if preferred_codec == CodecType::H264 && codec == CodecType::Hevc {
+                warn!(
+                    "Encoder initialized with {codec:?} instead of preferred {preferred_codec:?} \
+                     (e.g. Intel VPL / Quick Sync H.264 -> HEVC override). Propagating {codec:?} \
+                     decoder configuration to the client; Huawei VR Glass will bypass the \
+                     HiSilicon H.264 decoder (OMX.hisi.video.decoder.avc) and use generic Android \
+                     MediaCodec HEVC decoding. If decoding is unstable on your Huawei phone, \
+                     enable 'Force software encoding' in Video -> Encoder -> Software (GPL build) \
+                     to force H.264."
+                );
+            } else {
+                warn!(
+                    "Encoder initialized with {codec:?} instead of preferred {preferred_codec:?}. \
+                     Propagating {codec:?} decoder configuration to the client."
+                );
+            }
+        }
+
         if let Some(sender) = &*self.connection_context.video_mirror_sender.lock() {
             sender.send(config_buffer.clone()).ok();
         }
@@ -384,11 +411,26 @@ impl ServerCoreContext {
             file.write_all(&config_buffer).ok();
         }
 
-        *self.connection_context.decoder_config.lock() = Some(DecoderInitializationConfig {
+        let new_config = DecoderInitializationConfig {
             codec,
             config_buffer,
             ext_str: String::new(),
-        });
+        };
+        let changed = {
+            let mut decoder_config = self.connection_context.decoder_config.lock();
+            let changed = decoder_config.as_ref() != Some(&new_config);
+            *decoder_config = Some(new_config.clone());
+            changed
+        };
+
+        if changed
+            && let Some(control_sender) = self.connection_context.control_sender.lock().clone()
+        {
+            control_sender
+                .lock()
+                .send_header(&ServerControlPacket::DecoderConfig(new_config))
+                .ok();
+        }
     }
 
     pub fn send_video_nal(
