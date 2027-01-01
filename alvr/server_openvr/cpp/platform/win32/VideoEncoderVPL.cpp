@@ -7,8 +7,14 @@
 #include "alvr_server/bindings.h"
 
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <cstring>
+#include <mmsystem.h>
+
+#ifdef _MSC_VER
+#pragma comment(lib, "winmm.lib")
+#endif
 
 using Microsoft::WRL::ComPtr;
 
@@ -16,11 +22,15 @@ namespace {
 
 constexpr UINT INTEL_VENDOR_ID = 0x8086;
 constexpr mfxU32 SYNC_TIMEOUT_MS = 1000;
+constexpr int MAX_SYNC_RETRIES = 10;
+constexpr auto MAX_SYNC_ELAPSED = std::chrono::milliseconds(3000);
 constexpr mfxU32 MIN_BITSTREAM_BUFFER_BYTES = 4 * 1024 * 1024;
 constexpr int MAX_DEVICE_BUSY_RETRIES = 100;
 // Fixed BRCParamMultiplier covers TargetKbps/MaxKbps up to 65535 * 16 = 1,048,560 Kbps (> 1 Gbps)
 // without changing the multiplier at runtime during MFXVideoENCODE_Reset.
 constexpr mfxU16 FIXED_BRC_PARAM_MULTIPLIER = 16;
+constexpr int DEVICE_BUSY_YIELD_RETRIES = 2;
+constexpr size_t MAX_PENDING_TIMESTAMPS = 32;
 
 inline mfxU16 Align16(int value) { return static_cast<mfxU16>((value + 15) & ~15); }
 
@@ -328,6 +338,43 @@ void LogAdjustedEncodeParams(
     }
 }
 
+class ScopedTimerPeriod {
+public:
+    explicit ScopedTimerPeriod(UINT periodMs)
+        : m_periodMs(periodMs)
+        , m_active(false) { }
+
+    void Activate() {
+        if (!m_active && m_periodMs > 0) {
+            m_active = (timeBeginPeriod(m_periodMs) == TIMERR_NOERROR);
+        }
+    }
+
+    ~ScopedTimerPeriod() {
+        if (m_active) {
+            timeEndPeriod(m_periodMs);
+        }
+    }
+
+    ScopedTimerPeriod(const ScopedTimerPeriod&) = delete;
+    ScopedTimerPeriod& operator=(const ScopedTimerPeriod&) = delete;
+
+private:
+    UINT m_periodMs;
+    bool m_active;
+};
+
+UINT ResolveDstArraySlice(UINT arraySize) {
+    if (arraySize <= 1) {
+        return 0;
+    }
+
+    // Do not dereference opaque oneVPL 2.x Data.MemId handles; fail cleanly instead of risking UB.
+    throw MakeException(
+        "Unsupported D3D11 Texture2DArray encode surface (ArraySize=%u)", arraySize
+    );
+}
+
 } // namespace
 
 VideoEncoderVPL::VideoEncoderVPL(std::shared_ptr<CD3DRender> d3dRender, int width, int height)
@@ -342,6 +389,7 @@ VideoEncoderVPL::VideoEncoderVPL(std::shared_ptr<CD3DRender> d3dRender, int widt
     , m_useFullRange(true)
     , m_mfxCodecId(0)
     , m_forceNextIdr(false)
+    , m_timerResolution(1)
     , m_loader(nullptr)
     , m_session(nullptr)
     , m_encoderInitialized(false)
@@ -368,6 +416,12 @@ void VideoEncoderVPL::Initialize() {
     );
 
     try {
+        TIMECAPS tc = {};
+        m_timerResolution = (timeGetDevCaps(&tc, sizeof(tc)) == TIMERR_NOERROR && tc.wPeriodMin > 0)
+            ? tc.wPeriodMin
+            : 1;
+        m_pendingTimestamps.clear();
+
         if (!m_d3dRender || !m_d3dRender->GetDevice() || !m_d3dRender->GetContext()) {
             throw MakeException("D3D11 device is not initialized");
         }
@@ -1311,6 +1365,8 @@ void VideoEncoderVPL::UpdateBitrateAndFramerate(uint64_t bitrateBps, uint32_t fr
     );
     MFXVideoENCODE_Close(m_session);
     m_encoderInitialized = false;
+    m_pendingTimestamps.clear();
+    m_pendingTimestamps.clear();
 
     // Recalculate VBV on full Close+Init fallback so large upward Adaptive ramps are not starved.
     ConfigureBitrateAndVbv(m_bitrateBps, static_cast<uint32_t>(m_refreshRate), true);
@@ -1395,11 +1451,25 @@ void VideoEncoderVPL::CopyToEncoderSurface(
 
     ID3D11DeviceContext* context = m_d3dRender->GetContext();
     if (srcDesc.Width == dstDesc.Width && srcDesc.Height == dstDesc.Height
-        && srcDesc.Format == dstDesc.Format && dstDesc.ArraySize == 1) {
+        && srcDesc.Format == dstDesc.Format && srcDesc.ArraySize == 1 && dstDesc.ArraySize == 1
+        && srcDesc.MipLevels == dstDesc.MipLevels) {
         context->CopyResource(dstTex, srcYuvTex);
     } else {
-        UINT copyWidth = std::min(srcDesc.Width, dstDesc.Width) & ~1U;
-        UINT copyHeight = std::min(srcDesc.Height, dstDesc.Height) & ~1U;
+        const UINT arraySlice = ResolveDstArraySlice(dstDesc.ArraySize);
+        const UINT dstSubresource
+            = D3D11CalcSubresource(0, arraySlice, std::max<UINT>(1, dstDesc.MipLevels));
+        const UINT copyWidth = std::min(srcDesc.Width, dstDesc.Width) & ~1U;
+        const UINT copyHeight = std::min(srcDesc.Height, dstDesc.Height) & ~1U;
+        if (copyWidth == 0 || copyHeight == 0) {
+            throw MakeException(
+                "Invalid YUV surface copy dimensions (src=%ux%u, dst=%ux%u)",
+                srcDesc.Width,
+                srcDesc.Height,
+                dstDesc.Width,
+                dstDesc.Height
+            );
+        }
+
         D3D11_BOX srcBox = {};
         srcBox.left = 0;
         srcBox.top = 0;
@@ -1407,8 +1477,60 @@ void VideoEncoderVPL::CopyToEncoderSurface(
         srcBox.right = copyWidth;
         srcBox.bottom = copyHeight;
         srcBox.back = 1;
-        context->CopySubresourceRegion(dstTex, 0, 0, 0, 0, srcYuvTex, 0, &srcBox);
+        context->CopySubresourceRegion(dstTex, dstSubresource, 0, 0, 0, srcYuvTex, 0, &srcBox);
+
+        // Replicate the last 2 valid columns/rows into any Align16 padding border
+        // (2-pixel aligned boxes are required for 4:2:0 NV12/P010 subresources).
+        if (copyWidth >= 2 && copyHeight >= 2) {
+            if (dstDesc.Width > copyWidth) {
+                D3D11_BOX padColBox = {};
+                padColBox.left = copyWidth - 2;
+                padColBox.top = 0;
+                padColBox.front = 0;
+                padColBox.right = copyWidth;
+                padColBox.bottom = copyHeight;
+                padColBox.back = 1;
+                for (UINT x = copyWidth; x + 2 <= dstDesc.Width; x += 2) {
+                    context->CopySubresourceRegion(
+                        dstTex, dstSubresource, x, 0, 0, srcYuvTex, 0, &padColBox
+                    );
+                }
+            }
+
+            if (dstDesc.Height > copyHeight) {
+                D3D11_BOX padRowBox = {};
+                padRowBox.left = 0;
+                padRowBox.top = copyHeight - 2;
+                padRowBox.front = 0;
+                padRowBox.right = copyWidth;
+                padRowBox.bottom = copyHeight;
+                padRowBox.back = 1;
+                for (UINT y = copyHeight; y + 2 <= dstDesc.Height; y += 2) {
+                    context->CopySubresourceRegion(
+                        dstTex, dstSubresource, 0, y, 0, srcYuvTex, 0, &padRowBox
+                    );
+                }
+
+                if (dstDesc.Width > copyWidth) {
+                    D3D11_BOX padCornerBox = {};
+                    padCornerBox.left = copyWidth - 2;
+                    padCornerBox.top = copyHeight - 2;
+                    padCornerBox.front = 0;
+                    padCornerBox.right = copyWidth;
+                    padCornerBox.bottom = copyHeight;
+                    padCornerBox.back = 1;
+                    for (UINT y = copyHeight; y + 2 <= dstDesc.Height; y += 2) {
+                        for (UINT x = copyWidth; x + 2 <= dstDesc.Width; x += 2) {
+                            context->CopySubresourceRegion(
+                                dstTex, dstSubresource, x, y, 0, srcYuvTex, 0, &padCornerBox
+                            );
+                        }
+                    }
+                }
+            }
+        }
     }
+
     context->Flush();
 }
 
@@ -1455,6 +1577,11 @@ void VideoEncoderVPL::Transmit(
 
     encSurface->Data.TimeStamp = presentationTime;
 
+    if (m_pendingTimestamps.size() >= MAX_PENDING_TIMESTAMPS) {
+        m_pendingTimestamps.pop_front();
+    }
+    m_pendingTimestamps.emplace_back(presentationTime, targetTimestampNs);
+
     bool forceIdr = insertIDR || m_forceNextIdr;
     m_forceNextIdr = false;
 
@@ -1468,28 +1595,48 @@ void VideoEncoderVPL::Transmit(
     m_bitstream.DataLength = 0;
 
     mfxSyncPoint syncp = nullptr;
-    for (int attempt = 0; attempt < MAX_DEVICE_BUSY_RETRIES; ++attempt) {
-        sts = MFXVideoENCODE_EncodeFrameAsync(
-            m_session, forceIdr ? &encodeCtrl : nullptr, encSurface, &m_bitstream, &syncp
-        );
-        if (sts == MFX_WRN_DEVICE_BUSY) {
-            Sleep(1);
-            continue;
+    {
+        ScopedTimerPeriod timerPeriod(m_timerResolution);
+        for (int attempt = 0; attempt < MAX_DEVICE_BUSY_RETRIES; ++attempt) {
+            sts = MFXVideoENCODE_EncodeFrameAsync(
+                m_session, forceIdr ? &encodeCtrl : nullptr, encSurface, &m_bitstream, &syncp
+            );
+            if (sts == MFX_WRN_DEVICE_BUSY) {
+                if (attempt < DEVICE_BUSY_YIELD_RETRIES) {
+                    SwitchToThread();
+                } else {
+                    timerPeriod.Activate();
+                    Sleep(1);
+                }
+                continue;
+            }
+            if (sts == MFX_ERR_NOT_ENOUGH_BUFFER) {
+                size_t newSize = m_bitstreamBuf.size() * 2;
+                Warn(
+                    "VideoEncoderVPL: Bitstream buffer too small, resizing to %zu bytes\n", newSize
+                );
+                m_bitstreamBuf.resize(newSize);
+                m_bitstream.Data = m_bitstreamBuf.data();
+                m_bitstream.MaxLength = static_cast<mfxU32>(m_bitstreamBuf.size());
+                m_bitstream.DataOffset = 0;
+                m_bitstream.DataLength = 0;
+                continue;
+            }
+            break;
         }
-        if (sts == MFX_ERR_NOT_ENOUGH_BUFFER) {
-            size_t newSize = m_bitstreamBuf.size() * 2;
-            Warn("VideoEncoderVPL: Bitstream buffer too small, resizing to %zu bytes\n", newSize);
-            m_bitstreamBuf.resize(newSize);
-            m_bitstream.Data = m_bitstreamBuf.data();
-            m_bitstream.MaxLength = static_cast<mfxU32>(m_bitstreamBuf.size());
-            m_bitstream.DataOffset = 0;
-            m_bitstream.DataLength = 0;
-            continue;
-        }
-        break;
     }
 
     if (sts == MFX_ERR_MORE_DATA) {
+        return;
+    }
+    if (sts == MFX_WRN_DEVICE_BUSY) {
+        Warn(
+            "VideoEncoderVPL: MFXVideoENCODE_EncodeFrameAsync remained busy after %d retries\n",
+            MAX_DEVICE_BUSY_RETRIES
+        );
+        if (!m_pendingTimestamps.empty()) {
+            m_pendingTimestamps.pop_back();
+        }
         return;
     }
     if (sts < MFX_ERR_NONE) {
@@ -1498,16 +1645,38 @@ void VideoEncoderVPL::Transmit(
             MfxStatusToString(sts),
             sts
         );
+        if (!m_pendingTimestamps.empty()) {
+            m_pendingTimestamps.pop_back();
+        }
         return;
     }
     if (!syncp) {
+        if (!m_pendingTimestamps.empty()) {
+            m_pendingTimestamps.pop_back();
+        }
         return;
     }
 
+    const auto syncStart = std::chrono::steady_clock::now();
+    int syncAttempts = 0;
     do {
         sts = MFXVideoCORE_SyncOperation(m_session, syncp, SYNC_TIMEOUT_MS);
-    } while (sts == MFX_WRN_IN_EXECUTION);
+        ++syncAttempts;
+    } while (sts == MFX_WRN_IN_EXECUTION && syncAttempts < MAX_SYNC_RETRIES
+             && (std::chrono::steady_clock::now() - syncStart) < MAX_SYNC_ELAPSED);
 
+    if (sts == MFX_WRN_IN_EXECUTION) {
+        auto elapsedMs = std::chrono::duration_cast<std::chrono::milliseconds>(
+                             std::chrono::steady_clock::now() - syncStart
+        )
+                             .count();
+        Error(
+            "VideoEncoderVPL: MFXVideoCORE_SyncOperation timed out after %d attempts (%lld ms)\n",
+            syncAttempts,
+            static_cast<long long>(elapsedMs)
+        );
+        return;
+    }
     if (sts < MFX_ERR_NONE) {
         Error(
             "VideoEncoderVPL: MFXVideoCORE_SyncOperation failed: %s (%d)\n",
@@ -1521,12 +1690,25 @@ void VideoEncoderVPL::Transmit(
         return;
     }
 
+    uint64_t outputTimestampNs = targetTimestampNs;
+    if (m_bitstream.TimeStamp != static_cast<mfxU64>(MFX_TIMESTAMP_UNKNOWN)) {
+        auto it = std::find_if(
+            m_pendingTimestamps.begin(),
+            m_pendingTimestamps.end(),
+            [ts = m_bitstream.TimeStamp](const auto& entry) { return entry.first == ts; }
+        );
+        if (it != m_pendingTimestamps.end()) {
+            outputTimestampNs = it->second;
+            m_pendingTimestamps.erase(it);
+        }
+    }
+
     uint8_t* data = m_bitstream.Data + m_bitstream.DataOffset;
     int len = static_cast<int>(m_bitstream.DataLength);
     bool isIdr = forceIdr || ((m_bitstream.FrameType & MFX_FRAMETYPE_IDR) != 0)
         || (m_codec == ALVR_CODEC_AV1 && ((m_bitstream.FrameType & MFX_FRAMETYPE_I) != 0));
 
-    ParseFrameNals(m_codec, data, len, targetTimestampNs, isIdr);
+    ParseFrameNals(m_codec, data, len, outputTimestampNs, isIdr);
 }
 
 void VideoEncoderVPL::Shutdown() {
@@ -1554,6 +1736,7 @@ void VideoEncoderVPL::Shutdown() {
 
     m_bitstreamBuf.clear();
     m_bitstream = {};
+    m_pendingTimestamps.clear();
     m_extBuffers.clear();
     SyncExtParamPointers();
 }

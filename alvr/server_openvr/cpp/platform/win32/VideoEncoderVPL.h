@@ -4,8 +4,10 @@
 #include <cstdint>
 #include <d3d11.h>
 #include <d3d11_1.h>
+#include <deque>
 #include <dxgi.h>
 #include <memory>
+#include <utility>
 #include <vector>
 #include <vpl/mfx.h>
 #include <wrl/client.h>
@@ -51,6 +53,7 @@ private:
     bool m_useFullRange;
     mfxU32 m_mfxCodecId;
     bool m_forceNextIdr;
+    UINT m_timerResolution;
 
     mfxLoader m_loader;
     mfxSession m_session;
@@ -68,6 +71,7 @@ private:
 
     std::vector<mfxU8> m_bitstreamBuf;
     mfxBitstream m_bitstream;
+    std::deque<std::pair<mfxU64, uint64_t>> m_pendingTimestamps;
 
     // Fallback D3D11 Video Processor for GPU SDR RGBA -> NV12 / P010 conversion
     Microsoft::WRL::ComPtr<ID3D11VideoDevice> m_videoDevice;
