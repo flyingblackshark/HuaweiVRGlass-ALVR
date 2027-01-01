@@ -186,7 +186,7 @@ pub struct MultiplexedTcpReader {
     max_packet_size: usize,
     shard_recv_state: ShardRecvState,
     in_progress_packets: HashMap<u16, InProgressPacket>,
-    used_buffers_poll_timeout: Duration,
+    discarded_packets: HashMap<u16, u32>,
 }
 
 impl MultiplexedSocketReader for MultiplexedTcpReader {
@@ -236,42 +236,55 @@ impl MultiplexedSocketReader for MultiplexedTcpReader {
         let stream_id = shard_recv_state_mut.prefix.stream_id;
         let packet_index = shard_recv_state_mut.prefix.packet_index;
         let shard_index = shard_recv_state_mut.prefix.shard_index;
+        let shards_count = shard_recv_state_mut.prefix.shards_count;
 
         if !shard_recv_state_mut.should_discard {
             if let Some(queues) = stream_queues.get(&stream_id) {
-                let is_new_packet = !self
-                    .in_progress_packets
-                    .get(&stream_id)
-                    .is_some_and(|packet| packet.packet_index == packet_index);
+                if self.discarded_packets.get(&stream_id) == Some(&packet_index) {
+                    shard_recv_state_mut.should_discard = true;
+                } else {
+                    let is_new_packet = !self
+                        .in_progress_packets
+                        .get(&stream_id)
+                        .is_some_and(|packet| packet.packet_index == packet_index);
 
-                if is_new_packet {
-                    if shard_index != 0 {
-                        con_bail!("Shard {shard_index} of unknown packet for stream {stream_id}");
-                    }
+                    if is_new_packet {
+                        self.discarded_packets.remove(&stream_id);
 
-                    let mut buffer = queues
-                        .used_buffer_receiver
-                        .recv_timeout(self.used_buffers_poll_timeout)
-                        .handle_try_again()?;
+                        if shard_index != 0 {
+                            con_bail!(
+                                "Shard {shard_index} of unknown packet for stream {stream_id}"
+                            );
+                        }
 
-                    // The first shard prefix will dictate the actual number of shards of the
-                    // packet. The reserved capacity is an upper bound: we don't know yet the exact
-                    // size, the last shard could be smaller than max_shard_data_size
-                    let shards_count = shard_recv_state_mut.prefix.shards_count;
-                    buffer.clear();
-                    buffer.reserve(SHARD_PREFIX_SIZE + max_shard_data_size * shards_count);
-                    buffer.resize(SHARD_PREFIX_SIZE, 0);
+                        if let Ok(mut buffer) = queues.used_buffer_receiver.try_recv() {
+                            // The first shard prefix will dictate the actual number of shards of
+                            // the packet. The reserved capacity is an upper bound: we don't know
+                            // yet the exact size, the last shard could be smaller than
+                            // max_shard_data_size
+                            buffer.clear();
+                            buffer.reserve(SHARD_PREFIX_SIZE + max_shard_data_size * shards_count);
+                            buffer.resize(SHARD_PREFIX_SIZE, 0);
 
-                    if let Some(stale_packet) = self.in_progress_packets.insert(
-                        stream_id,
-                        InProgressPacket {
-                            packet_index,
-                            buffer,
-                            shards_count,
-                            received_shards_count: 0,
-                        },
-                    ) {
-                        queues.used_buffer_sender.send(stale_packet.buffer).ok();
+                            if let Some(stale_packet) = self.in_progress_packets.insert(
+                                stream_id,
+                                InProgressPacket {
+                                    packet_index,
+                                    buffer,
+                                    shards_count,
+                                    received_shards_count: 0,
+                                },
+                            ) {
+                                queues.used_buffer_sender.send(stale_packet.buffer).ok();
+                            }
+                        } else {
+                            if let Some(stale_packet) = self.in_progress_packets.remove(&stream_id)
+                            {
+                                queues.used_buffer_sender.send(stale_packet.buffer).ok();
+                            }
+                            shard_recv_state_mut.should_discard = true;
+                            self.discarded_packets.insert(stream_id, packet_index);
+                        }
                     }
                 }
             } else {
@@ -289,6 +302,12 @@ impl MultiplexedSocketReader for MultiplexedTcpReader {
 
             // Mark current shard as read and allow for a new shard to be read
             self.shard_recv_state = ShardRecvState::reading_header();
+
+            if shard_index + 1 == shards_count
+                && self.discarded_packets.get(&stream_id) == Some(&packet_index)
+            {
+                self.discarded_packets.remove(&stream_id);
+            }
             return Ok(());
         }
 
@@ -352,7 +371,7 @@ pub fn split_multiplexed(
         max_packet_size: config.max_packet_size,
         shard_recv_state: ShardRecvState::reading_header(),
         in_progress_packets: HashMap::new(),
-        used_buffers_poll_timeout: config.timeout,
+        discarded_packets: HashMap::new(),
     };
 
     Ok((writer, reader))
@@ -368,7 +387,7 @@ mod tests {
         net::{Ipv4Addr, TcpListener, TcpStream},
         sync::mpsc,
         thread,
-        time::Duration,
+        time::{Duration, Instant},
     };
 
     fn unwrap_con<T>(res: ConResult<T>) -> T {
@@ -399,6 +418,16 @@ mod tests {
         let (writer, reader) =
             split_multiplexed(server, &test_config(max_packet_size, timeout)).unwrap();
         (client, reader, writer)
+    }
+
+    fn connected_tcp_pair() -> (TcpStream, TcpStream) {
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let addr = listener.local_addr().unwrap();
+        let client = TcpStream::connect(addr).unwrap();
+        let (server, _) = listener.accept().unwrap();
+        client.set_nodelay(true).unwrap();
+        server.set_nodelay(true).unwrap();
+        (client, server)
     }
 
     fn make_stream_queues(
@@ -640,5 +669,65 @@ mod tests {
         let pkt1 = rx1.recv_timeout(Duration::from_secs(1)).unwrap();
         assert_eq!(pkt1.index, 5);
         assert_eq!(&pkt1.buffer[SHARD_PREFIX_SIZE..], b"hello world");
+    }
+
+    #[test]
+    fn exhausted_stream_drops_multishard_packets_without_stalling_other_streams() {
+        let (sender_stream, receiver_stream) = connected_tcp_pair();
+        // Large timeout (2s) like HANDSHAKE_ACTION_TIMEOUT to prove we never block on it.
+        let config = test_config(64, Duration::from_secs(2));
+        let (writer, _) = split_multiplexed(sender_stream, &config).unwrap();
+        let (_, mut reader) = split_multiplexed(receiver_stream, &config).unwrap();
+
+        const VIDEO_STREAM: u16 = 0;
+        const TRACKING_STREAM: u16 = 1;
+
+        let (mut stream_queues, video_rx, video_used_tx) = make_stream_queues(VIDEO_STREAM, 1);
+        let (tracking_queues, tracking_rx, _tracking_used_tx) =
+            make_stream_queues(TRACKING_STREAM, 2);
+        stream_queues.extend(tracking_queues);
+
+        // Send video packet 0 (multi-shard, 100 bytes payload) -> consumes the single video buffer.
+        let mut video_pkt0 = vec![0u8; SHARD_PREFIX_SIZE];
+        video_pkt0.extend_from_slice(&[0xAA; 100]);
+        writer.send(VIDEO_STREAM, 0, &mut video_pkt0).unwrap();
+
+        // Send video packet 1 (multi-shard, 100 bytes payload) -> video buffer pool is now empty!
+        let mut video_pkt1 = vec![0u8; SHARD_PREFIX_SIZE];
+        video_pkt1.extend_from_slice(&[0xBB; 100]);
+        writer.send(VIDEO_STREAM, 1, &mut video_pkt1).unwrap();
+
+        // Send tracking packet 0 immediately behind the backpressured video packets.
+        let mut tracking_pkt0 = vec![0u8; SHARD_PREFIX_SIZE];
+        tracking_pkt0.extend_from_slice(b"tracking-pose");
+        writer.send(TRACKING_STREAM, 0, &mut tracking_pkt0).unwrap();
+
+        // Drain all shards; must complete far faster than the 2-second socket timeout.
+        let start = Instant::now();
+        while tracking_rx.try_recv().is_err() {
+            unwrap_con(reader.recv(&stream_queues));
+            assert!(
+                start.elapsed() < Duration::from_millis(500),
+                "MultiplexedTcpReader stalled waiting for exhausted video stream buffer"
+            );
+        }
+        assert!(start.elapsed() < Duration::from_millis(500));
+
+        // Video packet 0 was delivered; video packet 1 was dropped cleanly without error.
+        let pkt0 = video_rx.try_recv().unwrap();
+        assert_eq!(pkt0.index, 0);
+        assert_eq!(&pkt0.buffer[SHARD_PREFIX_SIZE..], &[0xAA; 100]);
+        assert!(video_rx.try_recv().is_err());
+
+        // Returning the buffer allows subsequent video packets to be received normally.
+        video_used_tx.send(pkt0.buffer).unwrap();
+
+        let mut video_pkt2 = vec![0u8; SHARD_PREFIX_SIZE];
+        video_pkt2.extend_from_slice(&[0xCC; 100]);
+        writer.send(VIDEO_STREAM, 2, &mut video_pkt2).unwrap();
+
+        while video_rx.try_recv().is_err() {
+            unwrap_con(reader.recv(&stream_queues));
+        }
     }
 }
