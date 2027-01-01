@@ -226,9 +226,7 @@ fn decoder_setup(
         )
         .with_context(|| "failed to configure decoder")?;
 
-    decoder
-        .start()
-        .with_context(|| "failed to start decoder")?;
+    decoder.start().with_context(|| "failed to start decoder")?;
 
     Ok(decoder)
 }
@@ -297,19 +295,26 @@ fn decoder_lifecycle(
     info!("Using AMediaCodec format:{} ", format);
 
     let (decoder, used_software_fallback) = if config.force_software_decoder {
-        (decoder_setup(config.codec, true, &format, image_reader)?, true)
+        (
+            decoder_setup(config.codec, true, &format, image_reader)?,
+            true,
+        )
     } else if huawei_profile.use_hisi_decoder {
         match hisi::create_hisi_decoder(config.codec, &format, image_reader) {
             Ok(d) => (d, false),
             Err(e) => {
                 error!("Attempting software fallback after HiSilicon decoder failed: {e:#}");
-                let fallback_reader = create_image_reader(SOFTWARE_FALLBACK_IMAGE_READER_MAX_IMAGES)
-                    .context("Failed to create software fallback ImageReader")?;
+                let fallback_reader =
+                    create_image_reader(SOFTWARE_FALLBACK_IMAGE_READER_MAX_IMAGES)
+                        .context("Failed to create software fallback ImageReader")?;
                 let previous_reader = mem::replace(image_reader, fallback_reader);
                 error!("FIXME: Leaking replaced HiSilicon ImageReader!");
                 Box::leak(Box::new(previous_reader));
 
-                (decoder_setup(config.codec, true, &format, image_reader)?, true)
+                (
+                    decoder_setup(config.codec, true, &format, image_reader)?,
+                    true,
+                )
             }
         }
     } else {
@@ -321,7 +326,10 @@ fn decoder_lifecycle(
                 // would be "warn!" but this is a severe caveat and a pretty major error.
                 error!("Attempting software fallback due to error in default decoder: {e:#}");
 
-                (decoder_setup(config.codec, true, &format, image_reader)?, true)
+                (
+                    decoder_setup(config.codec, true, &format, image_reader)?,
+                    true,
+                )
             }
         }
     };
