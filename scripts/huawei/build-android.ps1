@@ -1,4 +1,4 @@
-﻿[CmdletBinding()]
+[CmdletBinding()]
 param(
     [ValidateSet('Debug', 'Release')]
     [string]$Configuration = 'Release',
@@ -87,7 +87,7 @@ try {
         cargo install --git https://github.com/zarik5/cargo-apk cargo-apk --locked
     }
 
-    $buildArguments = @('xtask', 'build-client')
+    $buildArguments = @('xtask', 'build-client', '--huawei')
     if ($Configuration -eq 'Release') {
         $buildArguments += '--distribution'
     }
@@ -113,7 +113,7 @@ try {
     }
 
     $keystore = Join-Path $repoRoot 'build\alvr_client_android\debug.keystore'
-    $cargoProfileDir = if ($Configuration -eq 'Release') { 'distribution' } else { 'debug' }
+    $cargoProfileDir = if ($Configuration -eq 'Release') { 'distribution-huawei' } else { 'debug' }
     $nativeLibrary = Join-Path $repoRoot "target\armv7-linux-androideabi\$cargoProfileDir\libalvr_client_openxr.so"
     $loaderLibrary = Join-Path $repoRoot 'deps\android_openxr\armeabi-v7a\libopenxr_loader_huawei.so'
     & (Join-Path $PSScriptRoot 'package-huawei-activity.ps1') `

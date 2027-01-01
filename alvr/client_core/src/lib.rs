@@ -16,6 +16,9 @@ mod thermal;
 #[cfg(target_os = "android")]
 mod audio;
 
+#[cfg(any(target_os = "android", test))]
+mod audio_buffer;
+
 pub mod video_decoder;
 
 use alvr_common::{
@@ -353,6 +356,13 @@ impl ClientCoreContext {
         {
             thermal::emit_thermal_alert(&self.connection_context.control_sender, alert);
         }
+    }
+
+    pub fn current_thermal_status(&self) -> alvr_system_info::ThermalStatus {
+        self.connection_context
+            .thermal_monitor
+            .lock()
+            .current_status()
     }
 
     pub fn report_submit(&self, timestamp: Duration, vsync_queue: Duration) {

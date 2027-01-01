@@ -518,9 +518,37 @@ fn json_session_settings_to_settings(
     }
 }
 
+pub fn compute_target_view_resolution(
+    resolution: alvr_common::glam::UVec2,
+    upscaling: &Option<UpscalingConfig>,
+) -> alvr_common::glam::UVec2 {
+    let mut target_resolution = resolution.as_vec2();
+    if let Some(upscaling) = upscaling {
+        target_resolution *= upscaling.upscale_factor;
+    }
+    target_resolution.as_uvec2()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_compute_target_view_resolution() {
+        let base = alvr_common::glam::UVec2::new(1552, 1552);
+        assert_eq!(compute_target_view_resolution(base, &None), base);
+
+        let upscaling = Some(UpscalingConfig {
+            edge_direction: false,
+            edge_threshold: 0.0,
+            edge_sharpness: 0.0,
+            upscale_factor: 1.5,
+        });
+        assert_eq!(
+            compute_target_view_resolution(base, &upscaling),
+            alvr_common::glam::UVec2::new(2328, 2328)
+        );
+    }
 
     #[test]
     fn test_manual_session_to_settings() {
@@ -573,5 +601,26 @@ mod tests {
 
         assert_eq!(settings.video.preferred_fps, 60.0);
         assert!(settings.headset.controllers.as_option().is_none());
+    }
+
+    #[test]
+    fn test_preferred_stream_transports_any_udp() {
+        let all_tcp = PreferredStreamTransportsConfig {
+            video: SocketTransport::Tcp,
+            game_audio: SocketTransport::Tcp,
+            microphone: SocketTransport::Tcp,
+            tracking: SocketTransport::Tcp,
+            haptics: SocketTransport::Tcp,
+            statistics: SocketTransport::Tcp,
+        };
+        assert!(!all_tcp.any_udp());
+
+        let mut with_video_udp = all_tcp;
+        with_video_udp.video = SocketTransport::Udp;
+        assert!(with_video_udp.any_udp());
+
+        let mut with_stats_udp = all_tcp;
+        with_stats_udp.statistics = SocketTransport::Udp;
+        assert!(with_stats_udp.any_udp());
     }
 }

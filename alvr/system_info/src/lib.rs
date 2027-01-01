@@ -199,8 +199,9 @@ pub enum ClientFlavor {
     Custom(String),
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 pub enum ThermalStatus {
+    #[default]
     None = 0,
     Light = 1,
     Moderate = 2,

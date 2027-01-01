@@ -128,3 +128,9 @@ pub enum BodySkeleton {
     Fb(Box<BodySkeletonFb>),
     Bd(Box<BodySkeletonBd>),
 }
+
+pub struct HandData {
+    pub grip_motion: Option<DeviceMotion>,
+    pub detached_grip_motion: Option<DeviceMotion>,
+    pub skeleton_joints: Option<[Pose; 26]>,
+}

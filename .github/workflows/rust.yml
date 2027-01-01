@@ -109,7 +109,9 @@ jobs:
           CC_armv7_linux_androideabi: ${{ steps.setup-ndk.outputs.ndk-path }}/toolchains/llvm/prebuilt/linux-x86_64/bin/armv7a-linux-androideabi26-clang
           CXX_armv7_linux_androideabi: ${{ steps.setup-ndk.outputs.ndk-path }}/toolchains/llvm/prebuilt/linux-x86_64/bin/armv7a-linux-androideabi26-clang++
           AR_armv7_linux_androideabi: ${{ steps.setup-ndk.outputs.ndk-path }}/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-ar
-        run: cargo check -p alvr_client_openxr --target armv7-linux-androideabi
+        run: |
+          cargo check -p alvr_client_openxr --target armv7-linux-androideabi
+          cargo check -p alvr_client_openxr --target armv7-linux-androideabi --no-default-features
 
   tests:
     if: github.event.sender.login != 'pre-commit-ci-lite[bot]'

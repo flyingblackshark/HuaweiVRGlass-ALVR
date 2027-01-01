@@ -1,5 +1,6 @@
 use super::{
-    HUAWEI_REFRESH_RATE_HZ, activity, diag_log, input, orthogonal_views_preserving_fov, runtime,
+    HUAWEI_REFRESH_RATE_HZ, activity, diag_log, input, orthogonal_views_preserving_fov, power,
+    runtime,
 };
 use crate::{
     interaction::{self, InteractionContext, InteractionSourcesConfig},
@@ -161,6 +162,29 @@ fn create_swapchain_pair(
         .map_err(|err| format!("enumerate right swapchain images failed: {err}"))?;
 
     Ok([left, right])
+}
+
+fn apply_power_hints(
+    xr_instance: &xr::Instance,
+    xr_session: &xr::Session<xr::OpenGlEs>,
+    update: power::PowerHintUpdate,
+) {
+    if let Some(cpu_level) = update.cpu {
+        crate::set_performance_level(
+            xr_instance,
+            xr_session,
+            xr::PerfSettingsDomainEXT::CPU,
+            cpu_level,
+        );
+    }
+    if let Some(gpu_level) = update.gpu {
+        crate::set_performance_level(
+            xr_instance,
+            xr_session,
+            xr::PerfSettingsDomainEXT::GPU,
+            gpu_level,
+        );
+    }
 }
 
 /// Self-contained OpenXR session loop for Huawei VR Glass using `alvr_huawei_graphics` directly.
@@ -358,6 +382,7 @@ fn run_inner(native_window: *mut c_void) -> Result<(), String> {
     let mut frame_telemetry = FrameTelemetryState::default();
     let mut last_palm_poses = [Pose::default(); 2];
     let mut view_config_sent = false;
+    let mut power_hints = power::HuaweiPowerHintController::new();
     let mut logged_first_lobby_frame = false;
     let mut logged_first_stream_frame = false;
     let mut logged_first_decoded_frame = false;
@@ -379,6 +404,11 @@ fn run_inner(native_window: *mut c_void) -> Result<(), String> {
                             .begin(xr::ViewConfigurationType::PRIMARY_STEREO)
                             .map_err(|err| format!("xrBeginSession failed: {err}"))?;
                         session_running = true;
+                        apply_power_hints(
+                            &xr_instance,
+                            &xr_session,
+                            power_hints.set_streaming(false),
+                        );
                         core_ctx.resume();
                         diag_log("SessionState::READY -> session started");
                     }
@@ -429,7 +459,7 @@ fn run_inner(native_window: *mut c_void) -> Result<(), String> {
                 }
                 ClientCoreEvent::StreamingStarted(config) => {
                     let parsed = ParsedStreamConfig::new(&config);
-                    let resolution = alvr_graphics::compute_target_view_resolution(
+                    let resolution = alvr_session::compute_target_view_resolution(
                         parsed.view_resolution,
                         &parsed.upscaling,
                     );
@@ -480,6 +510,7 @@ fn run_inner(native_window: *mut c_void) -> Result<(), String> {
                     controller_velocity_estimators = [input::HuaweiVelocityEstimator::default(); 2];
                     last_poll_timestamp = None;
                     frame_telemetry.reset();
+                    apply_power_hints(&xr_instance, &xr_session, power_hints.set_streaming(true));
                 }
                 ClientCoreEvent::StreamingStopped => {
                     diag_log("StreamingStopped -> returning to lobby");
@@ -491,6 +522,7 @@ fn run_inner(native_window: *mut c_void) -> Result<(), String> {
                     controller_velocity_estimators = [input::HuaweiVelocityEstimator::default(); 2];
                     last_poll_timestamp = None;
                     frame_telemetry.reset();
+                    apply_power_hints(&xr_instance, &xr_session, power_hints.set_streaming(false));
                 }
                 ClientCoreEvent::Haptics {
                     device_id,
@@ -582,13 +614,30 @@ fn run_inner(native_window: *mut c_void) -> Result<(), String> {
                         }
                     }
                 }
-                ClientCoreEvent::RealTimeConfig(_) => {}
+                ClientCoreEvent::RealTimeConfig(config) => {
+                    apply_power_hints(
+                        &xr_instance,
+                        &xr_session,
+                        power_hints.set_real_time_config(
+                            config.cpu_performance_level,
+                            config.gpu_performance_level,
+                        ),
+                    );
+                }
             }
         }
 
         if !session_running {
             thread::sleep(Duration::from_millis(50));
             continue;
+        }
+
+        if xr_instance.exts().ext_performance_settings.is_some() {
+            apply_power_hints(
+                &xr_instance,
+                &xr_session,
+                power_hints.set_thermal_status(core_ctx.current_thermal_status()),
+            );
         }
 
         let frame_state = match huawei_wait_frame(&xr_session) {
@@ -788,7 +837,7 @@ fn run_inner(native_window: *mut c_void) -> Result<(), String> {
         let active_swapchains = stream_swapchains.as_mut().unwrap_or(&mut lobby_swapchains);
         let resolution = stream_config
             .as_ref()
-            .map(|c| alvr_graphics::compute_target_view_resolution(c.view_resolution, &c.upscaling))
+            .map(|c| alvr_session::compute_target_view_resolution(c.view_resolution, &c.upscaling))
             .unwrap_or(default_view_resolution);
 
         if should_report_frame

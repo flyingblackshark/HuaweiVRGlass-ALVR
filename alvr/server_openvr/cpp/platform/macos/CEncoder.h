@@ -1,5 +1,6 @@
 #pragma once
 
+#include "alvr_server/bindings.h"
 #include "shared/threadtools.h"
 
 class CEncoder : public CThread {
@@ -10,6 +11,6 @@ public:
     void Run() override { }
 
     void Stop() { }
-    void OnStreamStart() { }
+    void OnStreamStart() { ResetNalParsingState(); }
     void InsertIDR() { }
 };

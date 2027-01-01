@@ -448,6 +448,7 @@ pub struct SocketConnectionConfig {
     pub buffer_config: SocketBufferConfig,
     pub max_packet_size: usize,
     pub dscp: Option<DscpTos>,
+    pub enable_udp: bool,
 }
 
 pub enum ServerConnectionResult {
@@ -516,7 +517,7 @@ impl SocketConnection {
         }
 
         // is_loopback() check is to skip UDP for wired mode
-        let maybe_udp_socket = if client_ip.is_loopback() {
+        let maybe_udp_socket = if !config.enable_udp || client_ip.is_loopback() {
             None
         } else {
             match udp::bind(SERVER_PORT, client_ip, CLIENT_PORT) {
@@ -556,7 +557,7 @@ impl SocketConnection {
             _ => con_bail!("Got unexpected packet waiting for stream start"),
         }
 
-        let maybe_udp_socket = if server_ip.is_loopback() {
+        let maybe_udp_socket = if !config.enable_udp || server_ip.is_loopback() {
             None
         } else {
             udp::bind(CLIENT_PORT, server_ip, SERVER_PORT)
@@ -660,6 +661,144 @@ impl SocketConnection {
     }
 
     pub fn into_pollers(self) -> (SocketPoller, Option<SocketPoller>) {
-        (self.tcp_poller, self.maybe_udp_poller)
+        let maybe_udp_poller = self
+            .maybe_udp_poller
+            .filter(|poller| !poller.queues.is_empty());
+
+        (self.tcp_poller, maybe_udp_poller)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::thread;
+
+    fn unwrap_con<T>(res: ConResult<T>) -> T {
+        res.unwrap_or_else(|e| panic!("unexpected connection error: {e}"))
+    }
+
+    fn test_config(enable_udp: bool) -> SocketConnectionConfig {
+        SocketConnectionConfig {
+            timeout: Duration::from_secs(1),
+            buffer_config: SocketBufferConfig::default(),
+            max_packet_size: 1400,
+            dscp: None,
+            enable_udp,
+        }
+    }
+
+    fn connected_tcp_pair() -> (TcpStream, TcpStream) {
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let addr = listener.local_addr().unwrap();
+        let client = TcpStream::connect(addr).unwrap();
+        let (server, _) = listener.accept().unwrap();
+        (client, server)
+    }
+
+    fn connected_udp_pair() -> (UdpSocket, UdpSocket) {
+        let a = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let b = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        a.connect(b.local_addr().unwrap()).unwrap();
+        b.connect(a.local_addr().unwrap()).unwrap();
+        (a, b)
+    }
+
+    #[test]
+    fn into_pollers_returns_none_for_udp_when_no_udp_stream_subscribed() {
+        let (tcp_a, _tcp_b) = connected_tcp_pair();
+        let (udp_a, _udp_b) = connected_udp_pair();
+        let config = test_config(true);
+
+        let mut conn = unwrap_con(SocketConnection::new(tcp_a, Some(udp_a), &config));
+        let _tcp_rx = conn.subscribe_to_stream::<u32>(1, SocketTransport::Tcp, 2);
+
+        let (_tcp_poller, maybe_udp_poller) = conn.into_pollers();
+        assert!(maybe_udp_poller.is_none());
+    }
+
+    #[test]
+    fn into_pollers_returns_some_for_udp_and_delivers_mixed_streams() {
+        let (tcp_a, tcp_b) = connected_tcp_pair();
+        let (udp_a, udp_b) = connected_udp_pair();
+        let config = test_config(true);
+
+        let conn_a = unwrap_con(SocketConnection::new(tcp_a, Some(udp_a), &config));
+        let mut conn_b = unwrap_con(SocketConnection::new(tcp_b, Some(udp_b), &config));
+
+        let mut tcp_tx = conn_a.request_stream::<u32>(1, SocketTransport::Tcp);
+        let mut udp_tx = conn_a.request_stream::<u32>(2, SocketTransport::Udp);
+
+        let mut tcp_rx = conn_b.subscribe_to_stream::<u32>(1, SocketTransport::Tcp, 2);
+        let mut udp_rx = conn_b.subscribe_to_stream::<u32>(2, SocketTransport::Udp, 2);
+
+        let (_tcp_poller_a, udp_poller_a) = conn_a.into_pollers();
+        // Side A only sends (no subscribed streams), so its UDP poller is gated off.
+        assert!(udp_poller_a.is_none());
+
+        let (mut tcp_poller_b, maybe_udp_poller_b) = conn_b.into_pollers();
+        let mut udp_poller_b = maybe_udp_poller_b.expect("UDP poller should be present");
+
+        tcp_tx
+            .send_header_with_payload(&11u32, b"tcp-payload")
+            .unwrap();
+        udp_tx
+            .send_header_with_payload(&22u32, b"udp-payload")
+            .unwrap();
+
+        unwrap_con(tcp_poller_b.poll());
+        unwrap_con(udp_poller_b.poll());
+
+        let tcp_pkt = unwrap_con(tcp_rx.recv(Duration::from_secs(1)));
+        assert_eq!(tcp_pkt.get().unwrap(), (11u32, b"tcp-payload".as_slice()));
+
+        let udp_pkt = unwrap_con(udp_rx.recv(Duration::from_secs(1)));
+        assert_eq!(udp_pkt.get().unwrap(), (22u32, b"udp-payload".as_slice()));
+    }
+
+    #[test]
+    fn handshake_with_udp_disabled_returns_no_udp_poller() {
+        let (tcp_server_side, tcp_client_side) = connected_tcp_pair();
+
+        let server_thread = thread::spawn(move || {
+            let handshake = HandshakeConnection {
+                inner: tcp_server_side,
+            };
+            unwrap_con(SocketConnection::from_client_connection(
+                handshake,
+                123u32,
+                test_config(false),
+            ))
+        });
+
+        let mut client_handshake = HandshakeConnection {
+            inner: tcp_client_side,
+        };
+        let received_cfg: u32 = unwrap_con(client_handshake.recv(Duration::from_secs(1)));
+        assert_eq!(received_cfg, 123u32);
+
+        let ServerConnectionResult::Connected(mut client_conn) = unwrap_con(
+            SocketConnection::from_server_connection(client_handshake, test_config(false)),
+        ) else {
+            panic!("Expected Connected");
+        };
+        let server_conn = server_thread.join().unwrap();
+
+        let mut server_tx = server_conn.request_stream::<u32>(5, SocketTransport::Tcp);
+        let mut client_rx = client_conn.subscribe_to_stream::<u32>(5, SocketTransport::Tcp, 2);
+
+        let (_server_tcp_poller, server_udp_poller) = server_conn.into_pollers();
+        let (mut client_tcp_poller, client_udp_poller) = client_conn.into_pollers();
+
+        assert!(server_udp_poller.is_none());
+        assert!(client_udp_poller.is_none());
+
+        server_tx
+            .send_header_with_payload(&77u32, b"all-tcp")
+            .unwrap();
+        unwrap_con(client_tcp_poller.poll());
+
+        let pkt = unwrap_con(client_rx.recv(Duration::from_secs(1)));
+        assert_eq!(pkt.get().unwrap(), (77u32, b"all-tcp".as_slice()));
     }
 }

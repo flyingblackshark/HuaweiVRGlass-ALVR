@@ -1,35 +1,45 @@
+use crate::interaction::InteractionSourcesConfig;
+#[cfg(feature = "graphics")]
 use crate::{
     graphics::{self, ProjectionLayerAlphaConfig, ProjectionLayerBuilder},
-    interaction::{self, InteractionContext, InteractionSourcesConfig},
+    interaction::{self, InteractionContext},
 };
+#[cfg(feature = "graphics")]
 use alvr_client_core::{
     ClientCoreContext, VideoFrameMetadata,
     video_decoder::{self, VideoDecoderConfig, VideoDecoderSource},
 };
+use alvr_common::{AlvrFoveatedEncodingParams, glam::UVec2};
+#[cfg(feature = "graphics")]
 use alvr_common::{
-    AlvrFoveatedEncodingParams, DETACHED_CONTROLLER_LEFT_ID, DETACHED_CONTROLLER_RIGHT_ID,
-    HAND_LEFT_ID, HAND_RIGHT_ID, HEAD_ID, Pose, RelaxedAtomic, ViewParams,
-    anyhow::Result,
-    error,
-    glam::{UVec2, Vec2},
+    DETACHED_CONTROLLER_LEFT_ID, DETACHED_CONTROLLER_RIGHT_ID, HAND_LEFT_ID, HAND_RIGHT_ID,
+    HEAD_ID, Pose, RelaxedAtomic, ViewParams, anyhow::Result, error, glam::Vec2,
     parking_lot::RwLock,
 };
+#[cfg(feature = "graphics")]
 use alvr_graphics::{GraphicsContext, StreamRenderer, StreamViewParams};
-use alvr_packets::{ClientStreamConfig, RealTimeConfig, TrackingData};
+use alvr_packets::ClientStreamConfig;
+#[cfg(feature = "graphics")]
+use alvr_packets::{RealTimeConfig, TrackingData};
 use alvr_session::{
-    ClientsideFoveationConfig, ClientsideFoveationMode, ClientsidePostProcessingConfig, CodecType,
-    MediacodecProperty, PassthroughMode, UpscalingConfig,
+    ClientsideFoveationConfig, ClientsidePostProcessingConfig, MediacodecProperty, PassthroughMode,
+    UpscalingConfig,
 };
+#[cfg(feature = "graphics")]
+use alvr_session::{ClientsideFoveationMode, CodecType};
+#[cfg(feature = "graphics")]
 use alvr_system_info::Platform;
 use openxr as xr;
+use std::time::{Duration, Instant};
+#[cfg(feature = "graphics")]
 use std::{
     ptr,
     rc::Rc,
     sync::Arc,
     thread::{self, JoinHandle},
-    time::{Duration, Instant},
 };
 
+#[cfg(feature = "graphics")]
 const DECODER_MAX_TIMEOUT_MULTIPLIER: f32 = 0.8;
 
 pub struct ParsedStreamConfig {
@@ -80,6 +90,7 @@ impl ParsedStreamConfig {
     }
 }
 
+#[cfg(feature = "graphics")]
 pub struct StreamContext {
     core_context: Arc<ClientCoreContext>,
     xr_session: xr::Session<xr::OpenGlEs>,
@@ -144,6 +155,7 @@ pub(crate) fn compute_vsync_queue(
     }
 }
 
+#[cfg(feature = "graphics")]
 impl StreamContext {
     pub fn new(
         core_ctx: Arc<ClientCoreContext>,
@@ -185,10 +197,8 @@ impl StreamContext {
             None
         };
 
-        let target_view_resolution = alvr_graphics::compute_target_view_resolution(
-            config.view_resolution,
-            &config.upscaling,
-        );
+        let target_view_resolution =
+            alvr_session::compute_target_view_resolution(config.view_resolution, &config.upscaling);
         let format = graphics::swapchain_format(&gfx_ctx, &xr_session, config.enable_hdr);
 
         let swapchains = [
@@ -587,6 +597,7 @@ impl StreamContext {
     }
 }
 
+#[cfg(feature = "graphics")]
 impl Drop for StreamContext {
     fn drop(&mut self) {
         self.input_thread_running.set(false);
@@ -594,6 +605,7 @@ impl Drop for StreamContext {
     }
 }
 
+#[cfg(feature = "graphics")]
 fn stream_input_loop(
     core_ctx: &ClientCoreContext,
     xr_session: xr::Session<xr::OpenGlEs>,

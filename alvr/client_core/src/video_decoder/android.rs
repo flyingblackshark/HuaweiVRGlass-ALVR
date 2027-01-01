@@ -276,6 +276,18 @@ fn decoder_lifecycle(
                         error!("Failed to set property {key} to {}: {e}", prop.value);
                     }
                 }
+                hisi::OptionDecision::Clamp(clamped_prop) => {
+                    info!(
+                        "[HVR-HISI] Clamped MediaCodec option {key} = {} -> {}",
+                        prop.value, clamped_prop.value
+                    );
+                    if let Err(e) = apply_mediacodec_option(&mut format, key, &clamped_prop) {
+                        error!(
+                            "Failed to set property {key} to {}: {e}",
+                            clamped_prop.value
+                        );
+                    }
+                }
                 hisi::OptionDecision::Skip(reason) => {
                     info!(
                         "[HVR-HISI] Skipped MediaCodec option {key} = {} ({reason})",
@@ -354,7 +366,9 @@ fn decoder_lifecycle(
         move |image_reader| {
             let mut image_queue_lock = image_queue.lock();
 
-            while image_queue_lock.len() >= available_buffering_frames {
+            while !image_queue_lock.is_empty()
+                && image_queue_lock.len() >= available_buffering_frames
+            {
                 warn!("Video frame queue overflow!");
                 image_queue_lock.pop_front();
             }
@@ -438,7 +452,7 @@ fn decoder_lifecycle(
                 }
 
                 // lessen logcat flood (just in case)
-                thread::sleep(Duration::from_millis(50));
+                thread::sleep(hisi::output_error_backoff(error_counter));
 
                 continue;
             }

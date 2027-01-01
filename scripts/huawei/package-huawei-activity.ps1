@@ -1,4 +1,4 @@
-﻿[CmdletBinding()]
+[CmdletBinding()]
 param(
     [Parameter(Mandatory)]
     [string]$NativeLibrary,
@@ -112,7 +112,7 @@ $activityJar = Join-Path $workRoot 'huawei-activity.jar'
 
 $stagedNativeLibrary = Join-Path $nativeRoot 'libalvr_client_openxr.so'
 Copy-Item -LiteralPath $NativeLibrary -Destination $stagedNativeLibrary
-& $llvmStrip --strip-debug $stagedNativeLibrary
+& $llvmStrip --strip-unneeded $stagedNativeLibrary
 Copy-Item -LiteralPath $LoaderLibrary -Destination (Join-Path $nativeRoot 'libxr_loader.so')
 & (Join-Path $JavaHome 'bin\jar.exe') uf $unsignedApk -C $dexRoot classes.dex -C $packageRoot lib
 & (Join-Path $buildTools 'zipalign.exe') -f 4 $unsignedApk $alignedApk

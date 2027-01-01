@@ -373,7 +373,10 @@ void CEncoder::WaitForEncode() {
     });
 }
 
-void CEncoder::OnStreamStart() { m_scheduler.OnStreamStart(); }
+void CEncoder::OnStreamStart() {
+    ResetNalParsingState();
+    m_scheduler.OnStreamStart();
+}
 
 void CEncoder::InsertIDR() { m_scheduler.InsertIDR(); }
 

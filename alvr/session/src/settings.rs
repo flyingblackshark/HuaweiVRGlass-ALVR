@@ -1416,6 +1416,23 @@ pub struct PreferredStreamTransportsConfig {
     pub statistics: SocketTransport,
 }
 
+impl PreferredStreamTransportsConfig {
+    pub fn any_udp(&self) -> bool {
+        let Self {
+            video,
+            game_audio,
+            microphone,
+            tracking,
+            haptics,
+            statistics,
+        } = *self;
+
+        [video, game_audio, microphone, tracking, haptics, statistics]
+            .into_iter()
+            .any(|transport| matches!(transport, SocketTransport::Udp))
+    }
+}
+
 #[derive(SettingsSchema, Serialize, Deserialize, Clone)]
 pub struct DiscoveryConfig {
     #[cfg_attr(target_os = "linux", schema(flag = "hidden"))]

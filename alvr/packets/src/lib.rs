@@ -9,6 +9,7 @@ use alvr_session::{
     ClientsidePostProcessingConfig, CodecType, PassthroughMode, PerformanceLevel, SessionConfig,
     Settings,
 };
+use alvr_system_info::ThermalStatus;
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 use serde_json as json;
@@ -207,6 +208,41 @@ pub enum ClientControlPacket {
     ProximityState(bool),
     Reserved(String),
     ReservedBuffer(Vec<u8>),
+}
+
+pub const THERMAL_STATE_PAYLOAD_TYPE: &str = "thermal_state";
+pub const THERMAL_STATE_PAYLOAD_VERSION: u32 = 1;
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+pub struct ThermalStatePayload {
+    #[serde(rename = "type")]
+    pub payload_type: String,
+    pub version: u32,
+    pub status: ThermalStatus,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source: Option<String>,
+}
+
+impl ThermalStatePayload {
+    pub fn new(status: ThermalStatus, source: Option<String>) -> Self {
+        Self {
+            payload_type: THERMAL_STATE_PAYLOAD_TYPE.to_owned(),
+            version: THERMAL_STATE_PAYLOAD_VERSION,
+            status,
+            source,
+        }
+    }
+
+    pub fn to_reserved_packet(&self) -> Result<ClientControlPacket> {
+        Ok(ClientControlPacket::Reserved(json::to_string(self)?))
+    }
+
+    pub fn from_reserved_str(payload: &str) -> Option<Self> {
+        let parsed = json::from_str::<Self>(payload).ok()?;
+        (parsed.payload_type == THERMAL_STATE_PAYLOAD_TYPE
+            && parsed.version == THERMAL_STATE_PAYLOAD_VERSION)
+            .then_some(parsed)
+    }
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug)]
@@ -519,5 +555,60 @@ mod tests {
             parse_path("foo[]").unwrap_err().to_string(),
             "invalid path \"foo[]\" at column 4: expected `.` or end of input, found `[`",
         );
+    }
+
+    #[test]
+    fn thermal_state_payload_round_trips_in_reserved_packet() {
+        use super::{
+            ClientControlPacket, THERMAL_STATE_PAYLOAD_TYPE, THERMAL_STATE_PAYLOAD_VERSION,
+            ThermalStatePayload,
+        };
+        use alvr_system_info::ThermalStatus;
+
+        for status in [
+            ThermalStatus::None,
+            ThermalStatus::Light,
+            ThermalStatus::Moderate,
+            ThermalStatus::Severe,
+            ThermalStatus::Critical,
+            ThermalStatus::Emergency,
+            ThermalStatus::Shutdown,
+        ] {
+            let payload = ThermalStatePayload::new(status, Some("android".to_owned()));
+            let packet = payload
+                .to_reserved_packet()
+                .expect("thermal payload should serialize");
+            let ClientControlPacket::Reserved(raw) = packet else {
+                panic!("expected ClientControlPacket::Reserved");
+            };
+
+            let decoded = ThermalStatePayload::from_reserved_str(&raw)
+                .expect("serialized thermal payload should decode");
+            assert_eq!(decoded.payload_type, THERMAL_STATE_PAYLOAD_TYPE);
+            assert_eq!(decoded.version, THERMAL_STATE_PAYLOAD_VERSION);
+            assert_eq!(decoded.status, status);
+            assert_eq!(decoded.source.as_deref(), Some("android"));
+        }
+    }
+
+    #[test]
+    fn thermal_state_payload_ignores_unrecognized_reserved_payloads() {
+        use super::ThermalStatePayload;
+
+        for raw in [
+            "",
+            "plain text message",
+            "{}",
+            r#"{"type":"other_feature","version":1,"status":"Moderate"}"#,
+            r#"{"type":"thermal_state","version":2,"status":"Moderate"}"#,
+            r#"{"type":"thermal_state","version":1,"status":"UnknownLevel"}"#,
+            r#"{"not":"valid json"#,
+        ] {
+            assert_eq!(
+                ThermalStatePayload::from_reserved_str(raw),
+                None,
+                "expected unrecognized payload `{raw}` to be ignored"
+            );
+        }
     }
 }

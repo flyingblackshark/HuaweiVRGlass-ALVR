@@ -10,12 +10,12 @@ crate-type = ["rlib", "staticlib", "cdylib"]
 
 [features]
 link-stdcpp-shared = []
-default = ["link-stdcpp-shared"]
+graphics = ["dep:alvr_graphics"]
+default = ["link-stdcpp-shared", "graphics"]
 
 [dependencies]
-alvr_audio.workspace = true
 alvr_common.workspace = true
-alvr_graphics.workspace = true
+alvr_graphics = { workspace = true, optional = true }
 alvr_packets.workspace = true
 alvr_session.workspace = true
 alvr_sockets.workspace = true
@@ -33,4 +33,5 @@ ndk = { version = "0.9", features = ["api-level-28", "audio", "media"] }
 ndk-context = "0.1"
 
 [target.'cfg(not(target_os = "android"))'.dependencies]
+alvr_audio.workspace = true
 env_logger = "0.11"
