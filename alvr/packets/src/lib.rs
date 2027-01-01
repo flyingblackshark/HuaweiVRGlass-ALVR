@@ -1,208 +1,159 @@
 use alvr_common::{
-    anyhow::Result,
-    glam::{UVec2, Vec2},
+    AlvrFoveatedEncodingParams, BodySkeleton, ConnectionState, DeviceMotion, LogSeverity, Pose,
+    ViewParams,
+    anyhow::{Error, Result},
+    glam::{Quat, UVec2, Vec2},
     semver::Version,
-    ConnectionState, DeviceMotion, Fov, LogEntry, LogSeverity, Pose, ToAny,
 };
 use alvr_session::{
-    ClientsidePostProcessingConfig, CodecType, PassthroughMode, SessionConfig, Settings,
+    ClientsidePostProcessingConfig, CodecType, PassthroughMode, PerformanceLevel, SessionConfig,
+    Settings,
 };
+use regex::Regex;
 use serde::{Deserialize, Serialize};
 use serde_json as json;
 use std::{
     collections::HashSet,
-    fmt::{self, Debug},
+    fmt::{self, Debug, Write as _},
     net::IpAddr,
-    path::PathBuf,
+    sync::LazyLock,
     time::Duration,
 };
 
-pub const TRACKING: u16 = 0;
-pub const HAPTICS: u16 = 1;
+pub const CONTROL: u16 = 0;
+pub const VIDEO: u16 = 1;
 pub const AUDIO: u16 = 2;
-pub const VIDEO: u16 = 3;
-pub const STATISTICS: u16 = 4;
+pub const TRACKING: u16 = 3;
+pub const HAPTICS: u16 = 4;
+pub const STATISTICS: u16 = 5;
 
-// todo: use simple string
 #[derive(Serialize, Deserialize, Clone)]
-pub struct VideoStreamingCapabilitiesLegacy {
-    pub default_view_resolution: UVec2,
-    pub supported_refresh_rates_plus_extra_data: Vec<f32>,
-    pub microphone_sample_rate: u32,
+pub struct VideoStreamingCapabilitiesExt {
+    // Nothing for now
 }
 
-// Note: not a network packet
 #[derive(Serialize, Deserialize, Clone)]
 pub struct VideoStreamingCapabilities {
     pub default_view_resolution: UVec2,
-    pub supported_refresh_rates: Vec<f32>, // todo rename
+    pub max_view_resolution: UVec2,
+    pub refresh_rates: Vec<f32>,
     pub microphone_sample_rate: u32,
-    pub supports_foveated_encoding: bool, // todo rename
+    pub foveated_encoding: bool,
     pub encoder_high_profile: bool,
     pub encoder_10_bits: bool,
     pub encoder_av1: bool,
-    pub multimodal_protocol: bool,
     pub prefer_10bit: bool,
-    pub prefer_full_range: bool,
     pub preferred_encoding_gamma: f32,
     pub prefer_hdr: bool,
+    pub ext_str: String,
 }
 
-// Nasty workaround to make the packet extensible, pushing the limits of protocol compatibility
-// Todo: replace VideoStreamingCapabilitiesLegacy with simple json string
-pub fn encode_video_streaming_capabilities(
-    caps: &VideoStreamingCapabilities,
-) -> Result<VideoStreamingCapabilitiesLegacy> {
-    let caps_json = json::to_value(caps)?;
-
-    let mut supported_refresh_rates_plus_extra_data = vec![];
-    for rate in caps_json["supported_refresh_rates"].as_array().to_any()? {
-        supported_refresh_rates_plus_extra_data.push(rate.as_f64().to_any()? as f32);
-    }
-    for byte in json::to_string(caps)?.as_bytes() {
-        // using negative values is not going to trigger strange behavior for old servers
-        supported_refresh_rates_plus_extra_data.push(-(*byte as f32));
-    }
-
-    let default_view_resolution = json::from_value(caps_json["default_view_resolution"].clone())?;
-    let microphone_sample_rate = caps_json["microphone_sample_rate"].as_u64().to_any()? as u32;
-
-    Ok(VideoStreamingCapabilitiesLegacy {
-        default_view_resolution,
-        supported_refresh_rates_plus_extra_data,
-        microphone_sample_rate,
-    })
-}
-
-pub fn decode_video_streaming_capabilities(
-    legacy: &VideoStreamingCapabilitiesLegacy,
-) -> Result<VideoStreamingCapabilities> {
-    let mut json_bytes = vec![];
-    let mut supported_refresh_rates = vec![];
-    for rate in &legacy.supported_refresh_rates_plus_extra_data {
-        if *rate < 0.0 {
-            json_bytes.push((-*rate) as u8)
-        } else {
-            supported_refresh_rates.push(*rate);
+impl VideoStreamingCapabilities {
+    pub fn with_ext(self, ext: VideoStreamingCapabilitiesExt) -> Self {
+        Self {
+            ext_str: json::to_string(&ext).unwrap(),
+            ..self
         }
     }
 
-    let caps_json =
-        json::from_str::<json::Value>(&String::from_utf8(json_bytes)?).unwrap_or(json::Value::Null);
+    pub fn ext(&self) -> Result<VideoStreamingCapabilitiesExt> {
+        let _ext_json = json::from_str::<json::Value>(&self.ext_str)?;
 
-    Ok(VideoStreamingCapabilities {
-        default_view_resolution: legacy.default_view_resolution,
-        supported_refresh_rates,
-        microphone_sample_rate: legacy.microphone_sample_rate,
-        supports_foveated_encoding: caps_json["supports_foveated_encoding"]
-            .as_bool()
-            .unwrap_or(true),
-        encoder_high_profile: caps_json["encoder_high_profile"].as_bool().unwrap_or(true),
-        encoder_10_bits: caps_json["encoder_10_bits"].as_bool().unwrap_or(true),
-        encoder_av1: caps_json["encoder_av1"].as_bool().unwrap_or(true),
-        multimodal_protocol: caps_json["multimodal_protocol"].as_bool().unwrap_or(false),
-        prefer_10bit: caps_json["prefer_10bit"].as_bool().unwrap_or(false),
-        prefer_full_range: caps_json["prefer_full_range"].as_bool().unwrap_or(true),
-        preferred_encoding_gamma: caps_json["preferred_encoding_gamma"]
-            .as_f64()
-            .unwrap_or(1.0) as f32,
-        prefer_hdr: caps_json["prefer_hdr"].as_bool().unwrap_or(false),
-    })
+        // decode values here
+
+        Ok(VideoStreamingCapabilitiesExt {})
+    }
+}
+
+#[derive(Serialize, Deserialize)]
+pub struct ConnectionAcceptedInfo {
+    pub client_protocol_id: u64,
+    pub platform_string: String,
+    pub server_ip: IpAddr, // must be unused for now
+    pub streaming_capabilities: Option<VideoStreamingCapabilities>,
 }
 
 #[derive(Serialize, Deserialize)]
 pub enum ClientConnectionResult {
-    ConnectionAccepted {
-        client_protocol_id: u64,
-        display_name: String,
-        server_ip: IpAddr,
-        streaming_capabilities: Option<VideoStreamingCapabilitiesLegacy>, // todo: use String
-    },
+    ConnectionAccepted(Box<ConnectionAcceptedInfo>),
     ClientStandby,
 }
 
-// Note: not a network packet
+#[derive(Serialize, Deserialize)]
+pub struct NegotiatedStreamingConfigExt {
+    // Nothing for now
+}
+
 #[derive(Serialize, Deserialize, Clone)]
-pub struct NegotiatedStreamingConfig {
+pub struct ClientNegotiatedStreamingConfig {
     pub view_resolution: UVec2,
     pub refresh_rate_hint: f32,
     pub game_audio_sample_rate: u32,
-    pub enable_foveated_encoding: bool,
-    // This is needed to detect when to use SteamVR hand trackers. This does NOT imply if multimodal
-    // input is supported
-    pub use_multimodal_protocol: bool,
-    pub use_full_range: bool,
+    pub foveated_encoding: Option<AlvrFoveatedEncodingParams>,
     pub encoding_gamma: f32,
     pub enable_hdr: bool,
-    pub wired: bool,
+    pub ext_str: String,
+}
+
+impl ClientNegotiatedStreamingConfig {
+    pub fn with_ext(self, ext: NegotiatedStreamingConfigExt) -> Self {
+        Self {
+            ext_str: json::to_string(&ext).unwrap(),
+            ..self
+        }
+    }
+
+    pub fn ext(&self) -> Result<NegotiatedStreamingConfigExt> {
+        let _ext_json = json::from_str::<json::Value>(&self.ext_str)?;
+
+        // decode values here
+
+        Ok(NegotiatedStreamingConfigExt {})
+    }
 }
 
 #[derive(Serialize, Deserialize)]
 pub struct StreamConfigPacket {
-    pub session: String,    // JSON session that allows for extrapolation
-    pub negotiated: String, // Encoded NegotiatedVideoStreamingConfig
-}
-
-pub fn encode_stream_config(
-    session: &SessionConfig,
-    negotiated: &NegotiatedStreamingConfig,
-) -> Result<StreamConfigPacket> {
-    Ok(StreamConfigPacket {
-        session: json::to_string(session)?,
-        negotiated: json::to_string(negotiated)?,
-    })
+    pub session: String, // JSON session that allows for extrapolation
+    pub negotiated: ClientNegotiatedStreamingConfig,
 }
 
 #[derive(Serialize, Deserialize, Clone)]
-pub struct StreamConfig {
+pub struct ClientStreamConfig {
     pub server_version: Version,
     pub settings: Settings,
-    pub negotiated_config: NegotiatedStreamingConfig,
+    pub negotiated_config: ClientNegotiatedStreamingConfig,
 }
 
-pub fn decode_stream_config(packet: &StreamConfigPacket) -> Result<StreamConfig> {
-    let mut session_config = SessionConfig::default();
-    session_config.merge_from_json(&json::from_str(&packet.session)?)?;
-    let settings = session_config.to_settings();
+impl StreamConfigPacket {
+    pub fn new(
+        session: &SessionConfig,
+        negotiated: ClientNegotiatedStreamingConfig,
+    ) -> Result<Self> {
+        Ok(Self {
+            session: json::to_string(session)?,
+            negotiated,
+        })
+    }
 
-    let negotiated_json = json::from_str::<json::Value>(&packet.negotiated)?;
+    pub fn to_stream_config(self) -> Result<ClientStreamConfig> {
+        let mut session_config = SessionConfig::default();
+        session_config.merge_from_json(&json::from_str(&self.session)?)?;
+        let settings = session_config.to_settings();
 
-    let view_resolution = json::from_value(negotiated_json["view_resolution"].clone())?;
-    let refresh_rate_hint = json::from_value(negotiated_json["refresh_rate_hint"].clone())?;
-    let game_audio_sample_rate =
-        json::from_value(negotiated_json["game_audio_sample_rate"].clone())?;
-    let enable_foveated_encoding =
-        json::from_value(negotiated_json["enable_foveated_encoding"].clone())
-            .unwrap_or_else(|_| settings.video.foveated_encoding.enabled());
-    let use_multimodal_protocol =
-        json::from_value(negotiated_json["use_multimodal_protocol"].clone()).unwrap_or(false);
-    let use_full_range = json::from_value(negotiated_json["use_full_range"].clone())
-        .unwrap_or(settings.video.encoder_config.use_full_range);
-    let encoding_gamma = json::from_value(negotiated_json["encoding_gamma"].clone()).unwrap_or(1.0);
-    let enable_hdr = json::from_value(negotiated_json["enable_hdr"].clone()).unwrap_or(false);
-    let wired = json::from_value(negotiated_json["wired"].clone()).unwrap_or(false);
-
-    Ok(StreamConfig {
-        server_version: session_config.server_version,
-        settings,
-        negotiated_config: NegotiatedStreamingConfig {
-            view_resolution,
-            refresh_rate_hint,
-            game_audio_sample_rate,
-            enable_foveated_encoding,
-            use_multimodal_protocol,
-            use_full_range,
-            encoding_gamma,
-            enable_hdr,
-            wired,
-        },
-    })
+        Ok(ClientStreamConfig {
+            server_version: session_config.server_version,
+            settings,
+            negotiated_config: self.negotiated,
+        })
+    }
 }
 
 #[derive(Serialize, Deserialize, Clone)]
 pub struct DecoderInitializationConfig {
     pub codec: CodecType,
     pub config_buffer: Vec<u8>, // e.g. SPS + PPS NALs
+    pub ext_str: String,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -211,16 +162,9 @@ pub enum ServerControlPacket {
     DecoderConfig(DecoderInitializationConfig),
     Restarting,
     KeepAlive,
-    ServerPredictionAverage(Duration), // todo: remove
+    RealTimeConfig(RealTimeConfig),
     Reserved(String),
     ReservedBuffer(Vec<u8>),
-}
-
-#[derive(Serialize, Deserialize, Clone)]
-pub struct ViewsConfig {
-    // Note: the head-to-eye transform is always a translation along the x axis
-    pub ipd_m: f32,
-    pub fov: [Fov; 2],
 }
 
 #[derive(Serialize, Deserialize, Clone)]
@@ -242,58 +186,65 @@ pub struct ButtonEntry {
     pub value: ButtonValue,
 }
 
-// to be de/serialized with ClientControlPacket::Reserved()
-#[derive(Serialize, Deserialize)]
-pub enum ReservedClientControlPacket {
-    CustomInteractionProfile {
-        device_id: u64,
-        input_ids: HashSet<u64>,
-    },
-}
-
-pub fn encode_reserved_client_control_packet(
-    packet: &ReservedClientControlPacket,
-) -> ClientControlPacket {
-    ClientControlPacket::Reserved(json::to_string(packet).unwrap())
-}
-
 #[derive(Serialize, Deserialize)]
 pub enum ClientControlPacket {
     PlayspaceSync(Option<Vec2>),
     RequestIdr,
     KeepAlive,
     StreamReady, // This flag notifies the server the client streaming socket is ready listening
-    ViewsConfig(ViewsConfig),
+    LocalViewParams([ViewParams; 2]), // In relation to head
     Battery(BatteryInfo),
-    VideoErrorReport, // legacy
     Buttons(Vec<ButtonEntry>),
-    ActiveInteractionProfile { device_id: u64, profile_id: u64 },
-    Log { level: LogSeverity, message: String },
+    ActiveInteractionProfile {
+        device_id: u64,
+        profile_id: u64,
+        input_ids: HashSet<u64>,
+    },
+    Log {
+        level: LogSeverity,
+        message: String,
+    },
+    ProximityState(bool),
     Reserved(String),
     ReservedBuffer(Vec<u8>),
 }
 
-#[derive(Serialize, Deserialize, Clone, Default)]
+#[derive(Serialize, Deserialize, Clone, Debug)]
+pub enum FaceExpressions {
+    Fb(Vec<f32>), // 70 values
+    Bd(Vec<f32>), // 52 values
+    Htc {
+        eye: Option<Vec<f32>>, // 14 values
+        lip: Option<Vec<f32>>, // 37 values
+    },
+}
+
+#[derive(Serialize, Deserialize, Clone, Default, Debug)]
 pub struct FaceData {
-    pub eye_gazes: [Option<Pose>; 2],
-    pub fb_face_expression: Option<Vec<f32>>, // issue: Serialize does not support [f32; 63]
-    pub htc_eye_expression: Option<Vec<f32>>,
-    pub htc_lip_expression: Option<Vec<f32>>, // issue: Serialize does not support [f32; 37]
+    /// Can be used for foveated eye tracking
+    pub eyes_combined: Option<Quat>,
+    // Should be used only for social presence
+    pub eyes_social: [Option<Quat>; 2],
+
+    pub face_expressions: Option<FaceExpressions>,
+}
+
+#[derive(Serialize, Deserialize)]
+pub struct TrackingData {
+    pub poll_timestamp: Duration,
+    pub device_motions: Vec<(u64, DeviceMotion)>,
+    pub hand_skeletons: [Option<[Pose; 26]>; 2],
+    pub face: FaceData,
+    pub body: Option<BodySkeleton>,
 }
 
 #[derive(Serialize, Deserialize)]
 pub struct VideoPacketHeader {
     pub timestamp: Duration,
+    pub global_view_params: [ViewParams; 2],
+    /// Centers used to encode this frame, already aligned. Normally absent when FFR is disabled.
+    pub foveation_center_shifts: Option<[[f32; 2]; 2]>,
     pub is_idr: bool,
-}
-
-// Note: face_data does not respect target_timestamp.
-#[derive(Serialize, Deserialize, Default)]
-pub struct Tracking {
-    pub target_timestamp: Duration,
-    pub device_motions: Vec<(u64, DeviceMotion)>,
-    pub hand_skeletons: [Option<[Pose; 26]>; 2],
-    pub face_data: FaceData,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -310,12 +261,18 @@ pub enum PathSegment {
     Index(usize),
 }
 
-impl Debug for PathSegment {
+impl fmt::Display for PathSegment {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             PathSegment::Name(name) => write!(f, "{name}"),
             PathSegment::Index(index) => write!(f, "[{index}]"),
         }
+    }
+}
+
+impl Debug for PathSegment {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{self}")
     }
 }
 
@@ -337,13 +294,69 @@ impl From<usize> for PathSegment {
     }
 }
 
-// todo: support indices
-pub fn parse_path(path: &str) -> Vec<PathSegment> {
-    path.split('.').map(|s| s.into()).collect()
+// A name segment + a (possibly empty) list of `[index]` segments.
+static COMPOUND_SEGMENT: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"^([A-Za-z0-9_]+)((?:\[[0-9]+\])*)").unwrap());
+
+/// Parses a settings path like `"video.foveated_encoding.enable"` or
+/// `"headset.controllers.content.gestures[2].joystick_range"` into name/index segments.
+pub fn parse_path(path: &str) -> Result<Vec<PathSegment>> {
+    fn parse_error(path: &str, rest: &str, expected: &str) -> Error {
+        let found = rest
+            .chars()
+            .next()
+            .map_or_else(|| "end of input".to_owned(), |c| format!("`{c}`"));
+        Error::msg(format!(
+            "invalid path \"{path}\" at column {}: expected {expected}, found {found}",
+            path.len() - rest.len() + 1,
+        ))
+    }
+
+    let mut segments = Vec::new();
+    let mut rest = path;
+
+    loop {
+        let Some(caps) = COMPOUND_SEGMENT.captures(rest) else {
+            return Err(parse_error(path, rest, "a name `[A-Za-z0-9_]+`"));
+        };
+        segments.push(PathSegment::Name(caps[1].to_owned()));
+        for index in caps[2].split(['[', ']']).filter(|s| !s.is_empty()) {
+            match index.parse() {
+                Ok(index) => segments.push(PathSegment::Index(index)),
+                Err(_) => {
+                    let at = &rest[caps[1].len()..];
+                    return Err(parse_error(
+                        path,
+                        at,
+                        &format!("index `{index}` to fit in a usize"),
+                    ));
+                }
+            }
+        }
+        rest = &rest[caps[0].len()..];
+
+        if rest.is_empty() {
+            return Ok(segments);
+        }
+        rest = rest
+            .strip_prefix('.')
+            .ok_or_else(|| parse_error(path, rest, "`.` or end of input"))?;
+    }
+}
+
+pub fn path_to_string(path: &[PathSegment]) -> String {
+    let mut string = String::new();
+    for (i, segment) in path.iter().enumerate() {
+        if i != 0 && matches!(segment, PathSegment::Name(_)) {
+            string.push('.');
+        }
+        let _ = write!(string, "{segment}");
+    }
+    string
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug)]
-pub enum ClientListAction {
+pub enum ClientConnectionsAction {
     AddIfMissing {
         trusted: bool,
         manual_ips: Vec<IpAddr>,
@@ -379,47 +392,18 @@ pub enum FirewallRulesAction {
     Remove,
 }
 
-#[derive(Serialize, Deserialize, Debug)]
-pub enum ServerRequest {
-    Log(LogEntry),
-    GetSession,
-    UpdateSession(Box<SessionConfig>),
-    SetValues(Vec<PathValuePair>),
-    UpdateClientList {
-        hostname: String,
-        action: ClientListAction,
-    },
-    CaptureFrame,
-    InsertIdr,
-    StartRecording,
-    StopRecording,
-    FirewallRules(FirewallRulesAction),
-    RegisterAlvrDriver,
-    UnregisterDriver(PathBuf),
-    GetDriverList,
-    RestartSteamvr,
-    ShutdownSteamvr,
-}
-
 // Note: server sends a packet to the client at low frequency, binary encoding, without ensuring
 // compatibility between different versions, even if within the same major version.
-#[derive(Serialize, Deserialize)]
+#[derive(Serialize, Deserialize, PartialEq, Clone)]
 pub struct RealTimeConfig {
     pub passthrough: Option<PassthroughMode>,
     pub clientside_post_processing: Option<ClientsidePostProcessingConfig>,
+    pub cpu_performance_level: Option<PerformanceLevel>,
+    pub gpu_performance_level: Option<PerformanceLevel>,
+    pub ext_str: String,
 }
 
 impl RealTimeConfig {
-    pub fn encode(&self) -> Result<ServerControlPacket> {
-        Ok(ServerControlPacket::ReservedBuffer(bincode::serialize(
-            self,
-        )?))
-    }
-
-    pub fn decode(buffer: &[u8]) -> Result<Self> {
-        Ok(bincode::deserialize(buffer)?)
-    }
-
     pub fn from_settings(settings: &Settings) -> Self {
         Self {
             passthrough: settings.video.passthrough.clone().into_option(),
@@ -428,6 +412,112 @@ impl RealTimeConfig {
                 .clientside_post_processing
                 .clone()
                 .into_option(),
+            cpu_performance_level: settings.headset.performance_level.clone().cpu.into_option(),
+            gpu_performance_level: settings.headset.performance_level.clone().gpu.into_option(),
+            ext_str: String::new(), // No extensions for now
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{PathSegment, parse_path, path_to_string};
+
+    fn debug_path(path: &str) -> String {
+        format!("{:?}", parse_path(path).unwrap())
+    }
+
+    #[test]
+    fn parses_names_only() {
+        assert_eq!(debug_path("my.element.content"), "[my, element, content]");
+    }
+
+    #[test]
+    fn parses_index_between_names() {
+        let segments = parse_path("my.element[1].content").unwrap();
+        assert!(matches!(
+            segments.as_slice(),
+            [
+                PathSegment::Name(a),
+                PathSegment::Name(b),
+                PathSegment::Index(1),
+                PathSegment::Name(c),
+            ] if a == "my" && b == "element" && c == "content"
+        ));
+    }
+
+    #[test]
+    fn parses_chained_indices() {
+        assert_eq!(debug_path("matrix[1][2]"), "[matrix, [1], [2]]");
+        assert_eq!(debug_path("a[0][12][345]"), "[a, [0], [12], [345]]");
+    }
+
+    #[test]
+    fn accepts_underscores_and_digits_in_names() {
+        assert_eq!(debug_path("_priv.x1[0]._2y"), "[_priv, x1, [0], _2y]");
+    }
+
+    #[test]
+    fn rejects_malformed_paths() {
+        for path in [
+            "",
+            ".foo",
+            "foo.",
+            "foo..bar",
+            ".[1]",
+            "foo.[1]",
+            "[0].foo",
+            "foo[]",
+            "foo[",
+            "foo[1",
+            "foo[1]bar",
+            "foo[-1]",
+            "foo[1.5]",
+            "foo[key]",
+            "foo-bar",
+            "foo bar",
+            "foo.bar!",
+            "foé",
+        ] {
+            assert!(
+                parse_path(path).is_err(),
+                "expected \"{path}\" to be rejected"
+            );
+        }
+    }
+
+    #[test]
+    fn rejects_index_overflow() {
+        assert!(parse_path("foo[99999999999999999999999999]").is_err());
+    }
+
+    #[test]
+    fn path_to_string_round_trips() {
+        for path in [
+            "a",
+            "a.b.c",
+            "a[0]",
+            "a[1][2].b",
+            "video.foveated_encoding.strength",
+            "headset.controllers.content.gestures[2].joystick_range",
+        ] {
+            assert_eq!(path_to_string(&parse_path(path).unwrap()), path);
+        }
+    }
+
+    #[test]
+    fn error_points_at_the_failing_column() {
+        assert_eq!(
+            parse_path("foo..bar").unwrap_err().to_string(),
+            "invalid path \"foo..bar\" at column 5: expected a name `[A-Za-z0-9_]+`, found `.`",
+        );
+        assert_eq!(
+            parse_path("foo[1]x").unwrap_err().to_string(),
+            "invalid path \"foo[1]x\" at column 7: expected `.` or end of input, found `x`",
+        );
+        assert_eq!(
+            parse_path("foo[]").unwrap_err().to_string(),
+            "invalid path \"foo[]\" at column 4: expected `.` or end of input, found `[`",
+        );
     }
 }

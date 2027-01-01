@@ -1,4 +1,4 @@
-use super::{reset, NestingInfo};
+use super::{NestingInfo, reset};
 use alvr_packets::PathValuePair;
 use eframe::{
     egui::{Layout, Ui},
@@ -14,11 +14,7 @@ pub struct Control {
 
 impl Control {
     pub fn new(nesting_info: NestingInfo, default: bool) -> Self {
-        let default_string = if default {
-            "开启".into()
-        } else {
-            "关闭".into()
-        };
+        let default_string = if default { "ON".into() } else { "OFF".into() };
 
         Self {
             nesting_info,

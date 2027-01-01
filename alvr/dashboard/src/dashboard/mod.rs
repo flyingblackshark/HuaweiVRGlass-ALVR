@@ -1,58 +1,47 @@
-mod components;
-mod drawer;
+pub(crate) mod components;
 
 use self::components::{
     DevicesTab, LogsTab, NotificationBar, SettingsTab, SetupWizard, SetupWizardRequest,
 };
 use crate::{
+    DataSources,
     dashboard::components::{CloseAction, NewVersionPopup, StatisticsTab},
-    icons, DataSources,
 };
-use alvr_common::parking_lot::{Condvar, Mutex};
+use alvr_common::{
+    LogEntry,
+    parking_lot::{Condvar, Mutex},
+};
 use alvr_events::EventType;
 use alvr_gui_common::theme;
-use alvr_packets::{PathValuePair, ServerRequest};
+use alvr_packets::{ClientConnectionsAction, PathValuePair};
 use alvr_session::SessionConfig;
-use eframe::egui::{self, Align, CentralPanel, Frame, Layout, Margin, RichText};
-use std::sync::Arc;
+use eframe::egui::{
+    self, Align, CentralPanel, Direction, Frame, Layout, Margin, Panel, RichText, Ui,
+};
+use serde::{Deserialize, Serialize};
+use std::{collections::BTreeMap, path::PathBuf, sync::Arc};
 
-const THEME_STORAGE_KEY: &str = "huawei_dashboard_theme";
-const DRAWER_STORAGE_KEY: &str = "huawei_dashboard_drawer";
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub(super) enum DashboardTheme {
-    System,
-    Dark,
-    Light,
-}
-
-impl DashboardTheme {
-    fn resolved_is_dark(self, context: &egui::Context) -> bool {
-        match self {
-            Self::System => context
-                .system_theme()
-                .map(|theme| theme == egui::Theme::Dark)
-                .unwrap_or(true),
-            Self::Dark => true,
-            Self::Light => false,
-        }
-    }
-
-    fn preference(self) -> egui::ThemePreference {
-        match self {
-            Self::System => egui::ThemePreference::System,
-            Self::Dark => egui::ThemePreference::Dark,
-            Self::Light => egui::ThemePreference::Light,
-        }
-    }
-
-    fn storage_value(self) -> &'static str {
-        match self {
-            Self::System => "system",
-            Self::Dark => "dark",
-            Self::Light => "light",
-        }
-    }
+#[derive(Serialize, Deserialize, Debug)]
+pub enum ServerRequest {
+    Log(LogEntry),
+    GetSession,
+    UpdateSession(Box<SessionConfig>),
+    SetSessionValues(Vec<PathValuePair>),
+    UpdateClientList {
+        hostname: String,
+        action: ClientConnectionsAction,
+    },
+    CaptureFrame,
+    InsertIdr,
+    StartRecording,
+    StopRecording,
+    AddFirewallRules,
+    RemoveFirewallRules,
+    GetDriverList,
+    RegisterAlvrDriver,
+    UnregisterDriver(PathBuf),
+    RestartSteamvr,
+    ShutdownSteamvr,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug)]
@@ -67,68 +56,13 @@ enum Tab {
     About,
 }
 
-const TABS: &[Tab] = &[
-    Tab::Devices,
-    Tab::Statistics,
-    Tab::Settings,
-    #[cfg(not(target_arch = "wasm32"))]
-    Tab::Installation,
-    Tab::Logs,
-    Tab::Debug,
-    Tab::About,
-];
-
-impl Tab {
-    fn label(self) -> &'static str {
-        match self {
-            Self::Devices => "设备",
-            Self::Statistics => "统计",
-            Self::Settings => "设置",
-            #[cfg(not(target_arch = "wasm32"))]
-            Self::Installation => "安装",
-            Self::Logs => "日志",
-            Self::Debug => "调试",
-            Self::About => "关于",
-        }
-    }
-
-    fn subtitle(self) -> &'static str {
-        match self {
-            Self::Devices => "管理有线与无线客户端连接",
-            Self::Statistics => "查看串流性能与网络状态",
-            Self::Settings => "调整画质、延迟、音频与追踪",
-            #[cfg(not(target_arch = "wasm32"))]
-            Self::Installation => "维护 SteamVR 驱动与防火墙规则",
-            Self::Logs => "查看运行日志与诊断信息",
-            Self::Debug => "检查追踪、按键与触觉事件",
-            Self::About => "版本信息、开源项目与许可证",
-        }
-    }
-
-    fn icon(self) -> &'static str {
-        match self {
-            Self::Devices => icons::DEVICES,
-            Self::Statistics => icons::MONITORING,
-            Self::Settings => icons::SETTINGS,
-            #[cfg(not(target_arch = "wasm32"))]
-            Self::Installation => icons::INSTALL_DESKTOP,
-            Self::Logs => icons::DESCRIPTION,
-            Self::Debug => icons::BUG_REPORT,
-            Self::About => icons::INFO,
-        }
-    }
-}
-
 pub struct Dashboard {
     data_sources: DataSources,
     just_opened: bool,
     server_restarting: Arc<Mutex<bool>>,
     server_restarting_condvar: Arc<Condvar>,
-    title_bar_logo: egui::TextureHandle,
-    theme: DashboardTheme,
-    applied_dark_mode: bool,
-    drawer_expanded: bool,
     selected_tab: Tab,
+    tab_labels: BTreeMap<Tab, &'static str>,
     connections_tab: DevicesTab,
     statistics_tab: StatisticsTab,
     settings_tab: SettingsTab,
@@ -144,28 +78,8 @@ pub struct Dashboard {
 
 impl Dashboard {
     pub fn new(creation_context: &eframe::CreationContext<'_>, data_sources: DataSources) -> Self {
-        let dashboard_theme = creation_context
-            .storage
-            .and_then(|storage| storage.get_string(THEME_STORAGE_KEY))
-            .map(|value| match value.as_str() {
-                "light" => DashboardTheme::Light,
-                "dark" => DashboardTheme::Dark,
-                _ => DashboardTheme::System,
-            })
-            .unwrap_or(DashboardTheme::System);
-        let drawer_expanded = creation_context
-            .storage
-            .and_then(|storage| storage.get_string(DRAWER_STORAGE_KEY))
-            .map(|value| value != "collapsed")
-            .unwrap_or(true);
-        let applied_dark_mode = dashboard_theme.resolved_is_dark(&creation_context.egui_ctx);
-        alvr_gui_common::theme::set_theme_preference(
-            &creation_context.egui_ctx,
-            dashboard_theme.preference(),
-            applied_dark_mode,
-        );
+        alvr_gui_common::theme::set_theme(&creation_context.egui_ctx);
         crate::localization::install_chinese_font(&creation_context.egui_ctx);
-        let title_bar_logo = icons::load_alvr_logo(&creation_context.egui_ctx);
 
         data_sources.request(ServerRequest::GetSession);
 
@@ -174,11 +88,28 @@ impl Dashboard {
             just_opened: true,
             server_restarting: Arc::new(Mutex::new(false)),
             server_restarting_condvar: Arc::new(Condvar::new()),
-            title_bar_logo,
-            theme: dashboard_theme,
-            applied_dark_mode,
-            drawer_expanded,
             selected_tab: Tab::Devices,
+            tab_labels: [
+                (Tab::Devices, crate::localization::tab_label("🔌  Devices")),
+                (
+                    Tab::Statistics,
+                    crate::localization::tab_label("📈  Statistics"),
+                ),
+                (
+                    Tab::Settings,
+                    crate::localization::tab_label("🔧  Settings"),
+                ),
+                #[cfg(not(target_arch = "wasm32"))]
+                (
+                    Tab::Installation,
+                    crate::localization::tab_label("💾  Installation"),
+                ),
+                (Tab::Logs, crate::localization::tab_label("📝  Logs")),
+                (Tab::Debug, crate::localization::tab_label("🐞  Debug")),
+                (Tab::About, crate::localization::tab_label("ℹ  About")),
+            ]
+            .into_iter()
+            .collect(),
             connections_tab: DevicesTab::new(),
             statistics_tab: StatisticsTab::new(),
             settings_tab: SettingsTab::new(),
@@ -218,38 +149,13 @@ impl Dashboard {
             }
         });
     }
-
-    fn should_shutdown_steamvr_with_dashboard(&self) -> bool {
-        self.session.as_ref().is_some_and(|session| {
-            session
-                .to_settings()
-                .extra
-                .steamvr_launcher
-                .open_close_steamvr_with_dashboard
-        })
-    }
-
-    fn shutdown_alvr(&self) {
-        self.data_sources.request(ServerRequest::ShutdownSteamvr);
-
-        crate::steamvr_launcher::LAUNCHER
-            .lock()
-            .ensure_steamvr_shutdown();
-    }
 }
 
 impl eframe::App for Dashboard {
-    fn update(&mut self, context: &egui::Context, _: &mut eframe::Frame) {
+    fn ui(&mut self, ui: &mut Ui, _: &mut eframe::Frame) {
         let mut requests = vec![];
 
-        let resolved_dark_mode = self.theme.resolved_is_dark(context);
-        if resolved_dark_mode != self.applied_dark_mode {
-            theme::set_theme_preference(context, self.theme.preference(), resolved_dark_mode);
-            self.applied_dark_mode = resolved_dark_mode;
-        }
-
         let connected_to_server = self.data_sources.server_connected();
-        let palette = theme::palette(context);
 
         while let Some(event) = self.data_sources.poll_event() {
             self.logs_tab.push_event(event.inner.clone());
@@ -298,68 +204,22 @@ impl eframe::App for Dashboard {
             }
         }
 
-        for action in drawer::show_title_bar(
-            context,
-            &self.title_bar_logo,
-            self.drawer_expanded,
-            connected_to_server,
-            palette,
-        ) {
-            match action {
-                drawer::TitleBarAction::ToggleExpanded => {
-                    self.drawer_expanded = !self.drawer_expanded;
-                }
-                drawer::TitleBarAction::StartDrag => {
-                    context.send_viewport_cmd(egui::ViewportCommand::StartDrag);
-                }
-                #[cfg(not(target_arch = "wasm32"))]
-                drawer::TitleBarAction::Minimize => {
-                    context.send_viewport_cmd(egui::ViewportCommand::Minimized(true));
-                }
-                #[cfg(not(target_arch = "wasm32"))]
-                drawer::TitleBarAction::ToggleMaximize => {
-                    let maximized =
-                        context.input(|input| input.viewport().maximized.unwrap_or(false));
-                    context.send_viewport_cmd(egui::ViewportCommand::Maximized(!maximized));
-                }
-                #[cfg(not(target_arch = "wasm32"))]
-                drawer::TitleBarAction::Close => {
-                    if self.should_shutdown_steamvr_with_dashboard() {
-                        self.shutdown_alvr();
-                    }
-                    context.send_viewport_cmd(egui::ViewportCommand::Close);
-                }
-            }
-        }
-
         if *self.server_restarting.lock() {
-            CentralPanel::default()
-                .frame(Frame::new().fill(palette.background))
-                .show(context, |ui| {
-                    // todo: find a way to center both vertically and horizontally
-                    ui.vertical_centered(|ui| {
-                        ui.add_space(100.0);
-                        ui.label(icons::symbol(icons::RESTART_ALT, 42.0, palette.accent));
-                        ui.add_space(8.0);
-                        ui.heading(
-                            RichText::new("SteamVR 正在重启")
-                                .size(28.0)
-                                .color(palette.foreground),
-                        );
-                        ui.label(
-                            RichText::new("请稍候，控制台会自动恢复连接")
-                                .color(palette.muted_foreground),
-                        );
-                    });
+            CentralPanel::default().show(ui, |ui| {
+                // todo: find a way to center both vertically and horizontally
+                ui.vertical_centered(|ui| {
+                    ui.add_space(100.0);
+                    ui.heading(RichText::new("SteamVR is restarting").size(30.0));
                 });
+            });
 
             return;
         }
 
-        self.notification_bar.ui(context);
+        self.notification_bar.ui(ui);
 
         if self.setup_wizard_open {
-            CentralPanel::default().show(context, |ui| {
+            CentralPanel::default().show(ui, |ui| {
                 if let Some(request) = self.setup_wizard.ui(ui) {
                     match request {
                         SetupWizardRequest::ServerRequest(request) => {
@@ -367,12 +227,15 @@ impl eframe::App for Dashboard {
                         }
                         SetupWizardRequest::Close { finished } => {
                             if finished {
-                                requests.push(ServerRequest::SetValues(vec![PathValuePair {
-                                    path: alvr_packets::parse_path(
-                                        "session_settings.extra.open_setup_wizard",
-                                    ),
-                                    value: serde_json::Value::Bool(false),
-                                }]))
+                                requests.push(ServerRequest::SetSessionValues(vec![
+                                    PathValuePair {
+                                        path: alvr_packets::parse_path(
+                                            "session_settings.extra.open_setup_wizard",
+                                        )
+                                        .unwrap(),
+                                        value: serde_json::Value::Bool(false),
+                                    },
+                                ]))
                             }
 
                             self.setup_wizard_open = false;
@@ -381,56 +244,68 @@ impl eframe::App for Dashboard {
                 }
             });
         } else {
-            for action in drawer::show_navigation_drawer(
-                context,
-                self.drawer_expanded,
-                self.selected_tab,
-                connected_to_server,
-                palette,
-            ) {
-                match action {
-                    drawer::NavigationAction::SelectTab(tab) => self.selected_tab = tab,
-                    #[cfg(not(target_arch = "wasm32"))]
-                    drawer::NavigationAction::RestartSteamvr => self.restart_steamvr(&mut requests),
-                    #[cfg(not(target_arch = "wasm32"))]
-                    drawer::NavigationAction::LaunchSteamvr => {
-                        crate::steamvr_launcher::LAUNCHER.lock().launch_steamvr();
-                    }
-                }
-            }
-
-            CentralPanel::default()
+            Panel::left("side_panel")
+                .resizable(false)
                 .frame(
                     Frame::new()
-                        .inner_margin(Margin::same(24))
-                        .fill(palette.background),
+                        .fill(theme::LIGHTER_BG)
+                        .inner_margin(Margin::same(7)),
                 )
-                .show(context, |ui| {
+                .exact_size(160.0)
+                .show(ui, |ui| {
+                    ui.with_layout(Layout::top_down_justified(Align::Center), |ui| {
+                        ui.add_space(13.0);
+                        ui.heading(RichText::new("ALVR").size(25.0).strong());
+                        egui::warn_if_debug_build(ui);
+                    });
+
+                    ui.with_layout(Layout::top_down_justified(Align::Min), |ui| {
+                        for (tab, label) in &self.tab_labels {
+                            ui.selectable_value(&mut self.selected_tab, *tab, *label);
+                        }
+                    });
+
+                    #[cfg(not(target_arch = "wasm32"))]
+                    ui.with_layout(
+                        Layout::bottom_up(Align::Center).with_cross_justify(true),
+                        |ui| {
+                            ui.add_space(5.0);
+
+                            if connected_to_server {
+                                if ui.button("Restart SteamVR").clicked() {
+                                    self.restart_steamvr(&mut requests);
+                                }
+                            } else if ui.button("Launch SteamVR").clicked() {
+                                crate::steamvr_launcher::LAUNCHER.lock().launch_steamvr();
+                            }
+
+                            ui.horizontal(|ui| {
+                                ui.add_space(4.0);
+                                ui.label(RichText::new("SteamVR:").size(13.0));
+                                ui.add_space(-10.0);
+                                ui.with_layout(
+                                    Layout::centered_and_justified(Direction::LeftToRight),
+                                    |ui| {
+                                        ui.label(
+                                            if connected_to_server {
+                                                RichText::new("Connected").color(theme::OK_GREEN)
+                                            } else {
+                                                RichText::new("Disconnected").color(theme::KO_RED)
+                                            }
+                                            .size(13.0),
+                                        )
+                                    },
+                                );
+                            })
+                        },
+                    )
+                });
+
+            CentralPanel::default()
+                .frame(Frame::new().inner_margin(Margin::same(20)).fill(theme::BG))
+                .show(ui, |ui| {
                     ui.with_layout(Layout::top_down_justified(Align::LEFT), |ui| {
-                        ui.horizontal(|ui| {
-                            ui.label(icons::symbol(
-                                self.selected_tab.icon(),
-                                31.0,
-                                palette.accent,
-                            ));
-                            ui.add_space(2.0);
-                            ui.vertical(|ui| {
-                                ui.heading(
-                                    RichText::new(self.selected_tab.label())
-                                        .size(24.0)
-                                        .strong()
-                                        .color(palette.foreground),
-                                );
-                                ui.label(
-                                    RichText::new(self.selected_tab.subtitle())
-                                        .size(12.5)
-                                        .color(palette.muted_foreground),
-                                );
-                            });
-                        });
-                        ui.add_space(4.0);
-                        ui.separator();
-                        ui.add_space(6.0);
+                        ui.heading(RichText::new(self.tab_labels[&self.selected_tab]).size(25.0));
                         match self.selected_tab {
                             Tab::Devices => {
                                 requests.extend(self.connections_tab.ui(ui, connected_to_server));
@@ -441,18 +316,7 @@ impl eframe::App for Dashboard {
                                 }
                             }
                             Tab::Settings => {
-                                let previous_theme = self.theme;
-                                requests.extend(self.settings_tab.ui(ui, &mut self.theme));
-                                if self.theme != previous_theme {
-                                    let resolved_dark_mode = self.theme.resolved_is_dark(context);
-                                    theme::set_theme_preference(
-                                        context,
-                                        self.theme.preference(),
-                                        resolved_dark_mode,
-                                    );
-                                    self.applied_dark_mode = resolved_dark_mode;
-                                    context.request_repaint();
-                                }
+                                requests.extend(self.settings_tab.ui(ui));
                             }
                             #[cfg(not(target_arch = "wasm32"))]
                             Tab::Installation => {
@@ -489,36 +353,29 @@ impl eframe::App for Dashboard {
                 .ensure_steamvr_shutdown();
         };
 
-        if let Some(popup) = &self.new_version_popup {
-            if let Some(action) = popup.ui(context, shutdown_alvr) {
-                if let CloseAction::CloseWithRequest(request) = action {
-                    requests.push(request);
-                }
-
-                self.new_version_popup = None;
+        if let Some(popup) = &self.new_version_popup
+            && let Some(action) = popup.ui(ui, shutdown_alvr)
+        {
+            if let CloseAction::CloseWithRequest(request) = action {
+                requests.push(request);
             }
+
+            self.new_version_popup = None;
         }
 
         for request in requests {
             self.data_sources.request(request);
         }
 
-        if context.input(|state| state.viewport().close_requested())
-            && self.should_shutdown_steamvr_with_dashboard()
+        if ui.input(|state| state.viewport().close_requested())
+            && self.session.as_ref().is_some_and(|s| {
+                s.to_settings()
+                    .extra
+                    .steamvr_launcher
+                    .open_close_steamvr_with_dashboard
+            })
         {
-            self.shutdown_alvr();
+            shutdown_alvr();
         }
-    }
-
-    fn save(&mut self, storage: &mut dyn eframe::Storage) {
-        storage.set_string(THEME_STORAGE_KEY, self.theme.storage_value().into());
-        storage.set_string(
-            DRAWER_STORAGE_KEY,
-            if self.drawer_expanded {
-                "expanded".into()
-            } else {
-                "collapsed".into()
-            },
-        );
     }
 }

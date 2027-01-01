@@ -2,13 +2,16 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod dashboard;
-mod icons;
+mod huawei_preset;
+mod localization;
 
 #[cfg(not(target_arch = "wasm32"))]
 mod data_sources;
 #[cfg(target_arch = "wasm32")]
 mod data_sources_wasm;
-mod localization;
+#[cfg(not(target_arch = "wasm32"))]
+#[cfg(target_os = "linux")]
+mod linux_checks;
 #[cfg(not(target_arch = "wasm32"))]
 mod logging_backend;
 #[cfg(not(target_arch = "wasm32"))]
@@ -29,27 +32,37 @@ fn get_filesystem_layout() -> afs::Layout {
 #[cfg(not(target_arch = "wasm32"))]
 fn main() {
     use alvr_common::ALVR_VERSION;
+    use alvr_common::info;
     use alvr_filesystem as afs;
     use eframe::{
-        egui::{IconData, ViewportBuilder},
         NativeOptions,
+        egui::{IconData, ViewportBuilder},
     };
     use ico::IconDir;
     use std::{env, ffi::OsStr, fs};
     use std::{io::Cursor, sync::mpsc};
 
+    let (server_events_sender, server_events_receiver) = mpsc::channel();
+    logging_backend::init_logging(server_events_sender.clone());
+
     // Kill any other dashboard instance
-    let self_path = std::env::current_exe().unwrap();
+    let self_path = std::env::current_exe().unwrap().canonicalize().unwrap();
     for proc in sysinfo::System::new_all().processes_by_name(OsStr::new(&afs::dashboard_fname())) {
-        if let Some(other_path) = proc.exe() {
-            if other_path != self_path {
-                proc.kill();
-            }
+        // According to implementation notes, on linux the returned path can be empty due to
+        // privileges, so canonicalize can fail
+        if let Some(other_path) = proc.exe().and_then(|path| path.canonicalize().ok())
+            && other_path != self_path
+        {
+            info!(
+                "Killing other dashboard process with path {}",
+                other_path.display()
+            );
+            proc.kill();
         }
     }
 
-    let (server_events_sender, server_events_receiver) = mpsc::channel();
-    logging_backend::init_logging(server_events_sender.clone());
+    #[cfg(target_os = "linux")]
+    linux_checks::audio_check();
 
     data_sources::clean_session();
 
@@ -70,17 +83,15 @@ fn main() {
         .map(|vendor| vendor.trim() == "Valve")
         .unwrap_or(false)
     {
-        env::set_var("WINIT_X11_SCALE_FACTOR", "1");
+        unsafe { env::set_var("WINIT_X11_SCALE_FACTOR", "1") };
     }
 
     eframe::run_native(
-        &format!("ALVR 华为 VR Glass 串流控制台（v{}）", *ALVR_VERSION),
+        &format!("ALVR Dashboard (streamer v{})", *ALVR_VERSION),
         NativeOptions {
             viewport: ViewportBuilder::default()
                 .with_app_id("alvr.dashboard")
-                .with_inner_size((980.0, 660.0))
-                .with_min_inner_size((860.0, 560.0))
-                .with_decorations(false)
+                .with_inner_size((900.0, 600.0))
                 .with_icon(IconData {
                     rgba: image.rgba_data().to_owned(),
                     width: image.width(),

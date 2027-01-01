@@ -1,0 +1,440 @@
+use super::{HUAWEI_REFRESH_RATE_HZ, activity, input, orthogonal_views_preserving_fov, runtime};
+use crate::{
+    interaction::{self, InteractionContext, InteractionSourcesConfig},
+    stream::ParsedStreamConfig,
+};
+use alvr_client_core::{
+    ClientCapabilities, ClientCoreContext, ClientCoreEvent,
+    video_decoder::{self, VideoDecoderConfig, VideoDecoderSource},
+};
+use alvr_common::{
+    HAND_LEFT_ID, HAND_RIGHT_ID, HEAD_ID, Pose, ViewParams, error, glam::UVec2, info,
+    parking_lot::RwLock,
+};
+use alvr_huawei_graphics::{HuaweiEglContext, HuaweiFramebufferRenderer, HuaweiStreamRenderer};
+use alvr_packets::TrackingData;
+use alvr_system_info::Platform;
+use openxr as xr;
+use std::{ffi::c_void, ptr, rc::Rc, sync::Arc, thread, time::Duration};
+
+const GL_RGBA8: u32 = 0x8058;
+
+fn create_swapchain_pair(
+    xr_session: &xr::Session<xr::OpenGlEs>,
+    resolution: UVec2,
+    format: u32,
+) -> [xr::Swapchain<xr::OpenGlEs>; 2] {
+    let info = xr::SwapchainCreateInfo {
+        create_flags: xr::SwapchainCreateFlags::EMPTY,
+        usage_flags: xr::SwapchainUsageFlags::COLOR_ATTACHMENT | xr::SwapchainUsageFlags::SAMPLED,
+        format,
+        sample_count: 1,
+        width: resolution.x,
+        height: resolution.y,
+        face_count: 1,
+        array_size: 1,
+        mip_count: 1,
+    };
+
+    // Huawei's legacy runtime expects each swapchain to be enumerated immediately after creation.
+    let left = xr_session.create_swapchain(&info).unwrap();
+    let _ = left.enumerate_images().unwrap();
+    let right = xr_session.create_swapchain(&info).unwrap();
+    let _ = right.enumerate_images().unwrap();
+
+    [left, right]
+}
+
+/// Self-contained OpenXR session loop for Huawei VR Glass using `alvr_huawei_graphics` directly.
+pub fn run(native_window: *mut c_void) {
+    alvr_client_core::init_logging();
+
+    let xr_entry = match runtime::load_openxr_entry() {
+        Ok(entry) => entry,
+        Err(err) => {
+            error!("Failed to load Huawei OpenXR loader: {err}");
+            return;
+        }
+    };
+
+    let available_exts = match xr_entry.enumerate_extensions() {
+        Ok(exts) => exts,
+        Err(err) => {
+            error!("Failed to enumerate Huawei OpenXR extensions: {err}");
+            return;
+        }
+    };
+
+    let mut exts = xr::ExtensionSet::default();
+    exts.khr_android_create_instance = available_exts.khr_android_create_instance;
+    exts.khr_convert_timespec_time = available_exts.khr_convert_timespec_time;
+    exts.khr_opengl_es_enable = true;
+
+    let xr_instance = match xr_entry.create_instance(&runtime::application_info(), &exts, &[]) {
+        Ok(instance) => instance,
+        Err(err) => {
+            error!("Failed to create Huawei OpenXR instance: {err}");
+            return;
+        }
+    };
+
+    let xr_system = xr_instance
+        .system(xr::FormFactor::HEAD_MOUNTED_DISPLAY)
+        .unwrap();
+
+    // Mandatory call before EGL initialization on Huawei HVRSDK 3.5.x.
+    let _ = xr_instance
+        .graphics_requirements::<xr::OpenGlEs>(xr_system)
+        .unwrap();
+
+    let egl_context = Rc::new(HuaweiEglContext::new(native_window));
+    egl_context.make_current();
+
+    let session_create_info = xr::opengles::SessionCreateInfo::Android {
+        display: egl_context.display.as_ptr(),
+        config: egl_context.config.as_ptr(),
+        context: egl_context.context.as_ptr(),
+    };
+
+    let (xr_session, mut xr_frame_waiter, mut xr_frame_stream) =
+        unsafe { xr_instance.create_session(xr_system, &session_create_info) }.unwrap();
+
+    let views_config = xr_instance
+        .enumerate_view_configuration_views(xr_system, xr::ViewConfigurationType::PRIMARY_STEREO)
+        .unwrap();
+    let default_view_resolution = UVec2::new(
+        views_config[0].recommended_image_rect_width,
+        views_config[0].recommended_image_rect_height,
+    );
+    let max_view_resolution = UVec2::new(
+        views_config[0].max_image_rect_width,
+        views_config[0].max_image_rect_height,
+    );
+
+    let interaction_context = Arc::new(RwLock::new(InteractionContext::new(
+        xr_session.clone(),
+        vec![],
+        xr_system,
+        Platform::HuaweiVrGlass,
+    )));
+
+    let core_ctx = Arc::new(ClientCoreContext::new(
+        ClientCapabilities {
+            platform: Platform::HuaweiVrGlass,
+            default_view_resolution,
+            max_view_resolution,
+            refresh_rates: vec![HUAWEI_REFRESH_RATE_HZ],
+            foveated_encoding: false,
+            encoder_high_profile: true,
+            encoder_10_bits: false,
+            encoder_av1: false,
+            prefer_10bit: false,
+            preferred_encoding_gamma: 1.0,
+            prefer_hdr: false,
+        },
+        vec![],
+    ));
+
+    let view_space = xr_session
+        .create_reference_space(xr::ReferenceSpaceType::VIEW, xr::Posef::IDENTITY)
+        .unwrap();
+    let stage_space = xr_session
+        .create_reference_space(xr::ReferenceSpaceType::LOCAL, xr::Posef::IDENTITY)
+        .unwrap();
+
+    let mut swapchains = create_swapchain_pair(&xr_session, default_view_resolution, GL_RGBA8);
+    let lobby_renderer = HuaweiFramebufferRenderer::new(
+        Rc::clone(&egl_context),
+        default_view_resolution,
+        "正在搜索电脑串流端…",
+    );
+
+    let mut stream_renderer: Option<HuaweiStreamRenderer> = None;
+    let mut decoder_source: Option<VideoDecoderSource> = None;
+    let mut stream_config: Option<ParsedStreamConfig> = None;
+    let mut session_running = false;
+    let mut event_storage = xr::EventDataBuffer::new();
+    let mut last_view_params = [ViewParams::DUMMY; 2];
+    let mut last_controller_poses = [Pose::default(); 2];
+    let mut last_palm_poses = [Pose::default(); 2];
+    let mut raw_left_stick = (0.5_f32, 0.5_f32);
+    let mut raw_right_stick = (0.5_f32, 0.5_f32);
+    let mut view_config_sent = false;
+
+    loop {
+        if activity::is_exit_requested() {
+            info!("Huawei Activity requested OpenXR shutdown");
+            break;
+        }
+
+        while let Some(event) = xr_instance.poll_event(&mut event_storage).unwrap() {
+            match event {
+                xr::Event::SessionStateChanged(event) => match event.state() {
+                    xr::SessionState::READY => {
+                        xr_session
+                            .begin(xr::ViewConfigurationType::PRIMARY_STEREO)
+                            .unwrap();
+                        session_running = true;
+                        core_ctx.resume();
+                    }
+                    xr::SessionState::STOPPING => {
+                        session_running = false;
+                        core_ctx.pause();
+                        xr_session.end().unwrap();
+                    }
+                    xr::SessionState::EXITING | xr::SessionState::LOSS_PENDING => {
+                        return;
+                    }
+                    _ => (),
+                },
+                xr::Event::InstanceLossPending(_) => return,
+                _ => (),
+            }
+        }
+
+        while let Some(event) = core_ctx.poll_event() {
+            match event {
+                ClientCoreEvent::UpdateHudMessage(message) => {
+                    lobby_renderer.update_hud_message(&message);
+                }
+                ClientCoreEvent::StreamingStarted(config) => {
+                    let parsed = ParsedStreamConfig::new(&config);
+                    let resolution = alvr_graphics::compute_target_view_resolution(
+                        parsed.view_resolution,
+                        &parsed.upscaling,
+                    );
+                    swapchains = create_swapchain_pair(&xr_session, resolution, GL_RGBA8);
+                    stream_renderer = Some(HuaweiStreamRenderer::new(
+                        Rc::clone(&egl_context),
+                        resolution,
+                        !parsed.enable_hdr,
+                    ));
+                    interaction_context
+                        .write()
+                        .select_sources(&InteractionSourcesConfig::new(&config));
+                    stream_config = Some(parsed);
+                    view_config_sent = false;
+                }
+                ClientCoreEvent::StreamingStopped => {
+                    decoder_source = None;
+                    stream_renderer = None;
+                    stream_config = None;
+                    swapchains =
+                        create_swapchain_pair(&xr_session, default_view_resolution, GL_RGBA8);
+                }
+                ClientCoreEvent::Haptics {
+                    device_id,
+                    duration,
+                    frequency,
+                    amplitude,
+                } => {
+                    let int_ctx = interaction_context.read();
+                    let hand_idx = usize::from(device_id != *HAND_LEFT_ID);
+                    let _ = int_ctx.hands_interaction[hand_idx]
+                        .vibration_action
+                        .apply_feedback(
+                            &xr_session,
+                            xr::Path::NULL,
+                            &xr::HapticVibration::new()
+                                .amplitude(amplitude)
+                                .frequency(frequency)
+                                .duration(xr::Duration::from_nanos(duration.as_nanos() as i64)),
+                        );
+                }
+                ClientCoreEvent::DecoderConfig { codec, config_nal } => {
+                    if let Some(cfg) = &stream_config {
+                        let (mut sink, source) = video_decoder::create_decoder(
+                            VideoDecoderConfig {
+                                codec,
+                                force_software_decoder: cfg.force_software_decoder,
+                                max_buffering_frames: cfg.max_buffering_frames,
+                                buffering_history_weight: cfg.buffering_history_weight,
+                                options: cfg.decoder_options.clone(),
+                                config_buffer: config_nal,
+                            },
+                            {
+                                let core_ctx = Arc::clone(&core_ctx);
+                                move |res| match res {
+                                    Ok(ts) => core_ctx.report_frame_decoded(ts),
+                                    Err(err) => {
+                                        core_ctx.report_fatal_decoder_error(&err.to_string())
+                                    }
+                                }
+                            },
+                        );
+                        core_ctx.set_decoder_input_callback(Box::new(
+                            move |timestamp, buffer| -> bool { sink.push_nal(timestamp, buffer) },
+                        ));
+                        decoder_source = Some(source);
+                    }
+                }
+                ClientCoreEvent::RealTimeConfig(_) => {}
+            }
+        }
+
+        if !session_running {
+            thread::sleep(Duration::from_millis(50));
+            continue;
+        }
+
+        let frame_state = xr_frame_waiter.wait().unwrap();
+        xr_frame_stream.begin().unwrap();
+
+        if !frame_state.should_render {
+            xr_frame_stream
+                .end(
+                    frame_state.predicted_display_time,
+                    xr::EnvironmentBlendMode::OPAQUE,
+                    &[],
+                )
+                .unwrap();
+            continue;
+        }
+
+        let display_time = crate::from_xr_time(frame_state.predicted_display_time);
+
+        let (flags, views) = xr_session
+            .locate_views(
+                xr::ViewConfigurationType::PRIMARY_STEREO,
+                frame_state.predicted_display_time,
+                &stage_space,
+            )
+            .unwrap();
+
+        if flags.contains(xr::ViewStateFlags::ORIENTATION_VALID) && views.len() >= 2 {
+            let current_views = [
+                ViewParams {
+                    pose: crate::from_xr_pose(views[0].pose),
+                    fov: crate::from_xr_fov(views[0].fov),
+                },
+                ViewParams {
+                    pose: crate::from_xr_pose(views[1].pose),
+                    fov: crate::from_xr_fov(views[1].fov),
+                },
+            ];
+            last_view_params = current_views;
+
+            if stream_renderer.is_some() && !view_config_sent {
+                core_ctx.send_view_params(orthogonal_views_preserving_fov(current_views));
+                view_config_sent = true;
+            }
+        }
+
+        let mut frame_timestamp = display_time;
+        let hardware_buffer = if let Some(source) = &mut decoder_source
+            && let Some((ts, buffer)) = source.get_frame()
+        {
+            frame_timestamp = ts;
+            buffer
+        } else {
+            ptr::null_mut()
+        };
+
+        if stream_renderer.is_some() {
+            let int_ctx = interaction_context.read();
+            let _ = xr_session.sync_actions(&[(&int_ctx.action_set).into()]);
+
+            let mut buttons = interaction::update_buttons(&xr_session, &int_ctx.button_actions);
+            input::normalize_thumbstick_entries(
+                &mut buttons,
+                &mut raw_left_stick,
+                &mut raw_right_stick,
+            );
+            if !buttons.is_empty() {
+                core_ctx.send_buttons(buttons);
+            }
+
+            let mut device_motions = Vec::with_capacity(3);
+            if let Ok((head_loc, _)) =
+                view_space.relate(&stage_space, frame_state.predicted_display_time)
+            {
+                device_motions.push((
+                    *HEAD_ID,
+                    alvr_common::DeviceMotion {
+                        pose: crate::from_xr_pose(head_loc.pose),
+                        linear_velocity: alvr_common::glam::Vec3::ZERO,
+                        angular_velocity: alvr_common::glam::Vec3::ZERO,
+                    },
+                ));
+            }
+            for (idx, device_id) in [(0, *HAND_LEFT_ID), (1, *HAND_RIGHT_ID)] {
+                let hand = interaction::get_hand_data(
+                    &xr_session,
+                    Platform::HuaweiVrGlass,
+                    &stage_space,
+                    display_time,
+                    display_time,
+                    &int_ctx.hands_interaction[idx],
+                    &mut last_controller_poses[idx],
+                    &mut last_palm_poses[idx],
+                );
+                if let Some(motion) = hand.grip_motion {
+                    device_motions.push((device_id, motion));
+                }
+            }
+
+            core_ctx.send_tracking(TrackingData {
+                poll_timestamp: display_time,
+                device_motions,
+                hand_skeletons: [None, None],
+                face: Default::default(),
+                body: None,
+            });
+        }
+
+        let resolution = stream_config
+            .as_ref()
+            .map(|c| alvr_graphics::compute_target_view_resolution(c.view_resolution, &c.upscaling))
+            .unwrap_or(default_view_resolution);
+
+        for (eye, swapchain) in swapchains.iter_mut().enumerate() {
+            swapchain.acquire_image().unwrap();
+            swapchain.wait_image(xr::Duration::INFINITE).unwrap();
+            if let Some(renderer) = &stream_renderer {
+                unsafe { renderer.render_view(hardware_buffer, eye) };
+            } else {
+                lobby_renderer.render_view(eye);
+            }
+            swapchain.release_image().unwrap();
+        }
+
+        let rect = xr::Rect2Di {
+            offset: xr::Offset2Di { x: 0, y: 0 },
+            extent: xr::Extent2Di {
+                width: resolution.x as i32,
+                height: resolution.y as i32,
+            },
+        };
+        let projection_views = [
+            xr::CompositionLayerProjectionView::new()
+                .pose(crate::to_xr_pose(last_view_params[0].pose))
+                .fov(crate::to_xr_fov(last_view_params[0].fov))
+                .sub_image(
+                    xr::SwapchainSubImage::new()
+                        .swapchain(&swapchains[0])
+                        .image_rect(rect),
+                ),
+            xr::CompositionLayerProjectionView::new()
+                .pose(crate::to_xr_pose(last_view_params[1].pose))
+                .fov(crate::to_xr_fov(last_view_params[1].fov))
+                .sub_image(
+                    xr::SwapchainSubImage::new()
+                        .swapchain(&swapchains[1])
+                        .image_rect(rect),
+                ),
+        ];
+        let layer = xr::CompositionLayerProjection::new()
+            .space(&stage_space)
+            .views(&projection_views);
+
+        core_ctx.report_compositor_start(frame_timestamp);
+        xr_frame_stream
+            .end(
+                frame_state.predicted_display_time,
+                xr::EnvironmentBlendMode::OPAQUE,
+                &[&layer],
+            )
+            .unwrap();
+        core_ctx.report_submit(frame_timestamp, Duration::ZERO);
+    }
+}

@@ -2,7 +2,6 @@
 name = "alvr_vulkan_layer"
 version.workspace = true
 edition.workspace = true
-rust-version.workspace = true
 authors.workspace = true
 license.workspace = true
 
@@ -14,7 +13,7 @@ alvr_common.workspace = true
 alvr_filesystem.workspace = true
 
 [build-dependencies]
-bindgen = "0.71"
+bindgen = "0.72"
 cc = { version = "1", features = ["parallel"] }
 pkg-config = "0.3"
 walkdir = "2"

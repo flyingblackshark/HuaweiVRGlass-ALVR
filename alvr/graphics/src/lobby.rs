@@ -1,23 +1,24 @@
-use super::{GraphicsContext, MAX_PUSH_CONSTANTS_SIZE, SDR_FORMAT};
+use super::{GraphicsContext, MAX_IMMEDIATE_SIZE, SDR_FORMAT};
+use crate::HandData;
 use alvr_common::{
+    BodySkeleton, DeviceMotion, ViewParams,
     glam::{IVec2, Mat4, Quat, UVec2, Vec3},
-    DeviceMotion, Fov, Pose,
 };
 use glyph_brush_layout::{
-    ab_glyph::{Font, FontRef, ScaleFont},
     FontId, GlyphPositioner, HorizontalAlign, Layout, SectionGeometry, SectionText, VerticalAlign,
+    ab_glyph::{Font, FontRef, ScaleFont},
 };
 use std::{f32::consts::FRAC_PI_2, mem, rc::Rc};
 use wgpu::{
-    include_wgsl, BindGroup, BindGroupDescriptor, BindGroupEntry, BindGroupLayout,
-    BindGroupLayoutDescriptor, BindGroupLayoutEntry, BindingResource, BindingType, BlendComponent,
-    BlendFactor, BlendOperation, BlendState, Color, ColorTargetState, ColorWrites,
-    CommandEncoderDescriptor, Device, Extent3d, FilterMode, FragmentState, LoadOp, Operations,
-    Origin3d, PipelineLayoutDescriptor, PrimitiveState, PrimitiveTopology, PushConstantRange,
-    RenderPass, RenderPassColorAttachment, RenderPassDescriptor, RenderPipeline,
-    RenderPipelineDescriptor, SamplerBindingType, SamplerDescriptor, ShaderModuleDescriptor,
-    ShaderStages, StoreOp, TexelCopyBufferLayout, TexelCopyTextureInfo, Texture, TextureAspect,
-    TextureSampleType, TextureView, TextureViewDimension, VertexState,
+    BindGroup, BindGroupDescriptor, BindGroupEntry, BindGroupLayout, BindGroupLayoutDescriptor,
+    BindGroupLayoutEntry, BindingResource, BindingType, BlendComponent, BlendFactor,
+    BlendOperation, BlendState, Color, ColorTargetState, ColorWrites, CommandEncoderDescriptor,
+    Device, Extent3d, FilterMode, FragmentState, LoadOp, Operations, Origin3d,
+    PipelineLayoutDescriptor, PrimitiveState, PrimitiveTopology, RenderPass,
+    RenderPassColorAttachment, RenderPassDescriptor, RenderPipeline, RenderPipelineDescriptor,
+    SamplerBindingType, SamplerDescriptor, ShaderModuleDescriptor, ShaderStages, StoreOp,
+    TexelCopyBufferLayout, TexelCopyTextureInfo, Texture, TextureAspect, TextureSampleType,
+    TextureView, TextureViewDimension, VertexState, include_wgsl,
 };
 
 const TRANSFORM_CONST_SIZE: u32 = mem::size_of::<Mat4>() as u32;
@@ -25,13 +26,12 @@ const OBJECT_TYPE_CONST_SIZE: u32 = mem::size_of::<u32>() as u32;
 const FLOOR_SIDE_CONST_SIZE: u32 = mem::size_of::<f32>() as u32;
 const COLOR_CONST_SIZE: u32 = mem::size_of::<u32>() as u32;
 
-const QUAD_PUSH_CONTANTS_SIZE: u32 =
+const QUAD_IMMEDIATE_SIZE: u32 =
     TRANSFORM_CONST_SIZE + OBJECT_TYPE_CONST_SIZE + FLOOR_SIDE_CONST_SIZE;
-const LINE_PUSH_CONTANTS_SIZE: u32 = TRANSFORM_CONST_SIZE + COLOR_CONST_SIZE;
+const LINE_IMMEDIATE_SIZE: u32 = TRANSFORM_CONST_SIZE + COLOR_CONST_SIZE;
 const _: () = assert!(
-    QUAD_PUSH_CONTANTS_SIZE <= MAX_PUSH_CONSTANTS_SIZE
-        && LINE_PUSH_CONTANTS_SIZE <= MAX_PUSH_CONSTANTS_SIZE,
-    "Push constants size exceeds the maximum size"
+    QUAD_IMMEDIATE_SIZE <= MAX_IMMEDIATE_SIZE && LINE_IMMEDIATE_SIZE <= MAX_IMMEDIATE_SIZE,
+    "Immediate size exceeds the maximum size"
 );
 
 const TRANSFORM_CONST_OFFSET: u32 = 0;
@@ -84,7 +84,7 @@ const HAND_SKELETON_BONES: [(usize, usize); 19] = [
     (24, 25),
 ];
 
-const BODY_SKELETON_BONES_FB: [(usize, usize); 30] = [
+const BODY_JOINT_RELATIONS_FB: [(usize, usize); 30] = [
     // Spine
     (1, 2),
     (2, 3),
@@ -105,24 +105,24 @@ const BODY_SKELETON_BONES_FB: [(usize, usize); 30] = [
     (15, 16),
     (16, 17),
     // Left leg
-    (1, 70),
-    (70, 71),
-    (71, 72),
-    (72, 73),
-    (73, 74),
-    (74, 75),
-    (75, 76),
+    (1, 18),
+    (18, 19),
+    (19, 20),
+    (20, 21),
+    (21, 22),
+    (22, 23),
+    (23, 24),
     // Right leg
-    (1, 77),
-    (77, 78),
-    (78, 79),
-    (79, 80),
-    (80, 81),
-    (81, 82),
-    (82, 83),
+    (1, 25),
+    (25, 26),
+    (26, 27),
+    (27, 28),
+    (28, 29),
+    (29, 30),
+    (30, 31),
 ];
 
-const BODY_SKELETON_BONES_BD: [(usize, usize); 23] = [
+const BODY_JOINT_RELATIONS_BD: [(usize, usize); 23] = [
     // Left leg
     (0, 1),
     (1, 4),
@@ -153,16 +153,11 @@ const BODY_SKELETON_BONES_BD: [(usize, usize); 23] = [
     (21, 23),
 ];
 
-pub enum BodyTrackingType {
-    Meta,
-    Pico,
-}
-
 fn create_pipeline(
     device: &Device,
     label: &str,
-    bind_group_layouts: &[&BindGroupLayout],
-    push_constants_len: u32,
+    bind_group_layouts: &[Option<&BindGroupLayout>],
+    immediate_len: u32,
     shader: ShaderModuleDescriptor,
     topology: PrimitiveTopology,
 ) -> RenderPipeline {
@@ -173,10 +168,7 @@ fn create_pipeline(
         layout: Some(&device.create_pipeline_layout(&PipelineLayoutDescriptor {
             label: Some(label),
             bind_group_layouts,
-            push_constant_ranges: &[PushConstantRange {
-                stages: ShaderStages::VERTEX_FRAGMENT,
-                range: 0..push_constants_len,
-            }],
+            immediate_size: immediate_len,
         })),
         vertex: VertexState {
             module: &shader_module,
@@ -211,15 +203,14 @@ fn create_pipeline(
                 write_mask: ColorWrites::ALL,
             })],
         }),
-        multiview: None,
+        multiview_mask: None,
         cache: None,
     })
 }
 
 pub struct LobbyViewParams {
     pub swapchain_index: u32,
-    pub pose: Pose,
-    pub fov: Fov,
+    pub view_params: ViewParams,
 }
 
 pub struct LobbyRenderer {
@@ -268,8 +259,8 @@ impl LobbyRenderer {
         let quad_pipeline = create_pipeline(
             device,
             "lobby_quad",
-            &[&bind_group_layout],
-            QUAD_PUSH_CONTANTS_SIZE,
+            &[Some(&bind_group_layout)],
+            QUAD_IMMEDIATE_SIZE,
             include_wgsl!("../resources/lobby_quad.wgsl"),
             PrimitiveTopology::TriangleStrip,
         );
@@ -278,7 +269,7 @@ impl LobbyRenderer {
             device,
             "lobby_line",
             &[],
-            LINE_PUSH_CONTANTS_SIZE,
+            LINE_IMMEDIATE_SIZE,
             include_wgsl!("../resources/lobby_line.wgsl"),
             PrimitiveTopology::LineList,
         );
@@ -405,14 +396,12 @@ impl LobbyRenderer {
         );
     }
 
-    #[expect(clippy::too_many_arguments)]
     pub fn render(
         &self,
         view_params: [LobbyViewParams; 2],
-        hand_data: [(Option<DeviceMotion>, Option<[Pose; 26]>); 2],
-        additional_motions: Option<Vec<DeviceMotion>>,
-        body_skeleton: Option<Vec<Option<Pose>>>,
-        body_tracking_type: Option<BodyTrackingType>,
+        hand_data: [HandData; 2],
+        body_skeleton: Option<BodySkeleton>,
+        additional_motions: Vec<DeviceMotion>,
         render_background: bool,
         show_velocities: bool,
     ) {
@@ -425,11 +414,11 @@ impl LobbyRenderer {
 
         for (view_idx, view_input) in view_params.iter().enumerate() {
             let view = Mat4::from_rotation_translation(
-                view_input.pose.orientation,
-                view_input.pose.position,
+                view_input.view_params.pose.orientation,
+                view_input.view_params.pose.position,
             )
             .inverse();
-            let view_proj = super::projection_from_fov(view_input.fov) * view;
+            let view_proj = super::projection_from_fov(view_input.view_params.fov) * view;
 
             let clear_color = if render_background {
                 Color {
@@ -446,6 +435,7 @@ impl LobbyRenderer {
                 label: Some(&format!("lobby_view_{view_idx}")),
                 color_attachments: &[Some(RenderPassColorAttachment {
                     view: &self.render_targets[view_idx][view_input.swapchain_index as usize],
+                    depth_slice: None,
                     resolve_target: None,
                     ops: Operations {
                         load: LoadOp::Clear(clear_color),
@@ -461,11 +451,7 @@ impl LobbyRenderer {
                     .iter()
                     .flat_map(|v| v.to_le_bytes())
                     .collect::<Vec<u8>>();
-                pass.set_push_constants(
-                    ShaderStages::VERTEX_FRAGMENT,
-                    TRANSFORM_CONST_OFFSET,
-                    &data,
-                );
+                pass.set_immediates(TRANSFORM_CONST_OFFSET, &data);
                 pass.draw(0..vertices_count, 0..1);
             }
 
@@ -477,16 +463,8 @@ impl LobbyRenderer {
 
             if render_background {
                 // Render ground
-                pass.set_push_constants(
-                    ShaderStages::VERTEX_FRAGMENT,
-                    OBJECT_TYPE_CONST_OFFSET,
-                    &0_u32.to_le_bytes(),
-                );
-                pass.set_push_constants(
-                    ShaderStages::VERTEX_FRAGMENT,
-                    FLOOR_SIDE_CONST_OFFSET,
-                    &FLOOR_SIDE.to_le_bytes(),
-                );
+                pass.set_immediates(OBJECT_TYPE_CONST_OFFSET, &0_u32.to_le_bytes());
+                pass.set_immediates(FLOOR_SIDE_CONST_OFFSET, &FLOOR_SIDE.to_le_bytes());
                 let transform = view_proj
                     * Mat4::from_rotation_x(-FRAC_PI_2)
                     * Mat4::from_scale(Vec3::ONE * FLOOR_SIDE);
@@ -494,11 +472,7 @@ impl LobbyRenderer {
             }
 
             // Render HUD
-            pass.set_push_constants(
-                ShaderStages::VERTEX_FRAGMENT,
-                OBJECT_TYPE_CONST_OFFSET,
-                &1_u32.to_le_bytes(),
-            );
+            pass.set_immediates(OBJECT_TYPE_CONST_OFFSET, &1_u32.to_le_bytes());
             for i in 0..4 {
                 let transform = Mat4::from_rotation_y(FRAC_PI_2 * i as f32)
                     * Mat4::from_translation(Vec3::new(0.0, HUD_SIDE / 2.0, -HUD_DIST))
@@ -511,6 +485,7 @@ impl LobbyRenderer {
                 motion: &DeviceMotion,
                 view_proj: Mat4,
                 show_velocities: bool,
+                color: &[u8; 4],
             ) {
                 let hand_transform = Mat4::from_scale_rotation_translation(
                     Vec3::ONE * 0.2,
@@ -524,11 +499,7 @@ impl LobbyRenderer {
                     Mat4::from_rotation_y(FRAC_PI_2),
                     Mat4::from_rotation_x(FRAC_PI_2),
                 ];
-                pass.set_push_constants(
-                    ShaderStages::VERTEX_FRAGMENT,
-                    COLOR_CONST_OFFSET,
-                    &[255, 255, 255, 255],
-                );
+                pass.set_immediates(COLOR_CONST_OFFSET, color);
                 for rot in &segment_rotations {
                     let transform = hand_transform
                         * *rot
@@ -544,11 +515,7 @@ impl LobbyRenderer {
                         Quat::from_rotation_arc(-Vec3::Z, motion.linear_velocity.normalize()),
                         motion.pose.position,
                     );
-                    pass.set_push_constants(
-                        ShaderStages::VERTEX_FRAGMENT,
-                        COLOR_CONST_OFFSET,
-                        &[255, 0, 0, 255],
-                    );
+                    pass.set_immediates(COLOR_CONST_OFFSET, &[255, 0, 0, 255]);
                     transform_draw(pass, view_proj * transform, 2);
 
                     // Draw angular velocity
@@ -557,24 +524,16 @@ impl LobbyRenderer {
                         Quat::from_rotation_arc(-Vec3::Z, motion.angular_velocity.normalize()),
                         motion.pose.position,
                     );
-                    pass.set_push_constants(
-                        ShaderStages::VERTEX_FRAGMENT,
-                        COLOR_CONST_OFFSET,
-                        &[0, 255, 0, 255],
-                    );
+                    pass.set_immediates(COLOR_CONST_OFFSET, &[0, 255, 0, 255]);
                     transform_draw(pass, view_proj * transform, 2);
                 }
             }
 
             // Render hands and body skeleton
             pass.set_pipeline(&self.line_pipeline);
-            for (maybe_motion, maybe_skeleton) in &hand_data {
-                if let Some(skeleton) = maybe_skeleton {
-                    pass.set_push_constants(
-                        ShaderStages::VERTEX_FRAGMENT,
-                        COLOR_CONST_OFFSET,
-                        &[255, 255, 255, 255],
-                    );
+            for data in &hand_data {
+                if let Some(skeleton) = data.skeleton_joints {
+                    pass.set_immediates(COLOR_CONST_OFFSET, &[255, 255, 255, 255]);
 
                     for (joint1_idx, joint2_idx) in HAND_SKELETON_BONES {
                         let j1_pose = skeleton[joint1_idx];
@@ -589,27 +548,57 @@ impl LobbyRenderer {
                     }
                 }
 
-                if let Some(motion) = maybe_motion {
-                    draw_crosshair(&mut pass, motion, view_proj, show_velocities);
+                if let Some(motion) = data.grip_motion {
+                    draw_crosshair(
+                        &mut pass,
+                        &motion,
+                        view_proj,
+                        show_velocities,
+                        &[255, 255, 255, 255],
+                    );
+                }
+
+                if let Some(motion) = data.detached_grip_motion {
+                    draw_crosshair(
+                        &mut pass,
+                        &motion,
+                        view_proj,
+                        show_velocities,
+                        &[50, 50, 50, 255],
+                    );
                 }
             }
 
-            if let Some(motions) = &additional_motions {
-                for motion in motions {
-                    draw_crosshair(&mut pass, motion, view_proj, show_velocities);
-                }
+            for motion in &additional_motions {
+                draw_crosshair(
+                    &mut pass,
+                    motion,
+                    view_proj,
+                    show_velocities,
+                    &[255, 255, 255, 255],
+                );
             }
 
-            let body_skeleton_bones = match body_tracking_type {
-                Some(BodyTrackingType::Meta) => Some(BODY_SKELETON_BONES_FB.as_slice()),
-                Some(BodyTrackingType::Pico) => Some(BODY_SKELETON_BONES_BD.as_slice()),
-                _ => None,
-            };
+            if let Some(skeleton) = &body_skeleton {
+                let (joints, relations) = match skeleton {
+                    BodySkeleton::Fb(skeleton) => {
+                        let mut joints = skeleton.upper_body.to_vec();
+                        if let Some(lower_body) = skeleton.lower_body {
+                            joints.extend(lower_body);
+                        }
 
-            if let (Some(skeleton), Some(skeleton_bones)) = (&body_skeleton, body_skeleton_bones) {
-                for (joint1_idx, joint2_idx) in skeleton_bones {
+                        let relations = BODY_JOINT_RELATIONS_FB.as_slice();
+
+                        (joints, relations)
+                    }
+                    BodySkeleton::Bd(joints) => {
+                        (joints.0.to_vec(), BODY_JOINT_RELATIONS_BD.as_slice())
+                    }
+                };
+
+                for (joint1_idx, joint2_idx) in relations {
                     if let (Some(Some(j1_pose)), Some(Some(j2_pose))) =
-                        (skeleton.get(*joint1_idx), skeleton.get(*joint2_idx))
+                        (joints.get(*joint1_idx), joints.get(*joint2_idx))
                     {
                         let transform = Mat4::from_scale_rotation_translation(
                             Vec3::ONE * Vec3::distance(j1_pose.position, j2_pose.position),

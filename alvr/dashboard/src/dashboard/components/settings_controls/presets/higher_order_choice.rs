@@ -1,25 +1,14 @@
-use std::collections::{HashMap, HashSet};
-
 use super::schema::{HigherOrderChoiceSchema, PresetModifierOperation};
-use crate::{
-    dashboard::components::{self, notice, NestingInfo, SettingControl, INDENTATION_STEP},
-    icons,
-};
-use alvr_gui_common::theme::{
-    self,
-    log_colors::{INFO_LIGHT, WARNING_LIGHT},
-};
+use crate::dashboard::components::{self, NestingInfo, SettingControl};
+use alvr_common::debug;
 use alvr_packets::{PathSegment, PathValuePair};
 use eframe::egui::Ui;
 use serde_json as json;
 use settings_schema::{SchemaEntry, SchemaNode};
+use std::collections::{HashMap, HashSet};
 
 pub struct Control {
     name: String,
-    help: Option<String>,
-    notice: Option<String>,
-    steamvr_restart_flag: bool,
-    real_time_flag: bool,
     modifiers: HashMap<String, Vec<PathValuePair>>,
     control: SettingControl,
     preset_json: json::Value,
@@ -27,18 +16,6 @@ pub struct Control {
 
 impl Control {
     pub fn new(schema: HigherOrderChoiceSchema) -> Self {
-        let name = components::get_display_name(&schema.name, &schema.strings);
-        let help = schema
-            .strings
-            .get("help")
-            .map(|text| crate::localization::schema_help(text));
-        let notice = schema
-            .strings
-            .get("notice")
-            .map(|text| crate::localization::ui_text(text));
-        let steamvr_restart_flag = schema.flags.contains("steamvr-restart");
-        let real_time_flag = schema.flags.contains("real-time");
-
         let modifiers = schema
             .options
             .iter()
@@ -50,7 +27,10 @@ impl Control {
                         .iter()
                         .map(|modifier| match &modifier.operation {
                             PresetModifierOperation::Assign(value) => PathValuePair {
-                                path: alvr_packets::parse_path(&modifier.target_path),
+                                path: alvr_common::show_err(alvr_packets::parse_path(
+                                    &modifier.target_path,
+                                ))
+                                .unwrap_or_default(),
                                 value: value.clone(),
                             },
                         })
@@ -58,27 +38,39 @@ impl Control {
                 )
             })
             .collect();
-        let control_schema = SchemaNode::Choice {
-            default: schema
-                .options
-                .iter()
-                .find(|option| option.display_name == schema.default_option_display_name)
-                .unwrap()
-                .display_name
-                .clone(),
-            variants: schema
-                .options
-                .into_iter()
-                .map(|option| SchemaEntry {
-                    name: option.display_name.clone(),
-                    strings: [("display_name".into(), option.display_name)]
+
+        let mut strings = schema.strings;
+        strings.insert("display_name".into(), schema.name.clone());
+
+        let control_schema = SchemaNode::Section {
+            entries: vec![SchemaEntry {
+                name: schema.name.clone(),
+                strings,
+                flags: schema.flags,
+                content: SchemaNode::Choice {
+                    default: schema
+                        .options
+                        .iter()
+                        .find(|option| option.display_name == schema.default_option_display_name)
+                        .unwrap()
+                        .display_name
+                        .clone(),
+                    variants: schema
+                        .options
                         .into_iter()
+                        .map(|option| SchemaEntry {
+                            name: option.display_name.clone(),
+                            strings: [("display_name".into(), option.display_name)]
+                                .into_iter()
+                                .collect(),
+                            flags: HashSet::new(),
+                            content: None,
+                        })
                         .collect(),
-                    flags: HashSet::new(),
-                    content: None,
-                })
-                .collect(),
-            gui: Some(schema.gui),
+                    gui: Some(schema.gui),
+                },
+            }],
+            gui_collapsible: false,
         };
 
         let control = SettingControl::new(
@@ -89,16 +81,10 @@ impl Control {
             control_schema,
         );
 
-        let preset_json = json::json!({
-            "variant": ""
-        });
+        let preset_json = json::json!({ {&schema.name}: { "variant": "" } });
 
         Self {
-            name,
-            help,
-            notice,
-            steamvr_restart_flag,
-            real_time_flag,
+            name: schema.name,
             modifiers,
             control,
             preset_json,
@@ -112,24 +98,23 @@ impl Control {
             for desc in descs {
                 let mut session_ref = session_setting_json;
 
-                // Note: the first path segment is always "settings_schema". Skip that.
-                for segment in &desc.path[1..] {
-                    session_ref = match segment {
-                        PathSegment::Name(name) => {
-                            if let Some(name) = session_ref.get(name) {
-                                name
-                            } else {
-                                continue 'outer;
-                            }
-                        }
-                        PathSegment::Index(index) => {
-                            if let Some(index) = session_ref.get(index) {
-                                index
-                            } else {
-                                continue 'outer;
-                            }
-                        }
+                // Note: the first path segment should be "settings_schema". Skip that.
+                let Some(segments) = desc.path.get(1..) else {
+                    continue 'outer;
+                };
+                for segment in segments {
+                    let next = match segment {
+                        PathSegment::Name(name) => session_ref.get(name),
+                        PathSegment::Index(index) => session_ref.get(index),
                     };
+                    let Some(next) = next else {
+                        debug!(
+                            "Preset modifier targets \"{}\", which is not in the current session",
+                            alvr_packets::path_to_string(&desc.path)
+                        );
+                        continue 'outer;
+                    };
+                    session_ref = next;
                 }
 
                 if !components::json_values_eq(session_ref, &desc.value) {
@@ -144,63 +129,11 @@ impl Control {
         }
 
         // Note: if no modifier matched, the control will unselect all options
-        self.preset_json["variant"] = json::Value::String(selected_option);
+        self.preset_json[&self.name]["variant"] = json::Value::String(selected_option);
     }
 
     pub fn ui(&mut self, ui: &mut Ui) -> Vec<PathValuePair> {
-        let mut response = None;
-
-        ui.horizontal(|ui| {
-            ui.add_space(INDENTATION_STEP);
-            ui.label(&self.name);
-
-            if let Some(string) = &self.help {
-                if ui
-                    .label(icons::symbol(icons::HELP, 17.0, INFO_LIGHT))
-                    .hovered()
-                {
-                    alvr_gui_common::tooltip(ui, &format!("{}_help_tooltip", self.name), string);
-                }
-            }
-            if self.steamvr_restart_flag
-                && ui
-                    .label(icons::symbol(icons::WARNING, 17.0, WARNING_LIGHT))
-                    .hovered()
-            {
-                alvr_gui_common::tooltip(
-                    ui,
-                    "steamvr_restart_tooltip",
-                    &format!("更改此设置将使 SteamVR 重启！\n{}", "请先保存游戏进度"),
-                );
-            }
-
-            if self.real_time_flag
-                && ui
-                    .label(icons::symbol(
-                        icons::RADIO_BUTTON_CHECKED,
-                        15.0,
-                        theme::palette(ui.ctx()).ok,
-                    ))
-                    .hovered()
-            {
-                alvr_gui_common::tooltip(ui, "real_time_tooltip", "此设置可在串流期间实时更改！");
-            }
-        });
-
-        if let Some(string) = &self.notice {
-            notice::notice(ui, string);
-
-            ui.end_row();
-
-            ui.label(" ");
-        }
-
-        response = self
-            .control
-            .ui(ui, &mut self.preset_json, true)
-            .or(response);
-
-        if let Some(desc) = response {
+        if let Some(desc) = self.control.ui(ui, &mut self.preset_json, false) {
             // todo: handle children requests
             self.modifiers[desc.value.as_str().unwrap()].clone()
         } else {

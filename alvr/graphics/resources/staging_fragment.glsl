@@ -1,8 +1,7 @@
 #version 300 es
 #extension GL_OES_EGL_image_external_essl3 : enable
 
-precision highp float;
-precision highp int;
+precision mediump float;
 
 uniform samplerExternalOES tex;
 

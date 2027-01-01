@@ -1,27 +1,28 @@
-use alvr_packets::ServerRequest;
+use crate::dashboard::ServerRequest;
 use eframe::egui::Ui;
 
 pub fn debug_tab_ui(ui: &mut Ui) -> Option<ServerRequest> {
     let mut request = None;
 
     ui.label(
-        "下方按钮提供的 ALVR 录制功能不适合录制游戏过程。\n如需录制游戏，请使用头显或桌面 VR 镜像等其他方式。",
+        "Recording from ALVR using the buttons below is not suitable for capturing gameplay.
+For that, use other means of recording, for example through headset or desktop VR output.",
     );
 
     ui.columns(4, |ui| {
-        if ui[0].button("捕获一帧").clicked() {
+        if ui[0].button("Capture frame").clicked() {
             request = Some(ServerRequest::CaptureFrame);
         }
 
-        if ui[1].button("插入 IDR 帧").clicked() {
+        if ui[1].button("Insert IDR").clicked() {
             request = Some(ServerRequest::InsertIdr);
         }
 
-        if ui[2].button("开始录制").clicked() {
+        if ui[2].button("Start recording").clicked() {
             request = Some(ServerRequest::StartRecording);
         }
 
-        if ui[3].button("停止录制").clicked() {
+        if ui[3].button("Stop recording").clicked() {
             request = Some(ServerRequest::StopRecording);
         }
     });

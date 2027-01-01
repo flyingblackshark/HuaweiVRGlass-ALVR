@@ -34,6 +34,10 @@ $values = @(
         value = 72.0
     },
     @{
+        path = New-AlvrPath @('session_settings', 'video', 'bitrate', 'mode', 'variant')
+        value = 'ConstantMbps'
+    },
+    @{
         path = New-AlvrPath @('session_settings', 'video', 'bitrate', 'mode', 'ConstantMbps')
         value = 14
     },
@@ -50,7 +54,27 @@ $values = @(
         value = 1.0
     },
     @{
-        path = New-AlvrPath @('session_settings', 'connection', 'stream_protocol', 'variant')
+        path = New-AlvrPath @('session_settings', 'connection', 'preferred_stream_transports', 'video', 'variant')
+        value = 'Tcp'
+    },
+    @{
+        path = New-AlvrPath @('session_settings', 'connection', 'preferred_stream_transports', 'game_audio', 'variant')
+        value = 'Tcp'
+    },
+    @{
+        path = New-AlvrPath @('session_settings', 'connection', 'preferred_stream_transports', 'microphone', 'variant')
+        value = 'Tcp'
+    },
+    @{
+        path = New-AlvrPath @('session_settings', 'connection', 'preferred_stream_transports', 'tracking', 'variant')
+        value = 'Tcp'
+    },
+    @{
+        path = New-AlvrPath @('session_settings', 'connection', 'preferred_stream_transports', 'haptics', 'variant')
+        value = 'Tcp'
+    },
+    @{
+        path = New-AlvrPath @('session_settings', 'connection', 'preferred_stream_transports', 'statistics', 'variant')
         value = 'Tcp'
     },
     @{
@@ -60,8 +84,8 @@ $values = @(
 )
 
 $headers = @{ 'X-ALVR' = 'true' }
-$requestBody = @{ SetValues = $values } | ConvertTo-Json -Depth 15 -Compress
-$requestUri = "$($DashboardUrl.TrimEnd('/'))/api/dashboard-request"
+$requestBody = ConvertTo-Json -InputObject $values -Depth 15 -Compress
+$requestUri = "$($DashboardUrl.TrimEnd('/'))/api/session/values"
 
 try {
     Invoke-WebRequest `

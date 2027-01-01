@@ -1,32 +1,32 @@
 #![allow(clippy::if_same_then_else)]
 
 use crate::{
-    logging_backend::{LogMirrorData, LOG_CHANNEL_SENDER},
+    ClientCapabilities, ClientCoreEvent, VideoFrameMetadata,
+    logging_backend::{LOG_CHANNEL_SENDER, LogMirrorData},
     sockets::AnnouncerSocket,
     statistics::StatisticsManager,
     storage::Config,
-    ClientCapabilities, ClientCoreEvent,
 };
-use alvr_audio::AudioDevice;
 use alvr_common::{
+    ALVR_VERSION, AnyhowToCon, ConResult, ConnectionError, ConnectionState, LifecycleState,
     dbg_connection, debug, error, info,
     parking_lot::{Condvar, Mutex, RwLock},
-    wait_rwlock, warn, AnyhowToCon, ConResult, ConnectionError, ConnectionState, LifecycleState,
-    Pose, RelaxedAtomic, ViewParams, ALVR_VERSION,
+    wait_rwlock, warn,
 };
 use alvr_packets::{
-    ClientConnectionResult, ClientControlPacket, ClientStatistics, Haptics, RealTimeConfig,
-    ServerControlPacket, StreamConfigPacket, Tracking, VideoPacketHeader,
-    VideoStreamingCapabilities, AUDIO, HAPTICS, STATISTICS, TRACKING, VIDEO,
+    AUDIO, CONTROL, ClientConnectionResult, ClientControlPacket, ClientStatistics,
+    ConnectionAcceptedInfo, HAPTICS, Haptics, STATISTICS, ServerControlPacket, StreamConfigPacket,
+    TRACKING, TrackingData, VIDEO, VideoPacketHeader, VideoStreamingCapabilities,
+    VideoStreamingCapabilitiesExt,
 };
-use alvr_session::{settings_schema::Switch, SocketProtocol};
+use alvr_session::{SocketTransport, settings_schema::Switch};
 use alvr_sockets::{
-    ControlSocketSender, PeerType, ProtoControlSocket, StreamSender, StreamSocketBuilder,
-    KEEPALIVE_INTERVAL, KEEPALIVE_TIMEOUT,
+    HandshakeConnection, KEEPALIVE_INTERVAL, KEEPALIVE_TIMEOUT, PeerType, ServerConnectionResult,
+    SocketConnection, SocketConnectionConfig, StreamSender,
 };
 use std::{
     collections::VecDeque,
-    sync::{mpsc, Arc},
+    sync::{Arc, mpsc},
     thread,
     time::{Duration, Instant},
 };
@@ -37,31 +37,23 @@ use crate::audio;
 use alvr_audio as audio;
 
 const INITIAL_MESSAGE: &str = concat!(
-    "正在搜索电脑串流端…\n",
-    "请在电脑上打开 ALVR，然后在设备列表中\n",
-    "点击“信任”",
+    "Searching for streamer...\n",
+    "Open ALVR on your PC then click \"Trust\"\n",
+    "next to the device entry",
 );
-const NETWORK_UNREACHABLE_MESSAGE: &str = "无法连接到电脑串流端。\n网络错误。";
-const SUCCESS_CONNECT_MESSAGE: &str = "连接成功！\n请稍候…";
-const LOCAL_TRY_MESSAGE: &str = "正在尝试本机/USB 连接…";
-// const INCOMPATIBLE_VERSIONS_MESSAGE: &str = concat!(
-//     "Streamer and client have\n",
-//     "incompatible types.\n",
-//     "Please update either the app\n",
-//     "on the PC or on the headset",
-// );
-const STREAM_STARTING_MESSAGE: &str = "串流即将开始\n请稍候…";
-const SERVER_RESTART_MESSAGE: &str = "电脑串流端正在重启\n请稍候…";
-const SERVER_DISCONNECTED_MESSAGE: &str = "电脑串流端已断开连接。";
-const CONNECTION_TIMEOUT_MESSAGE: &str = "连接超时。";
+const SUCCESS_CONNECT_MESSAGE: &str = "Successful connection!\nPlease wait...";
+const STREAM_STARTING_MESSAGE: &str = "The stream will begin soon\nPlease wait...";
+const SERVER_RESTART_MESSAGE: &str = "The streamer is restarting\nPlease wait...";
+const SERVER_DISCONNECTED_MESSAGE: &str = "The streamer has disconnected.";
+const CONNECTION_TIMEOUT_MESSAGE: &str = "Connection timeout.";
 
-const DISCOVERY_RETRY_PAUSE: Duration = Duration::from_millis(500);
-const RETRY_CONNECT_MIN_INTERVAL: Duration = Duration::from_secs(1);
+const SOCKET_INIT_RETRY_INTERVAL: Duration = Duration::from_millis(500);
 const CONNECTION_RETRY_INTERVAL: Duration = Duration::from_secs(1);
 const HANDSHAKE_ACTION_TIMEOUT: Duration = Duration::from_secs(2);
 const STREAMING_RECV_TIMEOUT: Duration = Duration::from_millis(500);
 
 const MAX_UNREAD_PACKETS: usize = 10; // Applies per stream
+const VIDEO_FRAME_METADATA_HISTORY_SIZE: usize = 128;
 
 pub type DecoderCallback = dyn FnMut(Duration, &[u8]) -> bool + Send;
 
@@ -69,22 +61,18 @@ pub type DecoderCallback = dyn FnMut(Duration, &[u8]) -> bool + Send;
 pub struct ConnectionContext {
     pub state: RwLock<ConnectionState>,
     pub disconnected_notif: Condvar,
-    pub control_sender: Mutex<Option<ControlSocketSender<ClientControlPacket>>>,
-    pub tracking_sender: Mutex<Option<StreamSender<Tracking>>>,
+    pub control_sender: Mutex<Option<StreamSender<ClientControlPacket>>>,
+    pub tracking_sender: Mutex<Option<StreamSender<TrackingData>>>,
     pub statistics_sender: Mutex<Option<StreamSender<ClientStatistics>>>,
     pub statistics_manager: Mutex<Option<StatisticsManager>>,
     pub decoder_callback: Mutex<Option<Box<DecoderCallback>>>,
-    pub head_pose_queue: RwLock<VecDeque<(Duration, Pose)>>,
-    pub last_good_head_pose: RwLock<Pose>,
-    pub view_params: RwLock<[ViewParams; 2]>,
-    pub uses_multimodal_protocol: RelaxedAtomic,
-    pub velocities_multiplier: RwLock<f32>,
+    pub video_frame_metadata_queue: Mutex<VecDeque<(Duration, VideoFrameMetadata)>>,
     pub max_prediction: RwLock<Duration>,
 }
 
 fn set_hud_message(event_queue: &Mutex<VecDeque<ClientCoreEvent>>, message: &str) {
     let message = format!(
-        "ALVR 华为专版 v{}\n主机名：{}\nIP 地址：{}\n\n{message}",
+        "ALVR v{}\nhostname: {}\nIP: {}\n\n{message}",
         *ALVR_VERSION,
         Config::load().hostname,
         alvr_system_info::local_ip(),
@@ -117,7 +105,7 @@ pub fn connection_lifecycle_loop(
                 Arc::clone(&lifecycle_state),
                 Arc::clone(&event_queue),
             ) {
-                let message = format!("连接错误：\n{e}\n请在电脑端查看详细日志");
+                let message = format!("Connection error:\n{e}\nCheck the PC for more details");
                 set_hud_message(&event_queue, &message);
                 error!("Connection error: {e}");
             }
@@ -142,7 +130,7 @@ fn connection_pipeline(
 ) -> ConResult {
     dbg_connection!("connection_pipeline: Begin");
 
-    let (mut proto_control_socket, server_ip) = {
+    let (mut handshake_connection, server_ip) = {
         let config = Config::load();
         let announcer_socket = AnnouncerSocket::new(&config.hostname).to_con()?;
         let listener_socket =
@@ -153,31 +141,14 @@ fn connection_pipeline(
                 return Ok(());
             }
 
-            let mut is_broadcast_ok = false;
-            if let Err(e) = announcer_socket.announce_broadcast() {
-                debug!("Couldn't announce to localhost, retrying on local... {e:}");
+            announcer_socket.announce().ok();
 
-                set_hud_message(&event_queue, LOCAL_TRY_MESSAGE);
-            } else {
-                is_broadcast_ok = true;
-            }
-
-            if let Ok(pair) = ProtoControlSocket::connect_to(
-                DISCOVERY_RETRY_PAUSE,
+            if let Ok(pair) = HandshakeConnection::connect_to(
+                SOCKET_INIT_RETRY_INTERVAL,
                 PeerType::Server(&listener_socket),
             ) {
                 set_hud_message(&event_queue, SUCCESS_CONNECT_MESSAGE);
                 break pair;
-            }
-
-            if !is_broadcast_ok {
-                warn!("Couldn't announce to network or connect to localhost.");
-                set_hud_message(&event_queue, NETWORK_UNREACHABLE_MESSAGE);
-
-                thread::sleep(RETRY_CONNECT_MIN_INTERVAL);
-
-                set_hud_message(&event_queue, INITIAL_MESSAGE);
-                return Ok(());
             }
         }
     };
@@ -187,167 +158,106 @@ fn connection_pipeline(
 
     *connection_state_lock = ConnectionState::Connecting;
 
-    let microphone_sample_rate = AudioDevice::new_input(None)
-        .to_con()?
-        .input_sample_rate()
-        .to_con()?;
+    // TODO: Don't fetch cpal sample rate, get directly from AAudio
+    let microphone_sample_rate =
+        alvr_audio::input_sample_rate(&alvr_audio::new_input(None).to_con()?).to_con()?;
 
     dbg_connection!("connection_pipeline: Send stream capabilities");
-    proto_control_socket
-        .send(&ClientConnectionResult::ConnectionAccepted {
-            client_protocol_id: alvr_common::protocol_id_u64(),
-            display_name: alvr_system_info::platform().to_string(),
-            server_ip,
-            streaming_capabilities: Some(
-                alvr_packets::encode_video_streaming_capabilities(&VideoStreamingCapabilities {
-                    default_view_resolution: capabilities.default_view_resolution,
-                    supported_refresh_rates: capabilities.refresh_rates,
-                    microphone_sample_rate,
-                    supports_foveated_encoding: capabilities.foveated_encoding,
-                    encoder_high_profile: capabilities.encoder_high_profile,
-                    encoder_10_bits: capabilities.encoder_10_bits,
-                    encoder_av1: capabilities.encoder_av1,
-                    multimodal_protocol: true,
-                    prefer_10bit: capabilities.prefer_10bit,
-                    prefer_full_range: capabilities.prefer_full_range,
-                    preferred_encoding_gamma: capabilities.preferred_encoding_gamma,
-                    prefer_hdr: capabilities.prefer_hdr,
-                })
-                .to_con()?,
-            ),
-        })
+    handshake_connection
+        .send(&ClientConnectionResult::ConnectionAccepted(Box::new(
+            ConnectionAcceptedInfo {
+                client_protocol_id: alvr_common::protocol_id_u64(),
+                platform_string: capabilities.platform.to_string(),
+                server_ip,
+                streaming_capabilities: Some(
+                    VideoStreamingCapabilities {
+                        default_view_resolution: capabilities.default_view_resolution,
+                        max_view_resolution: capabilities.max_view_resolution,
+                        refresh_rates: capabilities.refresh_rates,
+                        microphone_sample_rate,
+                        foveated_encoding: capabilities.foveated_encoding,
+                        encoder_high_profile: capabilities.encoder_high_profile,
+                        encoder_10_bits: capabilities.encoder_10_bits,
+                        encoder_av1: capabilities.encoder_av1,
+                        prefer_10bit: capabilities.prefer_10bit,
+                        preferred_encoding_gamma: capabilities.preferred_encoding_gamma,
+                        prefer_hdr: capabilities.prefer_hdr,
+                        ext_str: String::new(),
+                    }
+                    .with_ext(VideoStreamingCapabilitiesExt {}),
+                ),
+            },
+        )))
         .to_con()?;
     let config_packet =
-        proto_control_socket.recv::<StreamConfigPacket>(HANDSHAKE_ACTION_TIMEOUT)?;
+        handshake_connection.recv::<StreamConfigPacket>(HANDSHAKE_ACTION_TIMEOUT)?;
     dbg_connection!("connection_pipeline: stream config received");
 
-    let stream_config = alvr_packets::decode_stream_config(&config_packet).to_con()?;
+    let stream_config = config_packet.to_stream_config().to_con()?;
 
-    ctx.uses_multimodal_protocol
-        .set(stream_config.negotiated_config.use_multimodal_protocol);
+    let settings = stream_config.settings.clone();
+    let negotiated_config = stream_config.negotiated_config.clone();
 
-    let streaming_start_event = ClientCoreEvent::StreamingStarted(Box::new(stream_config.clone()));
-
-    let settings = stream_config.settings;
-    let negotiated_config = stream_config.negotiated_config;
-
-    *ctx.velocities_multiplier.write() = settings.extra.velocities_multiplier;
     *ctx.max_prediction.write() = Duration::from_millis(settings.headset.max_prediction_ms);
 
     *ctx.statistics_manager.lock() = Some(StatisticsManager::new(
         settings.connection.statistics_history_size,
-        Duration::from_secs_f32(1.0 / negotiated_config.refresh_rate_hint),
-        if let Switch::Enabled(config) = settings.headset.controllers {
-            config.steamvr_pipeline_frames
-        } else {
-            0.0
-        },
     ));
 
-    let (mut control_sender, mut control_receiver) = proto_control_socket
-        .split(STREAMING_RECV_TIMEOUT)
-        .to_con()?;
-
-    match control_receiver.recv(HANDSHAKE_ACTION_TIMEOUT) {
-        Ok(ServerControlPacket::StartStream) => {
-            info!("Stream starting");
-            set_hud_message(&event_queue, STREAM_STARTING_MESSAGE);
-        }
-        Ok(ServerControlPacket::Restarting) => {
+    dbg_connection!("connection_pipeline: Finishing handshake");
+    let mut socket = match SocketConnection::from_server_connection(
+        handshake_connection,
+        SocketConnectionConfig {
+            timeout: HANDSHAKE_ACTION_TIMEOUT,
+            buffer_config: settings.connection.client_buffer_config,
+            max_packet_size: settings.connection.packet_size as _,
+            dscp: settings.connection.dscp,
+        },
+    ) {
+        Ok(ServerConnectionResult::Connected(socket)) => socket,
+        Ok(ServerConnectionResult::Restarting) => {
             info!("Server restarting");
             set_hud_message(&event_queue, SERVER_RESTART_MESSAGE);
             return Ok(());
         }
         Err(e) => {
-            info!("Server disconnected. Cause: {e}");
+            info!("Disconnected from server. Cause: {e}");
             set_hud_message(&event_queue, SERVER_DISCONNECTED_MESSAGE);
             return Ok(());
         }
-        _ => {
-            info!("Unexpected packet");
-            set_hud_message(&event_queue, "收到无法识别的数据包。");
-            return Ok(());
-        }
-    }
-
-    let stream_protocol = if negotiated_config.wired {
-        SocketProtocol::Tcp
-    } else {
-        settings.connection.stream_protocol
     };
 
-    dbg_connection!("connection_pipeline: create StreamSocket");
-    let stream_socket_builder = StreamSocketBuilder::listen_for_server(
-        Duration::from_secs(1),
-        settings.connection.stream_port,
-        stream_protocol,
-        settings.connection.dscp,
-        settings.connection.client_send_buffer_bytes,
-        settings.connection.client_recv_buffer_bytes,
-    )
-    .to_con()?;
-
-    dbg_connection!("connection_pipeline: Send StreamReady");
-    if let Err(e) = control_sender.send(&ClientControlPacket::StreamReady) {
-        info!("Server disconnected. Cause: {e:?}");
-        set_hud_message(&event_queue, SERVER_DISCONNECTED_MESSAGE);
-        return Ok(());
-    }
-
-    dbg_connection!("connection_pipeline: accept connection");
-    let mut stream_socket = stream_socket_builder.accept_from_server(
-        server_ip,
-        settings.connection.stream_port,
-        settings.connection.packet_size as _,
-        HANDSHAKE_ACTION_TIMEOUT,
-    )?;
-
+    info!("Stream starting");
+    set_hud_message(&event_queue, STREAM_STARTING_MESSAGE);
     info!("Connected to server");
 
-    let mut video_receiver =
-        stream_socket.subscribe_to_stream::<VideoPacketHeader>(VIDEO, MAX_UNREAD_PACKETS);
-    let mut game_audio_receiver = stream_socket.subscribe_to_stream(AUDIO, MAX_UNREAD_PACKETS);
-    let tracking_sender = stream_socket.request_stream(TRACKING);
-    let mut haptics_receiver =
-        stream_socket.subscribe_to_stream::<Haptics>(HAPTICS, MAX_UNREAD_PACKETS);
-    let statistics_sender = stream_socket.request_stream(STATISTICS);
+    let preferred_transports = settings.connection.preferred_stream_transports;
+
+    let (log_channel_sender, log_channel_receiver) = mpsc::channel();
+
+    // ---------- VIDEO STREAM ----------
 
     let video_receive_thread = thread::spawn({
         let ctx = Arc::clone(&ctx);
+
+        ctx.video_frame_metadata_queue.lock().clear();
+
+        let mut video_receiver = socket.subscribe_to_stream::<VideoPacketHeader>(
+            VIDEO,
+            preferred_transports.video,
+            MAX_UNREAD_PACKETS,
+        );
         move || {
             let mut stream_corrupted = true;
-            let mut logged_video_packet_count = 0_u8;
-            let mut logged_video_parse_error = false;
             while is_streaming(&ctx) {
                 let data = match video_receiver.recv(STREAMING_RECV_TIMEOUT) {
                     Ok(data) => data,
                     Err(ConnectionError::TryAgain(_)) => continue,
-                    Err(ConnectionError::Other(e)) => {
-                        error!("Video receiver stopped: {e}");
-                        return;
-                    }
+                    Err(ConnectionError::Other(_)) => return,
                 };
-                let (header, nal) = match data.get() {
-                    Ok(packet) => packet,
-                    Err(e) => {
-                        if !logged_video_parse_error {
-                            error!("[HVR-DIAG] Failed to parse a reconstructed video packet: {e}");
-                            logged_video_parse_error = true;
-                        }
-                        continue;
-                    }
+                let Ok((header, nal)) = data.get() else {
+                    return;
                 };
-
-                if logged_video_packet_count < 12 {
-                    warn!(
-                        "[HVR-DIAG] Video packet #{}: bytes={}, idr={}, packet_loss={}",
-                        logged_video_packet_count + 1,
-                        nal.len(),
-                        header.is_idr,
-                        data.had_packet_loss()
-                    );
-                    logged_video_packet_count += 1;
-                }
 
                 if let Some(stats) = &mut *ctx.statistics_manager.lock() {
                     stats.report_video_packet_received(header.timestamp);
@@ -358,12 +268,28 @@ fn connection_pipeline(
                 } else if data.had_packet_loss() {
                     stream_corrupted = true;
                     if let Some(sender) = &mut *ctx.control_sender.lock() {
-                        sender.send(&ClientControlPacket::RequestIdr).ok();
+                        sender.send_header(&ClientControlPacket::RequestIdr).ok();
                     }
                     warn!("Network dropped video packet");
                 }
 
                 if !stream_corrupted || !settings.connection.avoid_video_glitching {
+                    // Metadata must be available before the decoder can return this frame.
+                    {
+                        let queue_mut = &mut *ctx.video_frame_metadata_queue.lock();
+                        queue_mut.push_back((
+                            header.timestamp,
+                            VideoFrameMetadata {
+                                view_params: header.global_view_params,
+                                foveation_center_shifts: header.foveation_center_shifts,
+                            },
+                        ));
+
+                        while queue_mut.len() > VIDEO_FRAME_METADATA_HISTORY_SIZE {
+                            queue_mut.pop_front();
+                        }
+                    }
+
                     let submitted = ctx
                         .decoder_callback
                         .lock()
@@ -373,13 +299,13 @@ fn connection_pipeline(
                     if !submitted {
                         stream_corrupted = true;
                         if let Some(sender) = &mut *ctx.control_sender.lock() {
-                            sender.send(&ClientControlPacket::RequestIdr).ok();
+                            sender.send_header(&ClientControlPacket::RequestIdr).ok();
                         }
                         warn!("Dropped video packet. Reason: Decoder saturation")
                     }
                 } else {
                     if let Some(sender) = &mut *ctx.control_sender.lock() {
-                        sender.send(&ClientControlPacket::RequestIdr).ok();
+                        sender.send_header(&ClientControlPacket::RequestIdr).ok();
                     }
                     warn!("Dropped video packet. Reason: Waiting for IDR frame")
                 }
@@ -387,8 +313,13 @@ fn connection_pipeline(
         }
     });
 
+    // ---------- GAME AUDIO STREAM ----------
+
     let game_audio_thread = if let Switch::Enabled(config) = settings.audio.game_audio {
-        let device = AudioDevice::new_output(None).to_con()?;
+        let device = alvr_audio::new_output(None).to_con()?;
+
+        let mut game_audio_receiver =
+            socket.subscribe_to_stream(AUDIO, preferred_transports.game_audio, MAX_UNREAD_PACKETS);
         thread::spawn({
             let ctx = Arc::clone(&ctx);
             move || {
@@ -408,11 +339,12 @@ fn connection_pipeline(
         thread::spawn(|| ())
     };
 
+    // ---------- MICROPHONE STREAM ----------
+
     let microphone_thread = if matches!(settings.audio.microphone, Switch::Enabled(_)) {
-        let device = AudioDevice::new_input(None).to_con()?;
+        let device = alvr_audio::new_input(None).to_con()?;
 
-        let microphone_sender = stream_socket.request_stream(AUDIO);
-
+        let microphone_sender = socket.request_stream(AUDIO, preferred_transports.microphone);
         thread::spawn({
             let ctx = Arc::clone(&ctx);
             move || {
@@ -439,9 +371,22 @@ fn connection_pipeline(
         thread::spawn(|| ())
     };
 
+    // ---------- TRACKING STREAM ----------
+
+    let tracking_sender = socket.request_stream(TRACKING, preferred_transports.tracking);
+    *ctx.tracking_sender.lock() = Some(tracking_sender);
+
+    // ---------- HAPTICS STREAM ----------
+
     let haptics_receive_thread = thread::spawn({
         let ctx = Arc::clone(&ctx);
         let event_queue = Arc::clone(&event_queue);
+
+        let mut haptics_receiver = socket.subscribe_to_stream::<Haptics>(
+            HAPTICS,
+            preferred_transports.haptics,
+            MAX_UNREAD_PACKETS,
+        );
         move || {
             while is_streaming(&ctx) {
                 let data = match haptics_receiver.recv(STREAMING_RECV_TIMEOUT) {
@@ -463,12 +408,20 @@ fn connection_pipeline(
         }
     });
 
-    let (log_channel_sender, log_channel_receiver) = mpsc::channel();
+    // ---------- STATISTICS STREAM ----------
+
+    let statistics_sender = socket.request_stream(STATISTICS, preferred_transports.statistics);
+    *ctx.statistics_sender.lock() = Some(statistics_sender);
+
+    // ---------- CONTROL SEND STREAM ----------
 
     let control_send_thread = thread::spawn({
         let ctx = Arc::clone(&ctx);
         let event_queue = Arc::clone(&event_queue);
         let disconnect_notif = Arc::clone(&disconnect_notif);
+
+        let control_sender = socket.request_stream(CONTROL, SocketTransport::Tcp);
+        *ctx.control_sender.lock() = Some(control_sender);
         move || {
             let mut keepalive_deadline = Instant::now();
 
@@ -476,24 +429,22 @@ fn connection_pipeline(
             let mut battery_deadline = Instant::now();
 
             while is_streaming(&ctx) && *lifecycle_state.read() == LifecycleState::Resumed {
-                if let (Ok(packet), Some(sender)) = (
-                    log_channel_receiver.recv_timeout(STREAMING_RECV_TIMEOUT),
-                    &mut *ctx.control_sender.lock(),
-                ) {
-                    if let Err(e) = sender.send(&packet) {
-                        info!("Server disconnected. Cause: {e:?}");
-                        set_hud_message(&event_queue, SERVER_DISCONNECTED_MESSAGE);
+                if let Ok(packet) = log_channel_receiver.recv_timeout(STREAMING_RECV_TIMEOUT)
+                    && let Some(sender) = &mut *ctx.control_sender.lock()
+                    && let Err(e) = sender.send_header(&packet)
+                {
+                    info!("Disconnected from server. Cause: {e:?}");
+                    set_hud_message(&event_queue, SERVER_DISCONNECTED_MESSAGE);
 
-                        break;
-                    }
+                    break;
                 }
 
-                if Instant::now() > keepalive_deadline {
-                    if let Some(sender) = &mut *ctx.control_sender.lock() {
-                        sender.send(&ClientControlPacket::KeepAlive).ok();
+                if Instant::now() > keepalive_deadline
+                    && let Some(sender) = &mut *ctx.control_sender.lock()
+                {
+                    sender.send_header(&ClientControlPacket::KeepAlive).ok();
 
-                        keepalive_deadline = Instant::now() + KEEPALIVE_INTERVAL;
-                    }
+                    keepalive_deadline = Instant::now() + KEEPALIVE_INTERVAL;
                 }
 
                 #[cfg(target_os = "android")]
@@ -501,7 +452,7 @@ fn connection_pipeline(
                     let (gauge_value, is_plugged) = alvr_system_info::get_battery_status();
                     if let Some(sender) = &mut *ctx.control_sender.lock() {
                         sender
-                            .send(&ClientControlPacket::Battery(crate::BatteryInfo {
+                            .send_header(&ClientControlPacket::Battery(crate::BatteryInfo {
                                 device_id: *alvr_common::HEAD_ID,
                                 gauge_value,
                                 is_plugged,
@@ -517,6 +468,10 @@ fn connection_pipeline(
         }
     });
 
+    // ---------- CONTROL RECEIVE STREAM ----------
+
+    let mut control_receiver =
+        socket.subscribe_to_stream(CONTROL, SocketTransport::Tcp, MAX_UNREAD_PACKETS);
     let control_receive_thread = thread::spawn({
         let ctx = Arc::clone(&ctx);
         let event_queue = Arc::clone(&event_queue);
@@ -524,7 +479,7 @@ fn connection_pipeline(
         move || {
             let mut disconnection_deadline = Instant::now() + KEEPALIVE_TIMEOUT;
             while is_streaming(&ctx) {
-                let maybe_packet = control_receiver.recv(STREAMING_RECV_TIMEOUT);
+                let maybe_packet = control_receiver.recv_header(STREAMING_RECV_TIMEOUT);
 
                 match maybe_packet {
                     Ok(ServerControlPacket::DecoderConfig(config)) => {
@@ -540,16 +495,18 @@ fn connection_pipeline(
                         set_hud_message(&event_queue, SERVER_RESTART_MESSAGE);
                         disconnect_notif.notify_one();
                     }
-                    Ok(ServerControlPacket::ReservedBuffer(buffer)) => {
-                        // NB: it's normal for deserialization to fail if server has different
-                        // version
-                        if let Ok(config) = RealTimeConfig::decode(&buffer) {
-                            event_queue
-                                .lock()
-                                .push_back(ClientCoreEvent::RealTimeConfig(config));
-                        }
+                    Ok(ServerControlPacket::RealTimeConfig(config)) => {
+                        event_queue
+                            .lock()
+                            .push_back(ClientCoreEvent::RealTimeConfig(config));
                     }
-                    Ok(_) => (),
+                    Ok(ServerControlPacket::StartStream) => {
+                        error!("Unexpected StartStream paceket");
+                    }
+                    Ok(ServerControlPacket::KeepAlive) => (),
+                    Ok(
+                        ServerControlPacket::Reserved(_) | ServerControlPacket::ReservedBuffer(_),
+                    ) => {}
                     Err(ConnectionError::TryAgain(_)) => {
                         if Instant::now() > disconnection_deadline {
                             info!("{CONNECTION_TIMEOUT_MESSAGE}");
@@ -571,28 +528,43 @@ fn connection_pipeline(
         }
     });
 
-    let stream_receive_thread = thread::spawn({
+    // ---------- SOCKET POLLERS ----------
+
+    let (mut tcp_poller, maybe_udp_poller) = socket.into_pollers();
+    let tcp_receive_thread = thread::spawn({
         let ctx = Arc::clone(&ctx);
         let event_queue = Arc::clone(&event_queue);
         let disconnect_notif = Arc::clone(&disconnect_notif);
         move || {
             while is_streaming(&ctx) {
-                match stream_socket.recv() {
+                match tcp_poller.poll() {
                     Ok(()) => (),
                     Err(ConnectionError::TryAgain(_)) => continue,
                     Err(e) => {
-                        info!("Client disconnected. Cause: {e}");
+                        info!("Disconnected from server. Cause: {e}");
                         set_hud_message(&event_queue, SERVER_DISCONNECTED_MESSAGE);
                         disconnect_notif.notify_one();
+
+                        return;
                     }
                 }
             }
         }
     });
+    let maybe_udp_receive_thread = maybe_udp_poller.map(|mut udp_poller| {
+        thread::spawn({
+            let ctx = Arc::clone(&ctx);
+            move || {
+                while is_streaming(&ctx) {
+                    match udp_poller.poll() {
+                        Ok(()) | Err(ConnectionError::TryAgain(_)) => (),
+                        Err(e) => warn!("UDP receive error: {e}"),
+                    }
+                }
+            }
+        })
+    });
 
-    *ctx.control_sender.lock() = Some(control_sender);
-    *ctx.tracking_sender.lock() = Some(tracking_sender);
-    *ctx.statistics_sender.lock() = Some(statistics_sender);
     if let Switch::Enabled(filter_level) = settings.extra.logging.client_log_report_level {
         *LOG_CHANNEL_SENDER.lock() = Some(LogMirrorData {
             sender: log_channel_sender,
@@ -600,7 +572,10 @@ fn connection_pipeline(
             debug_groups_config: settings.extra.logging.debug_groups,
         });
     }
-    event_queue.lock().push_back(streaming_start_event);
+
+    event_queue
+        .lock()
+        .push_back(ClientCoreEvent::StreamingStarted(Box::new(stream_config)));
 
     *connection_state_lock = ConnectionState::Streaming;
 
@@ -631,7 +606,10 @@ fn connection_pipeline(
     haptics_receive_thread.join().ok();
     control_send_thread.join().ok();
     control_receive_thread.join().ok();
-    stream_receive_thread.join().ok();
+    tcp_receive_thread.join().ok();
+    if let Some(thread) = maybe_udp_receive_thread {
+        thread.join().ok();
+    }
 
     dbg_connection!("connection_pipeline: End");
 

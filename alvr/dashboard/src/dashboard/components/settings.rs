@@ -1,12 +1,11 @@
 use super::{
-    appearance_theme_ui,
-    presets::{builtin_schema, PresetControl},
     NestingInfo, SettingControl,
+    presets::{PresetControl, builtin_schema},
 };
-use crate::dashboard::{DashboardTheme, ServerRequest};
-use alvr_gui_common::{theme, DisplayString};
+use crate::dashboard::ServerRequest;
+use alvr_gui_common::{DisplayString, theme};
 use alvr_session::{SessionSettings, Settings};
-use eframe::egui::{self, Align, Grid, Layout, RichText, ScrollArea, Ui};
+use eframe::egui::{Align, Frame, Grid, Layout, RichText, ScrollArea, Ui};
 #[cfg(target_arch = "wasm32")]
 use instant::Instant;
 use serde_json as json;
@@ -25,6 +24,7 @@ struct TopLevelEntry {
 
 pub struct SettingsTab {
     selected_top_tab_id: String,
+    device_preset: PresetControl,
     resolution_preset: PresetControl,
     framerate_preset: PresetControl,
     encoder_preset: PresetControl,
@@ -45,7 +45,8 @@ impl SettingsTab {
             path: vec!["session_settings".into()],
             indentation_level: 0,
         };
-        let schema = Settings::schema(alvr_session::session_settings_default());
+        let mut schema = Settings::schema(alvr_session::session_settings_default());
+        crate::localization::localize_schema_node(&mut schema);
 
         // Top level node must be a section
         let SchemaNode::Section { entries, .. } = schema else {
@@ -70,17 +71,40 @@ impl SettingsTab {
 
         Self {
             selected_top_tab_id: "presets".into(),
-            resolution_preset: PresetControl::new(builtin_schema::resolution_schema()),
-            framerate_preset: PresetControl::new(builtin_schema::framerate_schema()),
-            encoder_preset: PresetControl::new(builtin_schema::encoder_preset_schema()),
-            foveation_preset: PresetControl::new(builtin_schema::foveation_preset_schema()),
-            codec_preset: PresetControl::new(builtin_schema::codec_preset_schema()),
-            game_audio_preset: PresetControl::new(builtin_schema::game_audio_schema()),
-            microphone_preset: PresetControl::new(builtin_schema::microphone_schema()),
+            device_preset: PresetControl::new(crate::localization::localize_preset_schema(
+                crate::huawei_preset::device_preset_schema(),
+            )),
+            resolution_preset: PresetControl::new(crate::localization::localize_preset_schema(
+                builtin_schema::resolution_schema(),
+            )),
+            framerate_preset: PresetControl::new(crate::localization::localize_preset_schema(
+                builtin_schema::framerate_schema(),
+            )),
+            encoder_preset: PresetControl::new(crate::localization::localize_preset_schema(
+                builtin_schema::encoder_preset_schema(),
+            )),
+            foveation_preset: PresetControl::new(crate::localization::localize_preset_schema(
+                builtin_schema::foveation_preset_schema(),
+            )),
+            codec_preset: PresetControl::new(crate::localization::localize_preset_schema(
+                builtin_schema::codec_preset_schema(),
+            )),
+            game_audio_preset: PresetControl::new(crate::localization::localize_preset_schema(
+                builtin_schema::game_audio_schema(),
+            )),
+            microphone_preset: PresetControl::new(crate::localization::localize_preset_schema(
+                builtin_schema::microphone_schema(),
+            )),
             hand_tracking_interaction_preset: PresetControl::new(
-                builtin_schema::hand_tracking_interaction_schema(),
+                crate::localization::localize_preset_schema(
+                    builtin_schema::hand_tracking_interaction_schema(),
+                ),
             ),
-            eye_face_tracking_preset: PresetControl::new(builtin_schema::eye_face_tracking_schema()),
+            eye_face_tracking_preset: PresetControl::new(
+                crate::localization::localize_preset_schema(
+                    builtin_schema::eye_face_tracking_schema(),
+                ),
+            ),
             top_level_entries,
             session_settings_json: None,
             last_update_instant: Instant::now(),
@@ -90,6 +114,7 @@ impl SettingsTab {
     pub fn update_session(&mut self, session_settings: &SessionSettings) {
         let settings_json = json::to_value(session_settings).unwrap();
 
+        self.device_preset.update_session_settings(&settings_json);
         self.resolution_preset
             .update_session_settings(&settings_json);
         self.framerate_preset
@@ -110,7 +135,7 @@ impl SettingsTab {
         self.session_settings_json = Some(settings_json);
     }
 
-    pub fn ui(&mut self, ui: &mut Ui, dashboard_theme: &mut DashboardTheme) -> Vec<ServerRequest> {
+    pub fn ui(&mut self, ui: &mut Ui) -> Vec<ServerRequest> {
         let mut requests = vec![];
 
         let now = Instant::now();
@@ -124,20 +149,17 @@ impl SettingsTab {
 
         let mut path_value_pairs = vec![];
         ui.with_layout(Layout::left_to_right(Align::Min), |ui| {
-            theme::card_frame(ui.ctx())
-                .fill(theme::palette(ui.ctx()).inset_surface)
-                .inner_margin(egui::vec2(15.0, 12.0))
+            Frame::group(ui.style())
+                .fill(theme::DARKER_BG)
+                .inner_margin(theme::FRAME_PADDING)
                 .show(ui, |ui| {
                     ui.horizontal_wrapped(|ui| {
                         ui.selectable_value(
                             &mut self.selected_top_tab_id,
-                            "appearance".into(),
-                            RichText::new("外观").raised().size(15.0),
-                        );
-                        ui.selectable_value(
-                            &mut self.selected_top_tab_id,
                             "presets".into(),
-                            RichText::new("预设").raised().size(15.0),
+                            RichText::new(crate::localization::ui_text("Presets"))
+                                .raised()
+                                .size(15.0),
                         );
                         for entry in &mut self.top_level_entries {
                             ui.selectable_value(
@@ -150,14 +172,7 @@ impl SettingsTab {
                 })
         });
 
-        if self.selected_top_tab_id == "appearance" {
-            ScrollArea::new([false, true])
-                .id_salt("appearance_scroll")
-                .show(ui, |ui| {
-                    ui.add_space(8.0);
-                    appearance_theme_ui(ui, dashboard_theme);
-                });
-        } else if self.selected_top_tab_id == "presets" {
+        if self.selected_top_tab_id == "presets" {
             ScrollArea::new([false, true])
                 .id_salt("presets_scroll")
                 .show(ui, |ui| {
@@ -166,6 +181,9 @@ impl SettingsTab {
                         .num_columns(2)
                         .min_col_width(MIN_COLUMN_SIZE)
                         .show(ui, |ui| {
+                            path_value_pairs.extend(self.device_preset.ui(ui));
+                            ui.end_row();
+
                             path_value_pairs.extend(self.resolution_preset.ui(ui));
                             ui.end_row();
 
@@ -232,7 +250,7 @@ impl SettingsTab {
         }
 
         if !path_value_pairs.is_empty() {
-            requests.push(ServerRequest::SetValues(path_value_pairs));
+            requests.push(ServerRequest::SetSessionValues(path_value_pairs));
         }
 
         requests

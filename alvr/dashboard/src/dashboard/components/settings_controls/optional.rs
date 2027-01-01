@@ -1,4 +1,4 @@
-use super::{reset, NestingInfo, SettingControl};
+use super::{NestingInfo, SettingControl, reset};
 use alvr_packets::PathValuePair;
 use alvr_session::settings_schema::SchemaNode;
 use eframe::{
@@ -17,9 +17,9 @@ pub struct Control {
 impl Control {
     pub fn new(nesting_info: NestingInfo, default_set: bool, schema_content: SchemaNode) -> Self {
         let default_string = if default_set {
-            "设置".into()
+            "Set".into()
         } else {
-            "默认".into()
+            "Default".into()
         };
 
         let control = {
@@ -58,8 +58,8 @@ impl Control {
         }
 
         ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
-            if ui.selectable_value(set_mut, false, "默认").clicked()
-                || ui.selectable_value(set_mut, true, "设置").clicked()
+            if ui.selectable_value(set_mut, false, "Default").clicked()
+                || ui.selectable_value(set_mut, true, "Set").clicked()
             {
                 request = get_request(&self.nesting_info, *set_mut);
             }

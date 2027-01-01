@@ -1,12 +1,17 @@
-use alvr_common::once_cell::sync::Lazy;
+use crate::dashboard::components::presets::schema::PresetSchemaNode;
 use eframe::egui::{Context, FontData, FontDefinitions, FontFamily};
-use std::{collections::HashMap, sync::Arc};
+use settings_schema::{SchemaEntry, SchemaNode};
+use std::{
+    collections::HashMap,
+    sync::{Arc, LazyLock},
+};
 
-static SETTINGS_NAMES: Lazy<HashMap<String, String>> =
-    Lazy::new(|| serde_json::from_str(include_str!("../resources/zh_cn_settings.json")).unwrap());
+static SETTINGS_NAMES: LazyLock<HashMap<String, String>> = LazyLock::new(|| {
+    serde_json::from_str(include_str!("../resources/zh_cn_settings.json")).unwrap()
+});
 
-static SETTINGS_HELP: Lazy<HashMap<String, String>> =
-    Lazy::new(|| serde_json::from_str(include_str!("../resources/zh_cn_help.json")).unwrap());
+static SETTINGS_HELP: LazyLock<HashMap<String, String>> =
+    LazyLock::new(|| serde_json::from_str(include_str!("../resources/zh_cn_help.json")).unwrap());
 
 pub fn install_chinese_font(context: &Context) {
     let mut fonts = FontDefinitions::default();
@@ -15,16 +20,6 @@ pub fn install_chinese_font(context: &Context) {
         Arc::new(FontData::from_static(include_bytes!(
             "../resources/NotoSansCJKsc-Regular.otf"
         ))),
-    );
-    fonts.font_data.insert(
-        crate::icons::FAMILY_NAME.into(),
-        Arc::new(FontData::from_static(include_bytes!(
-            "../resources/MaterialSymbolsSharp-subset.ttf"
-        ))),
-    );
-    fonts.families.insert(
-        crate::icons::family(),
-        vec![crate::icons::FAMILY_NAME.into(), "noto_sans_cjk_sc".into()],
     );
 
     for family in [FontFamily::Proportional, FontFamily::Monospace] {
@@ -38,17 +33,16 @@ pub fn install_chinese_font(context: &Context) {
     context.set_fonts(fonts);
 }
 
-pub fn setting_name(
-    id: &str,
-    strings: &HashMap<String, String>,
-    fallback: impl FnOnce() -> String,
-) -> String {
-    if let Some(display_name) = strings.get("display_name") {
-        ui_text(display_name)
-    } else if let Some(display_name) = SETTINGS_NAMES.get(id) {
-        display_name.clone()
-    } else {
-        ui_text(&fallback())
+pub fn tab_label(label: &'static str) -> &'static str {
+    match label {
+        "🔌  Devices" => "🔌  设备",
+        "📈  Statistics" => "📈  统计",
+        "🔧  Settings" => "🔧  设置",
+        "💾  Installation" => "💾  安装",
+        "📝  Logs" => "📝  日志",
+        "🐞  Debug" => "🐞  调试",
+        "ℹ  About" => "ℹ  关于",
+        _ => label,
     }
 }
 
@@ -61,6 +55,9 @@ pub fn schema_help(text: &str) -> String {
 
 pub fn ui_text(text: &str) -> String {
     let translated = match text {
+        "Presets" => "预设",
+        "Device preset" => "设备预设",
+        "Huawei VR Glass" => "华为 VR Glass",
         "Disabled" => "禁用",
         "Enabled" => "启用",
         "Default" => "默认",
@@ -171,26 +168,11 @@ pub fn ui_text(text: &str) -> String {
         "Choosing too high resolution (commonly 'High (width: 5184)') may result in high latency or black screen." => {
             "分辨率过高（通常为“高（宽度：5184）”）可能导致高延迟或黑屏。"
         }
-        "AV1 is only supported on newer gpus (AMD RX 7xxx+ , NVIDIA RTX 30xx+, Intel ARC)!" => {
-            "AV1 仅受较新的显卡支持（AMD RX 7xxx+、NVIDIA RTX 30xx+、Intel ARC）！"
-        }
-        "Selecting a quality too high may result in stuttering or still image!" => {
-            "画质预设过高可能导致卡顿或画面静止！"
-        }
-        "Foveation affects pixelation on the edges of the screen and significantly reduces codec latency. \nIt is not recommended to fully disable it, as it may cause shutterring and high encode/decode latency!" => {
-            "注视点编码会影响画面边缘的像素感，并显著降低编解码延迟。\n不建议完全禁用，否则可能引起卡顿和较高的编解码延迟！"
-        }
-        "Disabled: hands cannot emulate buttons. Useful for using Joy-Cons or other non-native controllers.\nSteamVR Input 2.0: create separate SteamVR devices for hand tracking.\nALVR bindings: use ALVR hand tracking button bindings. Check the wiki for help.\n" => {
-            "禁用：双手不能模拟按键，适用于 Joy-Con 等非原生控制器。\nSteamVR Input 2.0：为手部追踪创建独立的 SteamVR 设备。\nALVR 按键映射：使用 ALVR 的手势按键映射。\n"
+        "Select Huawei VR Glass to apply the verified 1.0x scale, 72 Hz, H.264, 14 Mbps, TCP, 1-frame buffering, and disabled foveated encoding profile." => {
+            "选择华为 VR Glass 以应用已验证配置：1.0x 分辨率缩放、72 Hz、H.264、14 Mbps、TCP、1 帧缓冲并关闭注视点编码。"
         }
         "You can change the default audio device from the system taskbar tray (bottom right)" => {
             "可在系统任务栏右下角切换默认音频设备"
-        }
-        "Disabling foveated encoding may result in significantly higher encode/decode times and stuttering, or even crashing.\nIf you want to reduce the amount of pixelation on the edges, increase the center region width and height" => {
-            "禁用注视点编码可能显著增加编解码耗时，引起卡顿甚至崩溃。\n若要减轻画面边缘的像素感，请增大中心区域的宽度和高度。"
-        }
-        "To be able to use the microphone on Windows, you need to install Virtual Audio Cable" => {
-            "要在 Windows 上使用麦克风，需要安装 Virtual Audio Cable。"
         }
         _ => text,
     };
@@ -198,26 +180,127 @@ pub fn ui_text(text: &str) -> String {
     translated.to_owned()
 }
 
+fn localize_strings(id: &str, strings: &mut HashMap<String, String>) {
+    if let Some(display_name) = strings.get("display_name").cloned() {
+        strings.insert("display_name".into(), ui_text(&display_name));
+    } else if let Some(localized) = SETTINGS_NAMES.get(id) {
+        strings.insert("display_name".into(), localized.clone());
+    }
+
+    if let Some(help) = strings.get("help").cloned() {
+        strings.insert("help".into(), schema_help(&help));
+    }
+
+    if let Some(notice) = strings.get("notice").cloned() {
+        strings.insert("notice".into(), schema_help(&notice));
+    }
+}
+
+fn localize_entry<T>(entry: &mut SchemaEntry<T>, localize_content: impl FnOnce(&mut T)) {
+    localize_strings(&entry.name, &mut entry.strings);
+    localize_content(&mut entry.content);
+}
+
+/// Recursively localizes a `settings_schema::SchemaNode` tree in place using `zh_cn_settings.json`
+/// and `zh_cn_help.json`, avoiding inline localization edits across dashboard widget files.
+pub fn localize_schema_node(node: &mut SchemaNode) {
+    match node {
+        SchemaNode::Section { entries, .. } => {
+            for entry in entries {
+                localize_entry(entry, localize_schema_node);
+            }
+        }
+        SchemaNode::Choice { variants, .. } => {
+            for variant in variants {
+                localize_entry(variant, |content| {
+                    if let Some(inner) = content {
+                        localize_schema_node(inner);
+                    }
+                });
+            }
+        }
+        SchemaNode::Optional { content, .. } | SchemaNode::Switch { content, .. } => {
+            localize_schema_node(content);
+        }
+        SchemaNode::Vector {
+            default_element, ..
+        } => {
+            localize_schema_node(default_element);
+        }
+        SchemaNode::Dictionary { default_value, .. } => {
+            localize_schema_node(default_value);
+        }
+        SchemaNode::Array(elements) => {
+            for element in elements {
+                localize_schema_node(element);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Localizes a dashboard `PresetSchemaNode` while keeping option names and
+/// `default_option_display_name` synchronized.
+pub fn localize_preset_schema(mut schema: PresetSchemaNode) -> PresetSchemaNode {
+    if let PresetSchemaNode::HigherOrderChoice(ref mut choice) = schema {
+        choice.name = ui_text(&choice.name);
+        choice.default_option_display_name = ui_text(&choice.default_option_display_name);
+        for key in ["help", "notice"] {
+            if let Some(value) = choice.strings.get(key).map(String::to_owned) {
+                choice.strings.insert(key.into(), schema_help(&value));
+            }
+        }
+        for option in &mut choice.options {
+            option.display_name = ui_text(&option.display_name);
+            if let Some(content) = option.content.take() {
+                option.content = Some(localize_preset_schema(content));
+            }
+        }
+    }
+
+    schema
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::{
+        dashboard::components::presets::{PresetControl, builtin_schema},
+        huawei_preset,
+    };
+    use alvr_session::{Settings, session_settings_default};
 
     #[test]
     fn chinese_resources_are_complete_and_parseable() {
         assert_eq!(SETTINGS_NAMES.len(), 235);
         assert_eq!(SETTINGS_HELP.len(), 93);
         assert!(include_bytes!("../resources/NotoSansCJKsc-Regular.otf").len() > 1_000_000);
-        assert!(include_bytes!("../resources/MaterialSymbolsSharp-subset.ttf").len() > 40_000);
-        assert!(include_bytes!("../resources/ALVR-Icon.png").len() > 10_000);
     }
 
     #[test]
-    fn representative_ui_strings_are_translated() {
-        assert_eq!(ui_text("Disabled"), "禁用");
-        assert_eq!(ui_text("Headset speaker"), "头显扬声器");
-        assert_ne!(
-            schema_help("Force enable on smartphone clients"),
-            "Force enable on smartphone clients"
+    fn schema_localization_populates_chinese_display_names() {
+        let mut schema = Settings::schema(session_settings_default());
+        localize_schema_node(&mut schema);
+
+        let SchemaNode::Section { entries, .. } = schema else {
+            panic!("root settings schema must be a section");
+        };
+        let video_entry = entries.iter().find(|e| e.name == "video").unwrap();
+        assert_eq!(
+            video_entry.strings.get("display_name").map(String::as_str),
+            SETTINGS_NAMES.get("video").map(String::as_str)
         );
+    }
+
+    #[test]
+    fn localized_presets_construct_cleanly() {
+        let _device =
+            PresetControl::new(localize_preset_schema(huawei_preset::device_preset_schema()));
+        let _resolution =
+            PresetControl::new(localize_preset_schema(builtin_schema::resolution_schema()));
+        let _framerate =
+            PresetControl::new(localize_preset_schema(builtin_schema::framerate_schema()));
+        let _codec =
+            PresetControl::new(localize_preset_schema(builtin_schema::codec_preset_schema()));
     }
 }
