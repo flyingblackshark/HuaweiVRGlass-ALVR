@@ -95,9 +95,7 @@ pub fn emit_thermal_alert(
         .lock()
         .as_ref()
         .is_some_and(|data| alert.level >= data.filter_level);
-    if !already_mirrored
-        && let Some(sender) = &mut *control_sender.lock()
-    {
+    if !already_mirrored && let Some(sender) = &mut *control_sender.lock() {
         sender
             .send_header(&ClientControlPacket::Log {
                 level: alert.level,
