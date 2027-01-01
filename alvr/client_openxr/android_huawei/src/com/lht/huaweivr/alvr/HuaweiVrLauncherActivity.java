@@ -4,6 +4,7 @@ import android.Manifest;
 import android.app.Activity;
 import android.content.Context;
 import android.content.Intent;
+import android.content.SharedPreferences;
 import android.content.pm.PackageManager;
 import android.graphics.Color;
 import android.graphics.Typeface;
@@ -12,11 +13,13 @@ import android.hardware.display.DisplayManager;
 import android.net.wifi.WifiManager;
 import android.os.Build;
 import android.os.Bundle;
+import android.text.InputType;
 import android.view.Gravity;
 import android.view.View;
 import android.view.Window;
-import android.view.WindowManager;
+import android.view.inputmethod.EditorInfo;
 import android.widget.Button;
+import android.widget.EditText;
 import android.widget.LinearLayout;
 import android.widget.ScrollView;
 import android.widget.TextView;
@@ -29,9 +32,15 @@ public final class HuaweiVrLauncherActivity extends Activity {
     private static final int STORAGE_PERMISSION_REQUEST = 8477;
     private static final int COLOR_BACKGROUND = Color.rgb(7, 20, 30);
     private static final int COLOR_CARD = Color.rgb(17, 42, 56);
+    private static final int COLOR_INPUT_BG = Color.rgb(11, 29, 41);
+    private static final int COLOR_INPUT_STROKE = Color.rgb(52, 102, 120);
     private static final int COLOR_PRIMARY = Color.rgb(44, 178, 199);
+    private static final int COLOR_SECONDARY_BTN = Color.rgb(28, 62, 80);
     private static final int COLOR_TEXT = Color.rgb(241, 248, 250);
     private static final int COLOR_SECONDARY = Color.rgb(174, 202, 211);
+
+    private EditText serverIpInput;
+    private TextView serverIpStatusView;
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
@@ -98,7 +107,8 @@ public final class HuaweiVrLauncherActivity extends Activity {
         subtitleParams.topMargin = dp(12);
         content.addView(subtitle, subtitleParams);
 
-        content.addView(createStatusCard(), cardParams(dp(28)));
+        content.addView(createStatusCard(), cardParams(dp(24)));
+        content.addView(createServerIpCard(), cardParams(dp(16)));
 
         Button enterButton = new Button(this);
         enterButton.setAllCaps(false);
@@ -108,9 +118,13 @@ public final class HuaweiVrLauncherActivity extends Activity {
         enterButton.setTypeface(Typeface.DEFAULT, Typeface.BOLD);
         enterButton.setMinHeight(dp(54));
         enterButton.setBackground(roundedBackground(COLOR_PRIMARY, 16));
-        enterButton.setOnClickListener(view -> launchHuaweiPrompt());
+        enterButton.setOnClickListener(view -> {
+            if (commitServerIpInput(false)) {
+                launchHuaweiPrompt();
+            }
+        });
         LinearLayout.LayoutParams buttonParams = matchWrapParams();
-        buttonParams.topMargin = dp(24);
+        buttonParams.topMargin = dp(22);
         content.addView(enterButton, buttonParams);
 
         Button directButton = new Button(this);
@@ -119,7 +133,11 @@ public final class HuaweiVrLauncherActivity extends Activity {
         directButton.setTextSize(15);
         directButton.setTextColor(COLOR_SECONDARY);
         directButton.setBackgroundColor(Color.TRANSPARENT);
-        directButton.setOnClickListener(view -> launchVrActivity());
+        directButton.setOnClickListener(view -> {
+            if (commitServerIpInput(false)) {
+                launchVrActivity();
+            }
+        });
         LinearLayout.LayoutParams directParams = matchWrapParams();
         directParams.topMargin = dp(6);
         content.addView(directButton, directParams);
@@ -130,7 +148,7 @@ public final class HuaweiVrLauncherActivity extends Activity {
                 COLOR_SECONDARY);
         officialNote.setLineSpacing(0, 1.2f);
         LinearLayout.LayoutParams noteParams = matchWrapParams();
-        noteParams.topMargin = dp(18);
+        noteParams.topMargin = dp(16);
         content.addView(officialNote, noteParams);
 
         ScrollView scroll = new ScrollView(this);
@@ -160,6 +178,262 @@ public final class HuaweiVrLauncherActivity extends Activity {
         card.addView(step("2", "在电脑端信任这台手机并启动 SteamVR"), stepParams());
         card.addView(step("3", "连接 VR Glass，完成空间确认后进入应用"), stepParams());
         return card;
+    }
+
+    private View createServerIpCard() {
+        LinearLayout card = new LinearLayout(this);
+        card.setOrientation(LinearLayout.VERTICAL);
+        card.setPadding(dp(20), dp(18), dp(20), dp(18));
+        card.setBackground(roundedBackground(COLOR_CARD, 18));
+
+        TextView heading = text("指定电脑 IP 连接（可选）", 18, COLOR_TEXT);
+        heading.setTypeface(Typeface.DEFAULT, Typeface.BOLD);
+        card.addView(heading);
+
+        String savedIp = loadSavedServerIp();
+
+        serverIpStatusView = text(formatServerIpStatus(savedIp), 14, COLOR_PRIMARY);
+        LinearLayout.LayoutParams statusParams = matchWrapParams();
+        statusParams.topMargin = dp(8);
+        card.addView(serverIpStatusView, statusParams);
+
+        serverIpInput = new EditText(this);
+        serverIpInput.setSingleLine(true);
+        serverIpInput.setInputType(
+                InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_URI);
+        serverIpInput.setImeOptions(EditorInfo.IME_ACTION_DONE);
+        serverIpInput.setHint("输入电脑 IP，如 192.168.1.100（留空自动搜索）");
+        serverIpInput.setText(savedIp);
+        serverIpInput.setTextSize(15);
+        serverIpInput.setTextColor(COLOR_TEXT);
+        serverIpInput.setHintTextColor(COLOR_SECONDARY);
+        serverIpInput.setPadding(dp(14), dp(12), dp(14), dp(12));
+        serverIpInput.setBackground(inputBackground());
+        serverIpInput.setOnEditorActionListener((v, actionId, event) -> {
+            if (actionId == EditorInfo.IME_ACTION_DONE) {
+                commitServerIpInput(true);
+                return true;
+            }
+            return false;
+        });
+        LinearLayout.LayoutParams inputParams = matchWrapParams();
+        inputParams.topMargin = dp(12);
+        card.addView(serverIpInput, inputParams);
+
+        LinearLayout actionsRow = new LinearLayout(this);
+        actionsRow.setOrientation(LinearLayout.HORIZONTAL);
+        LinearLayout.LayoutParams rowParams = matchWrapParams();
+        rowParams.topMargin = dp(12);
+
+        Button saveButton = new Button(this);
+        saveButton.setAllCaps(false);
+        saveButton.setText("保存 IP");
+        saveButton.setTextSize(14);
+        saveButton.setTextColor(Color.WHITE);
+        saveButton.setTypeface(Typeface.DEFAULT, Typeface.BOLD);
+        saveButton.setMinHeight(dp(42));
+        saveButton.setBackground(roundedBackground(COLOR_PRIMARY, 12));
+        saveButton.setOnClickListener(view -> commitServerIpInput(true));
+        LinearLayout.LayoutParams saveParams = new LinearLayout.LayoutParams(
+                0,
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+                1f);
+        saveParams.rightMargin = dp(10);
+        actionsRow.addView(saveButton, saveParams);
+
+        Button clearButton = new Button(this);
+        clearButton.setAllCaps(false);
+        clearButton.setText("清除 / 自动发现");
+        clearButton.setTextSize(14);
+        clearButton.setTextColor(COLOR_TEXT);
+        clearButton.setMinHeight(dp(42));
+        clearButton.setBackground(roundedBackground(COLOR_SECONDARY_BTN, 12));
+        clearButton.setOnClickListener(view -> {
+            serverIpInput.setText("");
+            saveServerIp("");
+            serverIpStatusView.setText(formatServerIpStatus(""));
+            Toast.makeText(this, "已清除指定 IP，切换为自动发现模式。", Toast.LENGTH_SHORT).show();
+        });
+        LinearLayout.LayoutParams clearParams = new LinearLayout.LayoutParams(
+                0,
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+                1f);
+        actionsRow.addView(clearButton, clearParams);
+
+        card.addView(actionsRow, rowParams);
+
+        TextView tip = text(
+                "支持 IPv4 / IPv6（可带 :端口，默认 9943）。若自动搜索不到电脑或跨子网/热点连接，请填写电脑局域网 IP。",
+                12,
+                COLOR_SECONDARY);
+        tip.setLineSpacing(0, 1.2f);
+        LinearLayout.LayoutParams tipParams = matchWrapParams();
+        tipParams.topMargin = dp(10);
+        card.addView(tip, tipParams);
+
+        return card;
+    }
+
+    private String loadSavedServerIp() {
+        SharedPreferences prefs = getSharedPreferences(HuaweiVrActivity.PREFS_NAME, MODE_PRIVATE);
+        String saved = prefs.getString(HuaweiVrActivity.PREF_MANUAL_SERVER_IP, "");
+        return saved == null ? "" : saved.trim();
+    }
+
+    private void saveServerIp(String normalizedIp) {
+        getSharedPreferences(HuaweiVrActivity.PREFS_NAME, MODE_PRIVATE)
+                .edit()
+                .putString(HuaweiVrActivity.PREF_MANUAL_SERVER_IP, normalizedIp)
+                .apply();
+    }
+
+    private String formatServerIpStatus(String ip) {
+        if (ip == null || ip.isEmpty()) {
+            return "当前模式：自动发现局域网电脑（mDNS）";
+        }
+        return "当前模式：定向连接 " + ip;
+    }
+
+    private boolean commitServerIpInput(boolean showSuccessToast) {
+        String raw = serverIpInput == null ? "" : serverIpInput.getText().toString().trim();
+        if (!isValidServerAddress(raw)) {
+            Toast.makeText(
+                    this,
+                    "IP 地址格式无效，请输入如 192.168.1.100 或 192.168.1.100:9943",
+                    Toast.LENGTH_LONG).show();
+            if (serverIpInput != null) {
+                serverIpInput.requestFocus();
+            }
+            return false;
+        }
+
+        saveServerIp(raw);
+        if (serverIpStatusView != null) {
+            serverIpStatusView.setText(formatServerIpStatus(raw));
+        }
+        if (showSuccessToast) {
+            String msg = raw.isEmpty()
+                    ? "已切换为自动发现模式。"
+                    : "已保存电脑 IP：" + raw;
+            Toast.makeText(this, msg, Toast.LENGTH_SHORT).show();
+        }
+        return true;
+    }
+
+    /** Validates empty (auto), IPv4, IPv4:port, IPv6, or [IPv6]:port without DNS blocking. */
+    private static boolean isValidServerAddress(String raw) {
+        if (raw == null || raw.isEmpty()) {
+            return true;
+        }
+
+        String host = raw;
+        int port = 9943;
+
+        if (raw.startsWith("[")) {
+            int closing = raw.indexOf(']');
+            if (closing <= 1) {
+                return false;
+            }
+            host = raw.substring(1, closing);
+            if (closing + 1 < raw.length()) {
+                if (raw.charAt(closing + 1) != ':') {
+                    return false;
+                }
+                port = parsePort(raw.substring(closing + 2));
+                if (port <= 0) {
+                    return false;
+                }
+            }
+            return isValidIpv6Literal(host);
+        }
+
+        int firstColon = raw.indexOf(':');
+        int lastColon = raw.lastIndexOf(':');
+        if (firstColon > 0 && firstColon == lastColon) {
+            // IPv4:port
+            host = raw.substring(0, firstColon);
+            port = parsePort(raw.substring(firstColon + 1));
+            if (port <= 0) {
+                return false;
+            }
+            return isValidIpv4Literal(host);
+        }
+
+        if (firstColon >= 0) {
+            // Bare IPv6
+            return isValidIpv6Literal(raw);
+        }
+
+        return isValidIpv4Literal(host);
+    }
+
+    private static int parsePort(String portStr) {
+        if (portStr == null || portStr.isEmpty() || portStr.length() > 5) {
+            return -1;
+        }
+        int value = 0;
+        for (int i = 0; i < portStr.length(); i++) {
+            char c = portStr.charAt(i);
+            if (c < '0' || c > '9') {
+                return -1;
+            }
+            value = value * 10 + (c - '0');
+        }
+        return (value >= 1 && value <= 65535) ? value : -1;
+    }
+
+    private static boolean isValidIpv4Literal(String host) {
+        String[] parts = host.split("\\.", -1);
+        if (parts.length != 4) {
+            return false;
+        }
+        boolean allZero = true;
+        for (String part : parts) {
+            if (part.isEmpty() || part.length() > 3) {
+                return false;
+            }
+            int octet = 0;
+            for (int i = 0; i < part.length(); i++) {
+                char c = part.charAt(i);
+                if (c < '0' || c > '9') {
+                    return false;
+                }
+                octet = octet * 10 + (c - '0');
+            }
+            if (octet > 255) {
+                return false;
+            }
+            if (octet != 0) {
+                allZero = false;
+            }
+        }
+        return !allZero;
+    }
+
+    private static boolean isValidIpv6Literal(String host) {
+        if (host.isEmpty() || host.equals("::")) {
+            return false;
+        }
+        boolean seenDoubleColon = false;
+        int colonCount = 0;
+        for (int i = 0; i < host.length(); i++) {
+            char c = host.charAt(i);
+            boolean isHex = (c >= '0' && c <= '9')
+                    || (c >= 'a' && c <= 'f')
+                    || (c >= 'A' && c <= 'F');
+            if (c == ':') {
+                colonCount++;
+                if (i + 1 < host.length() && host.charAt(i + 1) == ':') {
+                    if (seenDoubleColon) {
+                        return false;
+                    }
+                    seenDoubleColon = true;
+                }
+            } else if (!isHex && c != '.') {
+                return false;
+            }
+        }
+        return colonCount >= 2;
     }
 
     private String getDeviceStatus() {
@@ -226,7 +500,9 @@ public final class HuaweiVrLauncherActivity extends Activity {
     }
 
     private void launchVrActivity() {
-        startActivity(new Intent(this, HuaweiVrActivity.class));
+        Intent intent = new Intent(this, HuaweiVrActivity.class);
+        intent.putExtra(HuaweiVrActivity.EXTRA_MANUAL_SERVER_IP, loadSavedServerIp());
+        startActivity(intent);
     }
 
     private TextView text(String value, int sizeSp, int color) {
@@ -241,6 +517,14 @@ public final class HuaweiVrLauncherActivity extends Activity {
         GradientDrawable drawable = new GradientDrawable();
         drawable.setColor(color);
         drawable.setCornerRadius(dp(radiusDp));
+        return drawable;
+    }
+
+    private GradientDrawable inputBackground() {
+        GradientDrawable drawable = new GradientDrawable();
+        drawable.setColor(COLOR_INPUT_BG);
+        drawable.setCornerRadius(dp(12));
+        drawable.setStroke(dp(1), COLOR_INPUT_STROKE);
         return drawable;
     }
 
