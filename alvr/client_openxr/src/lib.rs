@@ -675,17 +675,11 @@ pub(crate) fn perf_level_to_thermal_status(
 #[allow(unused)]
 fn xr_runtime_now(xr_instance: &xr::Instance) -> Option<xr::Time> {
     #[cfg(not(windows))]
-    if xr_instance.exts().khr_convert_timespec_time.is_none() {
-        return None;
-    }
+    xr_instance.exts().khr_convert_timespec_time?;
     #[cfg(windows)]
-    if xr_instance
+    xr_instance
         .exts()
-        .khr_win32_convert_performance_counter_time
-        .is_none()
-    {
-        return None;
-    }
+        .khr_win32_convert_performance_counter_time?;
 
     xr_instance
         .now()
