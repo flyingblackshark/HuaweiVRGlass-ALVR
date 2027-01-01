@@ -268,6 +268,7 @@ fn connection_pipeline(
             buffer_config: settings.connection.client_buffer_config,
             max_packet_size: settings.connection.packet_size as _,
             dscp: settings.connection.dscp,
+            enable_udp: settings.connection.preferred_stream_transports.any_udp(),
         },
     ) {
         Ok(ServerConnectionResult::Connected(socket)) => socket,

@@ -574,4 +574,25 @@ mod tests {
         assert_eq!(settings.video.preferred_fps, 60.0);
         assert!(settings.headset.controllers.as_option().is_none());
     }
+
+    #[test]
+    fn test_preferred_stream_transports_any_udp() {
+        let all_tcp = PreferredStreamTransportsConfig {
+            video: SocketTransport::Tcp,
+            game_audio: SocketTransport::Tcp,
+            microphone: SocketTransport::Tcp,
+            tracking: SocketTransport::Tcp,
+            haptics: SocketTransport::Tcp,
+            statistics: SocketTransport::Tcp,
+        };
+        assert!(!all_tcp.any_udp());
+
+        let mut with_video_udp = all_tcp;
+        with_video_udp.video = SocketTransport::Udp;
+        assert!(with_video_udp.any_udp());
+
+        let mut with_stats_udp = all_tcp;
+        with_stats_udp.statistics = SocketTransport::Udp;
+        assert!(with_stats_udp.any_udp());
+    }
 }

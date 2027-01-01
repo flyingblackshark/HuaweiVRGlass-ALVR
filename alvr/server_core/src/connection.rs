@@ -884,6 +884,10 @@ fn connection_pipeline(
             buffer_config: initial_settings.connection.server_buffer_config,
             max_packet_size: initial_settings.connection.packet_size as _,
             dscp: initial_settings.connection.dscp,
+            enable_udp: initial_settings
+                .connection
+                .preferred_stream_transports
+                .any_udp(),
         },
     )?;
 
