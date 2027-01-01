@@ -192,11 +192,16 @@ impl BitrateManager {
                     packet_bytes_average * 8.0 * saturation_multiplier / network_latency_average_s;
                 bitrate_directives.scaled_calculated_throughput_bps = Some(throughput_bps);
 
-                if decoder_latency_limiter.enabled() {
-                    throughput_bps =
-                        f32::min(throughput_bps, self.dynamic_decoder_max_bytes_per_frame);
-                    bitrate_directives.decoder_latency_limiter_bps =
-                        Some(self.dynamic_decoder_max_bytes_per_frame);
+                if decoder_latency_limiter.enabled()
+                    && self.dynamic_decoder_max_bytes_per_frame < f32::MAX
+                {
+                    let frame_interval_s = frame_interval.as_secs_f32();
+                    if frame_interval_s > 0.0 {
+                        let max_bps =
+                            self.dynamic_decoder_max_bytes_per_frame * 8.0 / frame_interval_s;
+                        throughput_bps = f32::min(throughput_bps, max_bps);
+                        bitrate_directives.decoder_latency_limiter_bps = Some(max_bps);
+                    }
                 }
 
                 if let Switch::Enabled(max_ms) = max_network_latency_ms {
@@ -250,5 +255,89 @@ impl BitrateManager {
             },
             bitrate_directives,
         ))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use alvr_session::DecoderLatencyLimiter;
+
+    fn adaptive_config(limiter_enabled: bool) -> BitrateConfig {
+        BitrateConfig {
+            mode: BitrateMode::Adaptive {
+                saturation_multiplier: 1.0,
+                max_throughput_mbps: Switch::Disabled,
+                min_throughput_mbps: Switch::Disabled,
+                max_network_latency_ms: Switch::Disabled,
+                encoder_latency_limiter: Switch::Disabled,
+                decoder_latency_limiter: if limiter_enabled {
+                    Switch::Enabled(DecoderLatencyLimiter {
+                        max_decoder_latency_ms: 15,
+                        latency_overstep_frames: 2,
+                        latency_overstep_multiplier: 0.9,
+                    })
+                } else {
+                    Switch::Disabled
+                },
+            },
+            adapt_to_framerate: Switch::Disabled,
+            history_size: 100,
+            image_corruption_fix: false,
+        }
+    }
+
+    #[test]
+    fn decoder_latency_limiter_uninitialized_does_not_cap_or_skew_telemetry() {
+        let mut manager = BitrateManager::new(100, 72.0);
+        let config = adaptive_config(true);
+
+        // Default packet_bytes_average is 50_000 bytes, default network_latency_average is 5 ms:
+        // throughput_bps = 50_000 * 8 / 0.005 = 80_000_000 bps (80 Mbps).
+        let (params, directives) = manager.get_encoder_params(&config).unwrap();
+
+        assert!(directives.decoder_latency_limiter_bps.is_none());
+        assert!(
+            (params.bitrate_bps - 80_000_000.0).abs() < 1.0,
+            "expected uncapped 80 Mbps, got {}",
+            params.bitrate_bps
+        );
+    }
+
+    #[test]
+    fn decoder_latency_limiter_converts_bytes_per_frame_to_bps_at_72hz() {
+        let mut manager = BitrateManager::new(100, 72.0);
+        let config = adaptive_config(true);
+
+        // Trigger the decoder latency limiter with 2 consecutive overstep frames at 50_000 bytes.
+        for i in 1..=2 {
+            let ts = Duration::from_millis(i * 14);
+            manager.report_frame_encoded(ts, Duration::from_millis(3), 50_000);
+            manager.report_frame_latencies(
+                &config.mode,
+                ts,
+                Duration::from_millis(5),
+                Duration::from_millis(20),
+            );
+        }
+
+        let (params, directives) = manager.get_encoder_params(&config).unwrap();
+
+        // dynamic_decoder_max_bytes_per_frame = 50_000 * 0.9 = 45_000 bytes/frame
+        // At 72 Hz: 45_000 * 8 * 72 = 25_920_000 bps (25.92 Mbps).
+        let expected_bps = 45_000.0 * 8.0 * 72.0;
+        let limiter_bps = directives
+            .decoder_latency_limiter_bps
+            .expect("limiter should report bps once triggered");
+
+        assert!(
+            (limiter_bps - expected_bps).abs() < 1_000.0,
+            "expected limiter ~{expected_bps} bps, got {limiter_bps} bps"
+        );
+        assert!(
+            (params.bitrate_bps - expected_bps).abs() < 1_000.0,
+            "expected capped bitrate ~{expected_bps} bps, got {} bps",
+            params.bitrate_bps
+        );
     }
 }
