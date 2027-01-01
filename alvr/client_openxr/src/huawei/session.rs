@@ -296,6 +296,7 @@ fn run_inner(native_window: *mut c_void) -> Result<(), String> {
             .map_err(|err| format!("xrCreateSession failed: {err}"))?
     };
     diag_log("xrCreateSession succeeded");
+    super::vrsdk_guard::install_vrsdk_gl_buffer_data_guard();
 
     // HVRSDK 3.5 expects swapchain format enumeration and swapchain creation right after session
     // creation while the EGL context is current.

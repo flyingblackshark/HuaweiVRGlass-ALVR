@@ -7,6 +7,8 @@ pub mod power;
 pub mod runtime;
 #[cfg(target_os = "android")]
 pub mod session;
+#[cfg(any(target_os = "android", test))]
+pub mod vrsdk_guard;
 
 use alvr_common::{Pose, ViewParams, glam::Quat};
 
