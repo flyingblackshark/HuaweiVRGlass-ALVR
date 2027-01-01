@@ -3,7 +3,7 @@ use alvr_common::{error, info, warn};
 #[cfg(target_os = "android")]
 use jni::{
     EnvUnowned,
-    objects::{Global, JObject},
+    objects::{Global, JObject, JString},
     sys::{JNI_FALSE, JNI_TRUE, jboolean, jlong},
 };
 #[cfg(target_os = "android")]
@@ -237,7 +237,20 @@ fn spawn_huawei_rendering_thread_with_signal(
                 alvr_system_info::AndroidThreadPriority::UrgentDisplay,
             );
             let window_ptr = native_window.ptr().as_ptr().cast();
-            super::session::run(window_ptr);
+            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                super::session::run(window_ptr);
+            }));
+            if let Err(payload) = result {
+                let panic_msg = if let Some(msg) = payload.downcast_ref::<&str>() {
+                    (*msg).to_owned()
+                } else if let Some(msg) = payload.downcast_ref::<String>() {
+                    msg.clone()
+                } else {
+                    "non-string panic payload".to_owned()
+                };
+                error!("[HVR-DIAG] Huawei render thread panicked: {panic_msg}");
+                super::diag_log(&format!("render thread panicked: {panic_msg}"));
+            }
             jni::errors::Result::Ok(())
         })
         .unwrap();
@@ -319,6 +332,41 @@ fn stop(timeout: Duration) -> Result<StopOutcome, String> {
 
 #[cfg(target_os = "android")]
 #[unsafe(no_mangle)]
+pub extern "system" fn Java_com_lht_huaweivr_alvr_HuaweiVrActivity_nativeSetManualServerIp<
+    'local,
+>(
+    mut unowned_env: EnvUnowned<'local>,
+    _activity: JObject<'local>,
+    server_address: JString<'local>,
+) -> jboolean {
+    alvr_client_core::init_logging();
+    let outcome = unowned_env.with_env(|_env| -> Result<jboolean, jni::errors::Error> {
+        let raw = if server_address.is_null() {
+            String::new()
+        } else {
+            server_address.to_string()
+        };
+
+        match alvr_client_core::set_manual_server_address(Some(&raw)) {
+            Ok(Some(addr)) => {
+                info!("[HVR-DIAG] Manual server address configured: {addr}");
+                Ok(JNI_TRUE)
+            }
+            Ok(None) => {
+                info!("[HVR-DIAG] Manual server address cleared; using auto-discovery");
+                Ok(JNI_TRUE)
+            }
+            Err(error) => {
+                error!("[HVR-DIAG] Invalid manual server address '{raw}': {error}");
+                Ok(JNI_FALSE)
+            }
+        }
+    });
+    outcome.resolve::<jni::errors::ThrowRuntimeExAndDefault>()
+}
+
+#[cfg(target_os = "android")]
+#[unsafe(no_mangle)]
 pub extern "system" fn Java_com_lht_huaweivr_alvr_HuaweiVrActivity_nativeStart<'local>(
     mut unowned_env: EnvUnowned<'local>,
     activity: JObject<'local>,
@@ -326,11 +374,13 @@ pub extern "system" fn Java_com_lht_huaweivr_alvr_HuaweiVrActivity_nativeStart<'
 ) -> jboolean {
     alvr_client_core::init_logging();
     info!("[HVR-DIAG] Huawei Java Activity JNI entry entered");
+    super::diag_log("nativeStart entered");
     let outcome = unowned_env.with_env(|env| -> Result<jboolean, jni::errors::Error> {
         match start(env, &activity, &surface) {
             Ok(()) => Ok(JNI_TRUE),
             Err(error) => {
                 error!("[HVR-DIAG] Huawei Java Activity startup failed: {error}");
+                super::diag_log(&format!("nativeStart failed: {error}"));
                 Ok(JNI_FALSE)
             }
         }

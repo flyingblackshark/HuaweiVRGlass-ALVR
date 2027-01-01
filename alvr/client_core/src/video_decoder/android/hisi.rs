@@ -13,7 +13,10 @@ pub const AVC_DECODER_NAME: &str = "OMX.hisi.video.decoder.avc";
 pub const HEVC_DECODER_NAME: &str = "OMX.hisi.video.decoder.hevc";
 pub const INPUT_DEQUEUE_TIMEOUT: Duration = Duration::from_millis(15);
 pub const OUTPUT_DEQUEUE_TIMEOUT: Duration = Duration::from_millis(20);
-pub const IMAGE_READER_MAX_IMAGES: usize = 5;
+// Kirin 980's OMX.hisi.video.decoder.avc caps output port nBufferCountActual at 13 for
+// 3072x1536 H.264 streams (10 DPB + 3 undequeued). Setting max_images >= 4 forces ACodec to
+// request 14..17 buffers on output port reconfiguration and fail with ERROR_UNSUPPORTED (-1010).
+pub const IMAGE_READER_MAX_IMAGES: usize = 3;
 pub const MAX_BOUNDED_OPERATING_RATE: i32 = 240;
 
 #[derive(Debug, Clone, PartialEq)]
@@ -113,7 +116,7 @@ impl HuaweiDecoderProfile {
     }
 
     pub fn image_reader_max_images(&self, default_max: usize) -> usize {
-        if self.enabled {
+        if self.use_hisi_decoder {
             IMAGE_READER_MAX_IMAGES
         } else {
             default_max
@@ -121,10 +124,9 @@ impl HuaweiDecoderProfile {
     }
 
     pub fn queue_capacity(&self, default_capacity: usize) -> usize {
-        if self.enabled {
-            // Reserve 1 slot for `retained_frame` and 2 unacquired slots so `acquire_latest_image`
-            // can discard stale frames without exhausting the ImageReader pool.
-            IMAGE_READER_MAX_IMAGES.saturating_sub(3).max(1)
+        if self.use_hisi_decoder {
+            // Leave one slot for the retained frame and one free slot for the next acquired image.
+            IMAGE_READER_MAX_IMAGES.saturating_sub(2).max(1)
         } else {
             default_capacity
         }
@@ -387,11 +389,19 @@ mod tests {
         let capacity = huawei.queue_capacity(10);
 
         assert_eq!(max_images, IMAGE_READER_MAX_IMAGES);
-        assert_eq!(max_images, 5);
-        assert_eq!(capacity, 2);
-        // 1 slot pinned by `retained_frame` + 2 unacquired slots for `acquire_latest_image`.
-        assert!(capacity + 1 + 2 <= max_images);
+        assert_eq!(max_images, 3);
+        assert_eq!(capacity, 1);
+        // 1 slot pinned by `retained_frame` + 1 free slot for `acquire_next_image`.
+        assert!(capacity + 2 <= max_images);
         assert_eq!(huawei.input_dequeue_timeout(), Duration::from_millis(15));
+
+        let huawei_sw = HuaweiDecoderProfile {
+            enabled: true,
+            use_hisi_decoder: false,
+        };
+        assert_eq!(huawei_sw.image_reader_max_images(10), 10);
+        assert_eq!(huawei_sw.queue_capacity(4), 4);
+        assert_eq!(huawei_sw.input_dequeue_timeout(), Duration::ZERO);
 
         let non_huawei = HuaweiDecoderProfile {
             enabled: false,
