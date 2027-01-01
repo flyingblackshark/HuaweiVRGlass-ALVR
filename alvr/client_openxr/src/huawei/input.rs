@@ -1,11 +1,27 @@
 use alvr_common::{
-    LEFT_THUMBSTICK_X_ID, LEFT_THUMBSTICK_Y_ID, RIGHT_THUMBSTICK_X_ID, RIGHT_THUMBSTICK_Y_ID,
+    LEFT_THUMBSTICK_X_ID, LEFT_THUMBSTICK_Y_ID, Pose, RIGHT_THUMBSTICK_X_ID, RIGHT_THUMBSTICK_Y_ID,
+    glam::Vec3,
 };
 use alvr_packets::{ButtonEntry, ButtonValue};
+use std::time::Duration;
 
 const HUAWEI_THUMBSTICK_CENTER: f32 = 0.5;
 const HUAWEI_THUMBSTICK_RANGE_SCALE: f32 = 2.0;
 const HUAWEI_THUMBSTICK_DEADZONE: f32 = 0.12;
+
+const MIN_VELOCITY_DT_S: f32 = 1e-4;
+const MAX_VELOCITY_DT_S: f32 = 0.1;
+const VELOCITY_SMOOTHING_ALPHA: f32 = 0.5;
+const VELOCITY_ZERO_EPSILON: f32 = 1e-4;
+const MIN_QUAT_NORM_SQ: f32 = 1e-6;
+
+pub const MAX_CONTROLLER_LINEAR_VELOCITY_MPS: f32 = 20.0;
+pub const MAX_CONTROLLER_ANGULAR_VELOCITY_RAD_S: f32 = 30.0;
+pub const MAX_HEAD_LINEAR_VELOCITY_MPS: f32 = 10.0;
+pub const MAX_HEAD_ANGULAR_VELOCITY_RAD_S: f32 = 20.0;
+
+#[cfg_attr(not(target_os = "android"), allow(dead_code))]
+const DEFAULT_HUAWEI_FRAME_INTERVAL: Duration = Duration::from_nanos(14_285_714);
 
 /// Normalizes Huawei 6DoF controller thumbstick axes from [0.0, 1.0] (inverted Y, center 0.5)
 /// into standard [-1.0, 1.0] coordinates with a radial deadzone.
@@ -63,14 +79,213 @@ pub fn normalize_thumbstick_entries(
     }
 }
 
+#[derive(Default, Clone, Copy, Debug)]
+pub struct HuaweiVelocityEstimator {
+    last_sample: Option<(Duration, Pose)>,
+    linear_velocity: Vec3,
+    angular_velocity: Vec3,
+}
+
+impl HuaweiVelocityEstimator {
+    pub fn reset(&mut self) {
+        self.last_sample = None;
+        self.linear_velocity = Vec3::ZERO;
+        self.angular_velocity = Vec3::ZERO;
+    }
+
+    pub fn update(&mut self, timestamp: Duration, pose: Pose) -> (Vec3, Vec3) {
+        self.update_with_limits(
+            timestamp,
+            pose,
+            MAX_CONTROLLER_LINEAR_VELOCITY_MPS,
+            MAX_CONTROLLER_ANGULAR_VELOCITY_RAD_S,
+        )
+    }
+
+    #[cfg_attr(not(target_os = "android"), allow(dead_code))]
+    pub fn update_head(&mut self, timestamp: Duration, pose: Pose) -> (Vec3, Vec3) {
+        self.update_with_limits(
+            timestamp,
+            pose,
+            MAX_HEAD_LINEAR_VELOCITY_MPS,
+            MAX_HEAD_ANGULAR_VELOCITY_RAD_S,
+        )
+    }
+
+    fn update_with_limits(
+        &mut self,
+        timestamp: Duration,
+        pose: Pose,
+        max_linear_speed: f32,
+        max_angular_speed: f32,
+    ) -> (Vec3, Vec3) {
+        let Some(normalized_pose) = normalize_finite_pose(pose) else {
+            self.reset();
+            return (Vec3::ZERO, Vec3::ZERO);
+        };
+
+        let Some((prev_timestamp, prev_pose)) = self.last_sample else {
+            self.last_sample = Some((timestamp, normalized_pose));
+            self.linear_velocity = Vec3::ZERO;
+            self.angular_velocity = Vec3::ZERO;
+            return (Vec3::ZERO, Vec3::ZERO);
+        };
+
+        let Some(dt) = timestamp.checked_sub(prev_timestamp) else {
+            self.last_sample = Some((timestamp, normalized_pose));
+            self.linear_velocity = Vec3::ZERO;
+            self.angular_velocity = Vec3::ZERO;
+            return (Vec3::ZERO, Vec3::ZERO);
+        };
+
+        let dt_s = dt.as_secs_f32();
+        if !dt_s.is_finite() || !(MIN_VELOCITY_DT_S..=MAX_VELOCITY_DT_S).contains(&dt_s) {
+            self.last_sample = Some((timestamp, normalized_pose));
+            self.linear_velocity = Vec3::ZERO;
+            self.angular_velocity = Vec3::ZERO;
+            return (Vec3::ZERO, Vec3::ZERO);
+        }
+
+        let raw_linear = (normalized_pose.position - prev_pose.position) / dt_s;
+        let mut delta_orientation =
+            (normalized_pose.orientation * prev_pose.orientation.conjugate()).normalize();
+        if delta_orientation.w < 0.0 {
+            delta_orientation = -delta_orientation;
+        }
+        let raw_angular = delta_orientation.to_scaled_axis() / dt_s;
+
+        if !raw_linear.is_finite() || !raw_angular.is_finite() {
+            self.reset();
+            return (Vec3::ZERO, Vec3::ZERO);
+        }
+
+        let clamped_linear = raw_linear.clamp_length_max(max_linear_speed);
+        let clamped_angular = raw_angular.clamp_length_max(max_angular_speed);
+
+        let mut smoothed_linear = self
+            .linear_velocity
+            .lerp(clamped_linear, VELOCITY_SMOOTHING_ALPHA);
+        let mut smoothed_angular = self
+            .angular_velocity
+            .lerp(clamped_angular, VELOCITY_SMOOTHING_ALPHA);
+
+        if smoothed_linear.length_squared() < VELOCITY_ZERO_EPSILON * VELOCITY_ZERO_EPSILON {
+            smoothed_linear = Vec3::ZERO;
+        }
+        if smoothed_angular.length_squared() < VELOCITY_ZERO_EPSILON * VELOCITY_ZERO_EPSILON {
+            smoothed_angular = Vec3::ZERO;
+        }
+
+        self.last_sample = Some((timestamp, normalized_pose));
+        self.linear_velocity = smoothed_linear;
+        self.angular_velocity = smoothed_angular;
+
+        (self.linear_velocity, self.angular_velocity)
+    }
+}
+
+#[cfg_attr(not(target_os = "android"), allow(dead_code))]
+pub fn is_valid_pose(pose: Pose) -> bool {
+    normalize_finite_pose(pose).is_some()
+}
+
+fn normalize_finite_pose(pose: Pose) -> Option<Pose> {
+    if !pose.position.is_finite() || !pose.orientation.is_finite() {
+        return None;
+    }
+
+    let norm_sq = pose.orientation.length_squared();
+    if !norm_sq.is_finite() || norm_sq <= MIN_QUAT_NORM_SQ {
+        return None;
+    }
+
+    Some(Pose {
+        position: pose.position,
+        orientation: pose.orientation.normalize(),
+    })
+}
+
+#[cfg_attr(not(target_os = "android"), allow(dead_code))]
+pub fn sanitize_huawei_head_velocity(
+    runtime_linear: Option<Vec3>,
+    runtime_angular: Option<Vec3>,
+    fallback_linear: Vec3,
+    fallback_angular: Vec3,
+) -> (Vec3, Vec3) {
+    let linear = runtime_linear
+        .filter(|v| v.is_finite() && v.length() <= MAX_HEAD_LINEAR_VELOCITY_MPS)
+        .unwrap_or_else(|| {
+            if fallback_linear.is_finite() {
+                fallback_linear.clamp_length_max(MAX_HEAD_LINEAR_VELOCITY_MPS)
+            } else {
+                Vec3::ZERO
+            }
+        });
+
+    let angular = runtime_angular
+        .filter(|v| v.is_finite() && v.length() <= MAX_HEAD_ANGULAR_VELOCITY_RAD_S)
+        .unwrap_or_else(|| {
+            if fallback_angular.is_finite() {
+                fallback_angular.clamp_length_max(MAX_HEAD_ANGULAR_VELOCITY_RAD_S)
+            } else {
+                Vec3::ZERO
+            }
+        });
+
+    (linear, angular)
+}
+
+#[cfg_attr(not(target_os = "android"), allow(dead_code))]
+pub fn estimate_render_poll_timestamp(
+    runtime_now: Option<Duration>,
+    vsync_time: Duration,
+    frame_interval: Duration,
+    last_poll_timestamp: &mut Option<Duration>,
+) -> Duration {
+    let candidate = if let Some(now) = runtime_now {
+        now
+    } else {
+        let display_lead_time = if frame_interval.is_zero() {
+            DEFAULT_HUAWEI_FRAME_INTERVAL
+        } else {
+            frame_interval
+        };
+        let estimated = vsync_time.saturating_sub(display_lead_time);
+        if estimated.is_zero() && !vsync_time.is_zero() {
+            Duration::from_nanos(1)
+        } else {
+            estimated
+        }
+    };
+
+    let monotonic = match *last_poll_timestamp {
+        Some(prev) => candidate.max(prev),
+        None => candidate,
+    };
+    *last_poll_timestamp = Some(monotonic);
+    monotonic
+}
+
+pub fn estimate_vsync_queue(frame_interval: Duration, render_elapsed: Duration) -> Duration {
+    frame_interval.saturating_sub(render_elapsed)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use alvr_common::glam::Quat;
 
     fn assert_near(actual: f32, expected: f32) {
         assert!(
             (actual - expected).abs() < 0.0001,
             "expected {expected}, got {actual}"
+        );
+    }
+
+    fn assert_vec3_near(actual: Vec3, expected: Vec3, tol: f32) {
+        assert!(
+            (actual - expected).length() <= tol,
+            "expected {expected:?}, got {actual:?} (tol={tol})"
         );
     }
 
@@ -108,5 +323,264 @@ mod tests {
         let (x, y) = normalize_thumbstick(0.75, 0.5);
         assert!(x > 0.0 && x < 0.5);
         assert_near(y, 0.0);
+    }
+
+    #[test]
+    fn estimates_and_smooths_linear_velocity() {
+        let mut estimator = HuaweiVelocityEstimator::default();
+        let dt = Duration::from_millis(20);
+        let target_vel = Vec3::new(2.0, -1.0, 0.5);
+
+        let (lin0, ang0) = estimator.update(Duration::from_millis(100), Pose::IDENTITY);
+        assert_eq!(lin0, Vec3::ZERO);
+        assert_eq!(ang0, Vec3::ZERO);
+
+        // First step after initial sample is smoothed from ZERO with alpha = 0.5
+        let pose1 = Pose {
+            position: target_vel * dt.as_secs_f32(),
+            orientation: Quat::IDENTITY,
+        };
+        let (lin1, ang1) = estimator.update(Duration::from_millis(120), pose1);
+        assert_vec3_near(lin1, target_vel * 0.5, 1e-3);
+        assert_eq!(ang1, Vec3::ZERO);
+
+        // Repeated constant-velocity steps converge toward the true velocity
+        let mut last_lin = lin1;
+        for step in 2..=12 {
+            let t = Duration::from_millis(100 + step * 20);
+            let pose = Pose {
+                position: target_vel * (step as f32 * dt.as_secs_f32()),
+                orientation: Quat::IDENTITY,
+            };
+            let (lin, ang) = estimator.update(t, pose);
+            assert!(lin.length() > last_lin.length());
+            assert_eq!(ang, Vec3::ZERO);
+            last_lin = lin;
+        }
+        assert_vec3_near(last_lin, target_vel, 1e-2);
+    }
+
+    #[test]
+    fn estimates_angular_velocity_with_shortest_arc() {
+        let mut estimator = HuaweiVelocityEstimator::default();
+        let dt_s = 0.02;
+        let omega = 4.0_f32; // rad/s around Y
+
+        estimator.update(Duration::from_millis(100), Pose::IDENTITY);
+
+        let mut last_ang = Vec3::ZERO;
+        for step in 1..=12 {
+            let angle = omega * (step as f32 * dt_s);
+            let mut q = Quat::from_rotation_y(angle);
+            // Flip quaternion sign on odd steps to verify shortest-arc canonicalization
+            if step % 2 == 1 {
+                q = -q;
+            }
+            let (lin, ang) = estimator.update(
+                Duration::from_millis(100 + step * 20),
+                Pose {
+                    position: Vec3::ZERO,
+                    orientation: q,
+                },
+            );
+            assert_eq!(lin, Vec3::ZERO);
+            last_ang = ang;
+        }
+
+        assert_vec3_near(last_ang, Vec3::new(0.0, omega, 0.0), 0.02);
+    }
+
+    #[test]
+    fn clamps_excessive_linear_and_angular_spikes() {
+        let mut estimator = HuaweiVelocityEstimator::default();
+        estimator.update(Duration::from_millis(100), Pose::IDENTITY);
+
+        // Huge jump: 100 m in 10 ms => 10,000 m/s raw linear velocity
+        let spike_pose = Pose {
+            position: Vec3::new(100.0, 0.0, 0.0),
+            orientation: Quat::from_rotation_z(std::f32::consts::FRAC_PI_2),
+        };
+        let (lin, ang) = estimator.update(Duration::from_millis(110), spike_pose);
+
+        assert!(lin.is_finite());
+        assert!(ang.is_finite());
+        assert!(lin.length() <= MAX_CONTROLLER_LINEAR_VELOCITY_MPS);
+        assert!(ang.length() <= MAX_CONTROLLER_ANGULAR_VELOCITY_RAD_S);
+        // Raw 10000 m/s clamped to 20 m/s, smoothed with alpha 0.5 from 0 => 10 m/s
+        assert_vec3_near(lin, Vec3::new(10.0, 0.0, 0.0), 1e-3);
+        // Raw ~157 rad/s clamped to 30 rad/s, smoothed with alpha 0.5 from 0 => 15 rad/s
+        assert_vec3_near(ang, Vec3::new(0.0, 0.0, 15.0), 1e-2);
+    }
+
+    #[test]
+    fn resets_on_tracking_loss_non_finite_pose_and_bad_dt() {
+        let mut estimator = HuaweiVelocityEstimator::default();
+
+        // Build non-zero velocity
+        estimator.update(Duration::from_millis(100), Pose::IDENTITY);
+        let (lin, _) = estimator.update(
+            Duration::from_millis(120),
+            Pose {
+                position: Vec3::new(0.04, 0.0, 0.0),
+                orientation: Quat::IDENTITY,
+            },
+        );
+        assert!(lin.length() > 0.5);
+
+        // Zero dt resets to zero
+        let (lin, ang) = estimator.update(
+            Duration::from_millis(120),
+            Pose {
+                position: Vec3::new(0.08, 0.0, 0.0),
+                orientation: Quat::IDENTITY,
+            },
+        );
+        assert_eq!(lin, Vec3::ZERO);
+        assert_eq!(ang, Vec3::ZERO);
+
+        // Excessive dt (> 100ms) resets to zero, then next normal frame recovers
+        let (lin, ang) = estimator.update(
+            Duration::from_millis(400),
+            Pose {
+                position: Vec3::new(1.0, 0.0, 0.0),
+                orientation: Quat::IDENTITY,
+            },
+        );
+        assert_eq!(lin, Vec3::ZERO);
+        assert_eq!(ang, Vec3::ZERO);
+
+        let (lin, _) = estimator.update(
+            Duration::from_millis(420),
+            Pose {
+                position: Vec3::new(1.04, 0.0, 0.0),
+                orientation: Quat::IDENTITY,
+            },
+        );
+        assert!(lin.length() > 0.5);
+
+        // Non-finite pose resets to zero
+        let (lin, ang) = estimator.update(
+            Duration::from_millis(440),
+            Pose {
+                position: Vec3::new(f32::NAN, 0.0, 0.0),
+                orientation: Quat::IDENTITY,
+            },
+        );
+        assert_eq!(lin, Vec3::ZERO);
+        assert_eq!(ang, Vec3::ZERO);
+
+        // Explicit tracking-loss reset clears state
+        estimator.update(Duration::from_millis(460), Pose::IDENTITY);
+        let (lin, _) = estimator.update(
+            Duration::from_millis(480),
+            Pose {
+                position: Vec3::new(0.04, 0.0, 0.0),
+                orientation: Quat::IDENTITY,
+            },
+        );
+        assert!(lin.length() > 0.5);
+
+        estimator.reset();
+        let (lin, ang) = estimator.update(
+            Duration::from_millis(500),
+            Pose {
+                position: Vec3::new(0.08, 0.0, 0.0),
+                orientation: Quat::IDENTITY,
+            },
+        );
+        assert_eq!(lin, Vec3::ZERO);
+        assert_eq!(ang, Vec3::ZERO);
+    }
+
+    #[test]
+    fn stationary_controller_outputs_zero_velocity() {
+        let mut estimator = HuaweiVelocityEstimator::default();
+        let stationary_pose = Pose {
+            position: Vec3::new(0.2, 1.1, -0.4),
+            orientation: Quat::from_rotation_x(0.3),
+        };
+
+        for step in 0..5 {
+            let (lin, ang) =
+                estimator.update(Duration::from_millis(100 + step * 14), stationary_pose);
+            assert_eq!(lin, Vec3::ZERO);
+            assert_eq!(ang, Vec3::ZERO);
+        }
+    }
+
+    #[test]
+    fn sanitizes_huawei_head_velocity_and_falls_back_on_corrupted_values() {
+        let fallback_lin = Vec3::new(0.3, -0.1, 0.2);
+        let fallback_ang = Vec3::new(0.0, 0.8, 0.0);
+
+        // Valid finite runtime velocities are preserved
+        let (lin, ang) = sanitize_huawei_head_velocity(
+            Some(Vec3::new(0.5, 0.0, 0.0)),
+            Some(Vec3::new(0.0, 1.2, 0.0)),
+            fallback_lin,
+            fallback_ang,
+        );
+        assert_eq!(lin, Vec3::new(0.5, 0.0, 0.0));
+        assert_eq!(ang, Vec3::new(0.0, 1.2, 0.0));
+
+        // NaN and absurdly huge runtime velocities fall back to finite-difference estimate
+        let (lin, ang) = sanitize_huawei_head_velocity(
+            Some(Vec3::new(f32::NAN, 0.0, 0.0)),
+            Some(Vec3::new(1e6, 0.0, 0.0)),
+            fallback_lin,
+            fallback_ang,
+        );
+        assert_eq!(lin, fallback_lin);
+        assert_eq!(ang, fallback_ang);
+
+        // Missing runtime velocities fall back to finite-difference estimate
+        let (lin, ang) = sanitize_huawei_head_velocity(None, None, fallback_lin, fallback_ang);
+        assert_eq!(lin, fallback_lin);
+        assert_eq!(ang, fallback_ang);
+    }
+
+    #[test]
+    fn estimates_monotonic_render_poll_timestamp_without_future_vsync() {
+        let frame_interval = Duration::from_nanos(14_285_714);
+        let mut last_poll = None;
+
+        // Without xr_runtime_now, subtracts display lead time from future vsync_time
+        let vsync1 = Duration::from_millis(1000);
+        let poll1 = estimate_render_poll_timestamp(None, vsync1, frame_interval, &mut last_poll);
+        assert!(poll1 < vsync1);
+        assert_eq!(poll1, vsync1 - frame_interval);
+
+        // Next frame advances monotonically
+        let vsync2 = vsync1 + frame_interval;
+        let poll2 = estimate_render_poll_timestamp(None, vsync2, frame_interval, &mut last_poll);
+        assert!(poll2 > poll1);
+        assert!(poll2 < vsync2);
+
+        // Regressing vsync never moves poll timestamp backward
+        let poll3 = estimate_render_poll_timestamp(None, vsync1, frame_interval, &mut last_poll);
+        assert_eq!(poll3, poll2);
+
+        // When xr_runtime_now is available, uses it directly (still monotonic)
+        let runtime_now = vsync2 + Duration::from_millis(5);
+        let poll4 = estimate_render_poll_timestamp(
+            Some(runtime_now),
+            vsync2 + frame_interval,
+            frame_interval,
+            &mut last_poll,
+        );
+        assert_eq!(poll4, runtime_now);
+    }
+
+    #[test]
+    fn estimates_vsync_queue_from_frame_interval_and_render_elapsed() {
+        let frame_interval = Duration::from_millis(14);
+        assert_eq!(
+            estimate_vsync_queue(frame_interval, Duration::from_millis(4)),
+            Duration::from_millis(10)
+        );
+        assert_eq!(
+            estimate_vsync_queue(frame_interval, Duration::from_millis(20)),
+            Duration::ZERO
+        );
     }
 }

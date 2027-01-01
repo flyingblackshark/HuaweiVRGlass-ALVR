@@ -94,7 +94,54 @@ pub struct StreamContext {
     target_view_resolution: UVec2,
     renderer: StreamRenderer,
     decoder: Option<(VideoDecoderConfig, VideoDecoderSource)>,
+    frame_telemetry: FrameTelemetryState,
     use_custom_reprojection: bool,
+}
+
+#[derive(Default)]
+pub(crate) struct FrameTelemetryState {
+    last_reported_timestamp: Option<Duration>,
+}
+
+impl FrameTelemetryState {
+    pub(crate) fn reset(&mut self) {
+        self.last_reported_timestamp = None;
+    }
+
+    pub(crate) fn should_report(&mut self, timestamp: Duration, is_reused: bool) -> bool {
+        if is_reused || self.last_reported_timestamp == Some(timestamp) {
+            false
+        } else {
+            self.last_reported_timestamp = Some(timestamp);
+            true
+        }
+    }
+}
+
+pub(crate) fn estimate_fallback_vsync_queue(
+    frame_interval: Duration,
+    frame_wait_end: Instant,
+    submit_instant: Instant,
+) -> Duration {
+    crate::huawei::input::estimate_vsync_queue(
+        frame_interval,
+        submit_instant.saturating_duration_since(frame_wait_end),
+    )
+    .clamp(Duration::ZERO, frame_interval)
+}
+
+pub(crate) fn compute_vsync_queue(
+    xr_now: Option<xr::Time>,
+    vsync_time: Duration,
+    frame_interval: Duration,
+    frame_wait_end: Instant,
+    submit_instant: Instant,
+) -> Duration {
+    if let Some(xr_now) = xr_now {
+        vsync_time.saturating_sub(Duration::from_nanos(xr_now.as_nanos() as u64))
+    } else {
+        estimate_fallback_vsync_queue(frame_interval, frame_wait_end, submit_instant)
+    }
 }
 
 impl StreamContext {
@@ -233,6 +280,7 @@ impl StreamContext {
             target_view_resolution,
             renderer,
             decoder: None,
+            frame_telemetry: FrameTelemetryState::default(),
         };
 
         this.update_reference_space();
@@ -318,6 +366,7 @@ impl StreamContext {
             }) {
                 Ok((mut sink, source)) => {
                     self.decoder = Some((config, source));
+                    self.frame_telemetry.reset();
 
                     self.core_context.set_decoder_input_callback(Box::new(
                         move |timestamp, buffer| -> bool { sink.push_nal(timestamp, buffer) },
@@ -342,8 +391,8 @@ impl StreamContext {
         &mut self,
         frame_interval: Duration,
         vsync_time: Duration,
+        frame_wait_end: Instant,
     ) -> (ProjectionLayerBuilder<'_>, Duration) {
-        let xr_vsync_time = xr::Time::from_nanos(vsync_time.as_nanos() as _);
         let frame_poll_deadline = Instant::now()
             + Duration::from_secs_f32(
                 frame_interval.as_secs_f32() * DECODER_MAX_TIMEOUT_MULTIPLIER,
@@ -354,13 +403,16 @@ impl StreamContext {
             None
         };
 
-        let (timestamp, frame_metadata, buffer_ptr, is_fresh_frame) =
+        let (timestamp, frame_metadata, buffer_ptr, should_report_submit) =
             if let Some(frame) = frame_result {
-                let maybe_metadata = if frame.is_reused {
+                let is_new_frame = self
+                    .frame_telemetry
+                    .should_report(frame.timestamp, frame.is_reused);
+                let maybe_metadata = if is_new_frame {
+                    self.core_context.report_compositor_start(frame.timestamp)
+                } else {
                     self.core_context
                         .video_frame_metadata_for_timestamp(frame.timestamp)
-                } else {
-                    self.core_context.report_compositor_start(frame.timestamp)
                 };
                 if let Some(metadata) = maybe_metadata {
                     self.last_good_video_frame_metadata = VideoFrameMetadata {
@@ -376,7 +428,7 @@ impl StreamContext {
                     frame.timestamp,
                     self.last_good_video_frame_metadata,
                     frame.buffer_ptr,
-                    !frame.is_reused,
+                    is_new_frame && !frame.buffer_ptr.is_null(),
                 )
             } else {
                 (
@@ -398,21 +450,6 @@ impl StreamContext {
             .wait_image(xr::Duration::INFINITE)
             .unwrap();
 
-        let (flags, maybe_views) = self
-            .xr_session
-            .locate_views(
-                xr::ViewConfigurationType::PRIMARY_STEREO,
-                xr_vsync_time,
-                &self.stage_reference_space,
-            )
-            .unwrap();
-
-        let current_headset_views = if flags.contains(xr::ViewStateFlags::ORIENTATION_VALID) {
-            maybe_views
-        } else {
-            vec![crate::default_view(), crate::default_view()]
-        };
-
         // The poses and FoVs we received from the PC runtime, which may differ and/or include
         // altered FoVs based on settings and view conversions done for canting.
         let input_view_params = view_params;
@@ -428,6 +465,22 @@ impl StreamContext {
         // correctly, but if we do trust them, avoid doing rotation ourselves. Otherwise, rerender.
         // Ex: YVR/PFDMR has issues with aspect ratio mismatches and passthrough compositing.
         if self.use_custom_reprojection {
+            let xr_vsync_time = xr::Time::from_nanos(vsync_time.as_nanos() as _);
+            let (flags, maybe_views) = self
+                .xr_session
+                .locate_views(
+                    xr::ViewConfigurationType::PRIMARY_STEREO,
+                    xr_vsync_time,
+                    &self.stage_reference_space,
+                )
+                .unwrap();
+
+            let current_headset_views = if flags.contains(xr::ViewStateFlags::ORIENTATION_VALID) {
+                maybe_views
+            } else {
+                vec![crate::default_view(), crate::default_view()]
+            };
+
             output_view_params = [
                 ViewParams {
                     pose: crate::from_xr_pose(current_headset_views[0].pose),
@@ -465,14 +518,15 @@ impl StreamContext {
         self.swapchains[0].release_image().unwrap();
         self.swapchains[1].release_image().unwrap();
 
-        if is_fresh_frame
-            && !buffer_ptr.is_null()
-            && let Some(xr_now) = crate::xr_runtime_now(self.xr_session.instance())
-        {
-            self.core_context.report_submit(
-                timestamp,
-                vsync_time.saturating_sub(Duration::from_nanos(xr_now.as_nanos() as u64)),
+        if should_report_submit {
+            let vsync_queue = compute_vsync_queue(
+                crate::xr_runtime_now(self.xr_session.instance()),
+                vsync_time,
+                frame_interval,
+                frame_wait_end,
+                Instant::now(),
             );
+            self.core_context.report_submit(timestamp, vsync_queue);
         }
 
         let rect = xr::Rect2Di {
@@ -601,6 +655,7 @@ fn stream_input_loop(
             target_time,
             &int_ctx.hands_interaction[0],
             &mut last_controller_poses[0],
+            None,
             &mut last_palm_poses[0],
         );
         let right_hand_data = crate::interaction::get_hand_data(
@@ -611,6 +666,7 @@ fn stream_input_loop(
             target_time,
             &int_ctx.hands_interaction[1],
             &mut last_controller_poses[1],
+            None,
             &mut last_palm_poses[1],
         );
 
@@ -683,5 +739,92 @@ fn stream_input_loop(
 
         deadline += frame_interval / 3;
         thread::sleep(deadline.saturating_duration_since(Instant::now()));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn fallback_vsync_queue_subtracts_elapsed_render_time() {
+        let frame_interval = Duration::from_micros(14_285); // ~70 Hz
+        let frame_wait_end = Instant::now();
+        let submit_instant = frame_wait_end + Duration::from_micros(4_285);
+
+        let vsync_queue =
+            estimate_fallback_vsync_queue(frame_interval, frame_wait_end, submit_instant);
+
+        assert_eq!(vsync_queue, Duration::from_millis(10));
+    }
+
+    #[test]
+    fn fallback_vsync_queue_clamps_overrun_render_time_to_zero() {
+        let frame_interval = Duration::from_micros(14_285);
+        let frame_wait_end = Instant::now();
+        let submit_instant = frame_wait_end + Duration::from_millis(20);
+
+        let vsync_queue =
+            estimate_fallback_vsync_queue(frame_interval, frame_wait_end, submit_instant);
+
+        assert_eq!(vsync_queue, Duration::ZERO);
+    }
+
+    #[test]
+    fn fallback_vsync_queue_handles_zero_frame_interval() {
+        let frame_wait_end = Instant::now();
+        let submit_instant = frame_wait_end + Duration::from_millis(3);
+
+        assert_eq!(
+            estimate_fallback_vsync_queue(Duration::ZERO, frame_wait_end, submit_instant),
+            Duration::ZERO
+        );
+        assert_eq!(
+            estimate_fallback_vsync_queue(Duration::ZERO, frame_wait_end, frame_wait_end),
+            Duration::ZERO
+        );
+    }
+
+    #[test]
+    fn compute_vsync_queue_preserves_xr_runtime_now_when_available() {
+        let frame_interval = Duration::from_micros(14_285);
+        let frame_wait_end = Instant::now();
+        let submit_instant = frame_wait_end + Duration::from_millis(5);
+        let vsync_time = Duration::from_millis(1_020);
+        let xr_now = xr::Time::from_nanos(Duration::from_millis(1_013).as_nanos() as i64);
+
+        let from_xr = compute_vsync_queue(
+            Some(xr_now),
+            vsync_time,
+            frame_interval,
+            frame_wait_end,
+            submit_instant,
+        );
+        assert_eq!(from_xr, Duration::from_millis(7));
+
+        let from_fallback = compute_vsync_queue(
+            None,
+            vsync_time,
+            frame_interval,
+            frame_wait_end,
+            submit_instant,
+        );
+        assert_eq!(from_fallback, Duration::from_micros(9_285));
+    }
+
+    #[test]
+    fn repeated_or_reused_timestamp_skips_reporting_until_new_frame_or_reset() {
+        let mut telemetry = FrameTelemetryState::default();
+        let ts1 = Duration::from_millis(50);
+        let ts2 = Duration::from_millis(64);
+
+        assert!(telemetry.should_report(ts1, false));
+        assert!(!telemetry.should_report(ts1, false));
+        assert!(!telemetry.should_report(ts1, true));
+        assert!(!telemetry.should_report(ts2, true));
+        assert!(telemetry.should_report(ts2, false));
+
+        telemetry.reset();
+        assert!(telemetry.should_report(ts2, false));
     }
 }

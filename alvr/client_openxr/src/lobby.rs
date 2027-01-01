@@ -103,50 +103,58 @@ impl Lobby {
             vec![crate::default_view(), crate::default_view()]
         };
 
-        self.xr_session
-            .sync_actions(&[(&self.interaction_ctx.read().action_set).into()])
-            .ok();
+        let (left_hand_data, right_hand_data, additional_motions, body_skeleton) = {
+            let interaction_ctx = self.interaction_ctx.read();
 
-        // future_time doesn't have to be any particular value, just something after vsync_time
-        let future_time = vsync_time + Duration::from_millis(80);
-        let left_hand_data = interaction::get_hand_data(
-            &self.xr_session,
-            self.platform,
-            &self.reference_space,
-            vsync_time,
-            future_time,
-            &self.interaction_ctx.read().hands_interaction[0],
-            &mut Pose::default(),
-            &mut Pose::default(),
-        );
-        let right_hand_data = interaction::get_hand_data(
-            &self.xr_session,
-            self.platform,
-            &self.reference_space,
-            vsync_time,
-            future_time,
-            &self.interaction_ctx.read().hands_interaction[1],
-            &mut Pose::default(),
-            &mut Pose::default(),
-        );
+            self.xr_session
+                .sync_actions(&[(&interaction_ctx.action_set).into()])
+                .ok();
 
-        let mut additional_motions = vec![];
-        if let Some(source) = &self.interaction_ctx.read().body_source {
-            additional_motions.extend(
-                interaction::get_bd_motion_trackers(source, vsync_time)
-                    .iter()
-                    .map(|(_, motion)| *motion),
-            )
-        }
+            // future_time doesn't have to be any particular value, just something after vsync_time
+            let future_time = vsync_time + Duration::from_millis(80);
+            let left_hand_data = interaction::get_hand_data(
+                &self.xr_session,
+                self.platform,
+                &self.reference_space,
+                vsync_time,
+                future_time,
+                &interaction_ctx.hands_interaction[0],
+                &mut Pose::default(),
+                None,
+                &mut Pose::default(),
+            );
+            let right_hand_data = interaction::get_hand_data(
+                &self.xr_session,
+                self.platform,
+                &self.reference_space,
+                vsync_time,
+                future_time,
+                &interaction_ctx.hands_interaction[1],
+                &mut Pose::default(),
+                None,
+                &mut Pose::default(),
+            );
 
-        let body_skeleton = self
-            .interaction_ctx
-            .read()
-            .body_source
-            .as_ref()
-            .and_then(|source| {
+            let mut additional_motions = vec![];
+            if let Some(source) = &interaction_ctx.body_source {
+                additional_motions.extend(
+                    interaction::get_bd_motion_trackers(source, vsync_time)
+                        .iter()
+                        .map(|(_, motion)| *motion),
+                )
+            }
+
+            let body_skeleton = interaction_ctx.body_source.as_ref().and_then(|source| {
                 interaction::get_body_skeleton(source, &self.reference_space, vsync_time)
             });
+
+            (
+                left_hand_data,
+                right_hand_data,
+                additional_motions,
+                body_skeleton,
+            )
+        };
 
         let left_swapchain_idx = self.swapchains[0].acquire_image().unwrap();
         let right_swapchain_idx = self.swapchains[1].acquire_image().unwrap();

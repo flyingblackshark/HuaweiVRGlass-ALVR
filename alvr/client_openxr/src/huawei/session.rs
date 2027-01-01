@@ -1,7 +1,7 @@
 use super::{HUAWEI_REFRESH_RATE_HZ, activity, input, orthogonal_views_preserving_fov, runtime};
 use crate::{
     interaction::{self, InteractionContext, InteractionSourcesConfig},
-    stream::ParsedStreamConfig,
+    stream::{FrameTelemetryState, ParsedStreamConfig, compute_vsync_queue},
 };
 use alvr_client_core::{
     ClientCapabilities, ClientCoreContext, ClientCoreEvent,
@@ -73,9 +73,15 @@ pub fn run(native_window: *mut c_void) {
     };
 
     let mut exts = xr::ExtensionSet::default();
+    exts.ext_performance_settings = available_exts.ext_performance_settings;
     exts.khr_android_create_instance = available_exts.khr_android_create_instance;
     exts.khr_convert_timespec_time = available_exts.khr_convert_timespec_time;
     exts.khr_opengl_es_enable = true;
+
+    if activity::is_exit_requested() {
+        info!("Huawei Activity requested OpenXR shutdown before instance creation");
+        return;
+    }
 
     let xr_instance = match xr_entry.create_instance(&runtime::application_info(), &exts, &[]) {
         Ok(instance) => instance,
@@ -163,6 +169,10 @@ pub fn run(native_window: *mut c_void) {
     let mut event_storage = xr::EventDataBuffer::new();
     let mut last_view_params = [ViewParams::DUMMY; 2];
     let mut last_controller_poses = [Pose::default(); 2];
+    let mut controller_velocity_estimators = [input::HuaweiVelocityEstimator::default(); 2];
+    let mut head_velocity_estimator = input::HuaweiVelocityEstimator::default();
+    let mut last_poll_timestamp: Option<Duration> = None;
+    let mut frame_telemetry = FrameTelemetryState::default();
     let mut last_palm_poses = [Pose::default(); 2];
     let mut raw_left_stick = (0.5_f32, 0.5_f32);
     let mut raw_right_stick = (0.5_f32, 0.5_f32);
@@ -190,13 +200,33 @@ pub fn run(native_window: *mut c_void) {
                         xr_session.end().unwrap();
                     }
                     xr::SessionState::EXITING | xr::SessionState::LOSS_PENDING => {
-                        return;
+                        break;
                     }
                     _ => (),
                 },
-                xr::Event::InstanceLossPending(_) => return,
+                xr::Event::PerfSettingsEXT(event) => {
+                    info!(
+                        "Perf: from {:?} to {:?}, domain: {:?}/{:?}",
+                        event.from_level(),
+                        event.to_level(),
+                        event.domain(),
+                        event.sub_domain(),
+                    );
+                    core_ctx.report_openxr_perf_settings(
+                        &format!("{:?}", event.domain()),
+                        &format!("{:?}", event.sub_domain()),
+                        crate::perf_level_to_thermal_status(event.from_level()),
+                        crate::perf_level_to_thermal_status(event.to_level()),
+                    );
+                }
+                xr::Event::InstanceLossPending(_) => break,
                 _ => (),
             }
+        }
+
+        if activity::is_exit_requested() {
+            info!("Huawei Activity requested OpenXR shutdown");
+            break;
         }
 
         while let Some(event) = core_ctx.poll_event() {
@@ -223,11 +253,19 @@ pub fn run(native_window: *mut c_void) {
                         .select_sources(&InteractionSourcesConfig::new(&config));
                     stream_config = Some(parsed);
                     view_config_sent = false;
+                    head_velocity_estimator.reset();
+                    controller_velocity_estimators = [input::HuaweiVelocityEstimator::default(); 2];
+                    last_poll_timestamp = None;
+                    frame_telemetry.reset();
                 }
                 ClientCoreEvent::StreamingStopped => {
                     decoder_source = None;
                     stream_renderer = None;
                     stream_config = None;
+                    head_velocity_estimator.reset();
+                    controller_velocity_estimators = [input::HuaweiVelocityEstimator::default(); 2];
+                    last_poll_timestamp = None;
+                    frame_telemetry.reset();
                     swapchains =
                         create_swapchain_pair(&xr_session, default_view_resolution, GL_RGBA8);
                 }
@@ -239,21 +277,25 @@ pub fn run(native_window: *mut c_void) {
                 } => {
                     let int_ctx = interaction_context.read();
                     let hand_idx = usize::from(device_id != *HAND_LEFT_ID);
-                    let _ = int_ctx.hands_interaction[hand_idx]
+                    if let Err(err) = int_ctx.hands_interaction[hand_idx]
                         .vibration_action
                         .apply_feedback(
                             &xr_session,
                             xr::Path::NULL,
                             &xr::HapticVibration::new()
-                                .amplitude(amplitude)
-                                .frequency(frequency)
+                                .amplitude(amplitude.clamp(0.0, 1.0))
+                                .frequency(frequency.max(0.0))
                                 .duration(xr::Duration::from_nanos(duration.as_nanos() as i64)),
-                        );
+                        )
+                    {
+                        error!("Failed to apply Huawei haptic feedback: {err}");
+                    }
                 }
                 ClientCoreEvent::DecoderConfig { codec, config_nal } => {
                     if let Some(renderer) = &stream_renderer {
                         renderer.clear_hardware_buffer_cache();
                     }
+                    frame_telemetry.reset();
                     if let Some(cfg) = &stream_config {
                         match video_decoder::create_decoder(
                             VideoDecoderConfig {
@@ -300,21 +342,42 @@ pub fn run(native_window: *mut c_void) {
             continue;
         }
 
-        let frame_state = xr_frame_waiter.wait().unwrap();
-        xr_frame_stream.begin().unwrap();
+        let frame_state = match xr_frame_waiter.wait() {
+            Ok(state) => state,
+            Err(err) => {
+                error!("Huawei OpenXR frame wait failed: {err}");
+                break;
+            }
+        };
+        let frame_wait_end = Instant::now();
+        if activity::is_exit_requested() {
+            info!("Huawei Activity requested OpenXR shutdown after frame wait");
+            break;
+        }
+        if let Err(err) = xr_frame_stream.begin() {
+            error!("Huawei OpenXR frame begin failed: {err}");
+            break;
+        }
 
         if !frame_state.should_render {
-            xr_frame_stream
-                .end(
-                    frame_state.predicted_display_time,
-                    xr::EnvironmentBlendMode::OPAQUE,
-                    &[],
-                )
-                .unwrap();
+            if let Err(err) = xr_frame_stream.end(
+                frame_state.predicted_display_time,
+                xr::EnvironmentBlendMode::OPAQUE,
+                &[],
+            ) {
+                error!("Huawei OpenXR empty frame end failed: {err}");
+                break;
+            }
             continue;
         }
 
         let display_time = crate::from_xr_time(frame_state.predicted_display_time);
+        let predicted_period_nanos = frame_state.predicted_display_period.as_nanos();
+        let frame_interval = if predicted_period_nanos > 0 {
+            Duration::from_nanos(predicted_period_nanos as u64)
+        } else {
+            Duration::from_secs_f32(1.0 / HUAWEI_REFRESH_RATE_HZ)
+        };
 
         let (flags, views) = xr_session
             .locate_views(
@@ -343,13 +406,14 @@ pub fn run(native_window: *mut c_void) {
             }
         }
 
-        let frame_interval = Duration::from_secs_f32(1.0 / HUAWEI_REFRESH_RATE_HZ);
         let frame_poll_deadline = Instant::now() + frame_interval.mul_f32(0.8);
-        let (frame_timestamp, hardware_buffer, is_fresh_frame) =
+        let (frame_timestamp, hardware_buffer, should_report_frame) =
             if let Some(source) = &mut decoder_source
                 && let Some(frame) = source.get_frame_until(frame_poll_deadline)
             {
-                (frame.timestamp, frame.buffer_ptr, !frame.is_reused)
+                let should_report = frame_telemetry.should_report(frame.timestamp, frame.is_reused)
+                    && !frame.buffer_ptr.is_null();
+                (frame.timestamp, frame.buffer_ptr, should_report)
             } else {
                 (display_time, ptr::null_mut(), false)
             };
@@ -368,28 +432,63 @@ pub fn run(native_window: *mut c_void) {
                 core_ctx.send_buttons(buttons);
             }
 
+            let poll_time = input::estimate_render_poll_timestamp(
+                crate::xr_runtime_now(&xr_instance).map(crate::from_xr_time),
+                display_time,
+                frame_interval,
+                &mut last_poll_timestamp,
+            );
+            let target_time = poll_time + core_ctx.get_total_prediction_offset();
+            let poll_xr_time = crate::to_xr_time(poll_time);
+
             let mut device_motions = Vec::with_capacity(3);
-            if let Ok((head_loc, _)) =
-                view_space.relate(&stage_space, frame_state.predicted_display_time)
+            if let Ok((head_loc, head_vel)) = view_space.relate(&stage_space, poll_xr_time)
+                && head_loc
+                    .location_flags
+                    .contains(xr::SpaceLocationFlags::ORIENTATION_VALID)
             {
-                device_motions.push((
-                    *HEAD_ID,
-                    alvr_common::DeviceMotion {
-                        pose: crate::from_xr_pose(head_loc.pose),
-                        linear_velocity: alvr_common::glam::Vec3::ZERO,
-                        angular_velocity: alvr_common::glam::Vec3::ZERO,
-                    },
-                ));
+                let head_pose = crate::from_xr_pose(head_loc.pose);
+                if input::is_valid_pose(head_pose) {
+                    let runtime_linear = head_vel
+                        .velocity_flags
+                        .contains(xr::SpaceVelocityFlags::LINEAR_VALID)
+                        .then(|| crate::from_xr_vec3(head_vel.linear_velocity));
+                    let runtime_angular = head_vel
+                        .velocity_flags
+                        .contains(xr::SpaceVelocityFlags::ANGULAR_VALID)
+                        .then(|| crate::from_xr_vec3(head_vel.angular_velocity));
+                    let (fallback_linear, fallback_angular) =
+                        head_velocity_estimator.update_head(poll_time, head_pose);
+                    let (linear_velocity, angular_velocity) = input::sanitize_huawei_head_velocity(
+                        runtime_linear,
+                        runtime_angular,
+                        fallback_linear,
+                        fallback_angular,
+                    );
+                    device_motions.push((
+                        *HEAD_ID,
+                        alvr_common::DeviceMotion {
+                            pose: head_pose,
+                            linear_velocity,
+                            angular_velocity,
+                        },
+                    ));
+                } else {
+                    head_velocity_estimator.reset();
+                }
+            } else {
+                head_velocity_estimator.reset();
             }
             for (idx, device_id) in [(0, *HAND_LEFT_ID), (1, *HAND_RIGHT_ID)] {
                 let hand = interaction::get_hand_data(
                     &xr_session,
                     Platform::HuaweiVrGlass,
                     &stage_space,
-                    display_time,
-                    display_time,
+                    poll_time,
+                    target_time,
                     &int_ctx.hands_interaction[idx],
                     &mut last_controller_poses[idx],
+                    Some(&mut controller_velocity_estimators[idx]),
                     &mut last_palm_poses[idx],
                 );
                 if let Some(motion) = hand.grip_motion {
@@ -398,7 +497,7 @@ pub fn run(native_window: *mut c_void) {
             }
 
             core_ctx.send_tracking(TrackingData {
-                poll_timestamp: display_time,
+                poll_timestamp: target_time,
                 device_motions,
                 hand_skeletons: [None, None],
                 face: Default::default(),
@@ -451,18 +550,31 @@ pub fn run(native_window: *mut c_void) {
             .space(&stage_space)
             .views(&projection_views);
 
-        if is_fresh_frame && !hardware_buffer.is_null() {
+        if should_report_frame {
             core_ctx.report_compositor_start(frame_timestamp);
         }
-        xr_frame_stream
-            .end(
-                frame_state.predicted_display_time,
-                xr::EnvironmentBlendMode::OPAQUE,
-                &[&layer],
-            )
-            .unwrap();
-        if is_fresh_frame && !hardware_buffer.is_null() {
-            core_ctx.report_submit(frame_timestamp, Duration::ZERO);
+        if let Err(err) = xr_frame_stream.end(
+            frame_state.predicted_display_time,
+            xr::EnvironmentBlendMode::OPAQUE,
+            &[&layer],
+        ) {
+            error!("Huawei OpenXR frame end failed: {err}");
+            break;
         }
+        if should_report_frame {
+            let vsync_queue = compute_vsync_queue(
+                crate::xr_runtime_now(&xr_instance),
+                display_time,
+                frame_interval,
+                frame_wait_end,
+                Instant::now(),
+            );
+            core_ctx.report_submit(frame_timestamp, vsync_queue);
+        }
+    }
+
+    if session_running {
+        core_ctx.pause();
+        let _ = xr_session.end();
     }
 }

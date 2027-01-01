@@ -59,6 +59,10 @@ fn get_controller_offset(platform: Platform, is_right_hand: bool) -> Pose {
             position: Vec3::new(0.0, 0.0, 0.055),
             orientation: Quat::IDENTITY,
         },
+        Platform::HuaweiVrGlass => Pose {
+            position: Vec3::new(-0.005, -0.02, 0.04),
+            orientation: Quat::from_rotation_x(-35.0 * DEG_TO_RAD),
+        },
         _ => Pose::IDENTITY,
     };
 
@@ -778,6 +782,7 @@ pub fn get_hand_data(
     future_time: Duration,
     hand_source: &HandInteraction,
     last_controller_pose: &mut Pose,
+    controller_velocity_estimator: Option<&mut crate::huawei::input::HuaweiVelocityEstimator>,
     last_palm_pose: &mut Pose,
 ) -> HandData {
     let xr_time = crate::to_xr_time(time);
@@ -785,13 +790,14 @@ pub fn get_hand_data(
 
     let grip_motion = if platform.is_huawei() {
         // Huawei's legacy OpenXR runtime corrupts optional XrSpaceVelocity payloads; locate pose
-        // only and report zero velocity.
+        // only and estimate bounded controller velocities from consecutive valid poses.
         if hand_source
             .grip_action
             .is_active(xr_session, xr::Path::NULL)
             .unwrap_or(false)
             && let Ok(location) = hand_source.grip_space.locate(reference_space, xr_time)
         {
+            let mut finite_orientation = false;
             if location
                 .location_flags
                 .contains(xr::SpaceLocationFlags::ORIENTATION_VALID)
@@ -799,8 +805,10 @@ pub fn get_hand_data(
                 let orientation = crate::from_xr_quat(location.pose.orientation);
                 if orientation.is_finite() {
                     last_controller_pose.orientation = orientation;
+                    finite_orientation = true;
                 }
             }
+            let mut finite_position = false;
             if location
                 .location_flags
                 .contains(xr::SpaceLocationFlags::POSITION_VALID)
@@ -808,15 +816,32 @@ pub fn get_hand_data(
                 let position = crate::from_xr_vec3(location.pose.position);
                 if position.is_finite() {
                     last_controller_pose.position = position;
+                    finite_position = true;
                 }
             }
 
+            let pose = *last_controller_pose * hand_source.pose_offset;
+            let (linear_velocity, angular_velocity) =
+                if let Some(estimator) = controller_velocity_estimator {
+                    if finite_orientation && finite_position {
+                        estimator.update(time, pose)
+                    } else {
+                        estimator.reset();
+                        (Vec3::ZERO, Vec3::ZERO)
+                    }
+                } else {
+                    (Vec3::ZERO, Vec3::ZERO)
+                };
+
             Some(DeviceMotion {
-                pose: *last_controller_pose * hand_source.pose_offset,
-                linear_velocity: Vec3::ZERO,
-                angular_velocity: Vec3::ZERO,
+                pose,
+                linear_velocity,
+                angular_velocity,
             })
         } else {
+            if let Some(estimator) = controller_velocity_estimator {
+                estimator.reset();
+            }
             None
         }
     } else if hand_source
@@ -955,7 +980,7 @@ pub fn update_buttons(
     xr_session: &xr::Session<xr::OpenGlEs>,
     button_actions: &HashMap<u64, ButtonAction>,
 ) -> Vec<ButtonEntry> {
-    let mut button_entries = Vec::with_capacity(2);
+    let mut button_entries = Vec::new();
     for (id, action) in button_actions {
         match action {
             ButtonAction::Binary(action) => {
@@ -1172,4 +1197,34 @@ pub fn get_bd_motion_trackers(source: &BodyTracker, time: Duration) -> Vec<(u64,
     }
 
     Vec::new()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn huawei_controller_offset_is_non_identity_and_yz_mirrored() {
+        let left = get_controller_offset(Platform::HuaweiVrGlass, false);
+        let right = get_controller_offset(Platform::HuaweiVrGlass, true);
+
+        assert_ne!(left.position, Vec3::ZERO);
+        assert_ne!(left.orientation, Quat::IDENTITY);
+        assert!(left.position.is_finite());
+        assert!(left.orientation.is_finite());
+
+        assert_eq!(
+            right.position,
+            Vec3::new(-left.position.x, left.position.y, left.position.z)
+        );
+        assert_eq!(
+            right.orientation,
+            Quat::from_xyzw(
+                -left.orientation.x,
+                left.orientation.y,
+                left.orientation.z,
+                -left.orientation.w,
+            )
+        );
+    }
 }

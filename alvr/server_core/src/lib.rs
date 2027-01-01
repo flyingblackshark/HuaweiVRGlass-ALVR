@@ -28,7 +28,7 @@ use alvr_events::{EventType, HapticsEvent};
 use alvr_filesystem as afs;
 use alvr_packets::{
     BatteryInfo, ButtonEntry, ClientConnectionsAction, DecoderInitializationConfig, Haptics,
-    VideoPacketHeader,
+    ServerControlPacket, VideoPacketHeader,
 };
 use alvr_server_io::ServerSessionManager;
 use alvr_session::{CodecType, H264Profile, OpenvrProperty, Settings, SteamvrHmdInitConfig};
@@ -418,7 +418,11 @@ impl ServerCoreContext {
         };
         let changed = {
             let mut decoder_config = self.connection_context.decoder_config.lock();
-            let changed = decoder_config.as_ref() != Some(&new_config);
+            let changed = decoder_config.as_ref().is_none_or(|prev| {
+                prev.codec != new_config.codec
+                    || prev.config_buffer != new_config.config_buffer
+                    || prev.ext_str != new_config.ext_str
+            });
             *decoder_config = Some(new_config.clone());
             changed
         };

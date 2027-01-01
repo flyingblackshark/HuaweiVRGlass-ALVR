@@ -26,7 +26,14 @@ use interaction::{InteractionContext, InteractionSourcesConfig};
 use lobby::Lobby;
 use openxr as xr;
 use passthrough::PassthroughLayer;
-use std::{ffi::CStr, path::Path, rc::Rc, sync::Arc, thread, time::Duration};
+use std::{
+    ffi::CStr,
+    path::Path,
+    rc::Rc,
+    sync::Arc,
+    thread,
+    time::{Duration, Instant},
+};
 use stream::StreamContext;
 
 fn from_xr_vec3(v: xr::Vector3f) -> Vec3 {
@@ -466,6 +473,12 @@ pub fn entry_point() {
                             event.domain(),
                             event.sub_domain(),
                         );
+                        core_context.report_openxr_perf_settings(
+                            &format!("{:?}", event.domain()),
+                            &format!("{:?}", event.sub_domain()),
+                            perf_level_to_thermal_status(event.from_level()),
+                            perf_level_to_thermal_status(event.to_level()),
+                        );
                     }
                     xr::Event::InteractionProfileChanged(_)
                     | xr::Event::PassthroughStateChangedFB(_) => {
@@ -532,16 +545,16 @@ pub fn entry_point() {
                         let action =
                             &interaction_context.read().hands_interaction[idx].vibration_action;
 
-                        action
-                            .apply_feedback(
-                                &xr_session,
-                                xr::Path::NULL,
-                                &xr::HapticVibration::new()
-                                    .amplitude(amplitude.clamp(0.0, 1.0))
-                                    .frequency(frequency.max(0.0))
-                                    .duration(xr::Duration::from_nanos(duration.as_nanos() as _)),
-                            )
-                            .unwrap();
+                        if let Err(e) = action.apply_feedback(
+                            &xr_session,
+                            xr::Path::NULL,
+                            &xr::HapticVibration::new()
+                                .amplitude(amplitude.clamp(0.0, 1.0))
+                                .frequency(frequency.max(0.0))
+                                .duration(xr::Duration::from_nanos(duration.as_nanos() as _)),
+                        ) {
+                            error!("Failed to apply haptic feedback: {e}");
+                        }
                     }
                     ClientCoreEvent::DecoderConfig { codec, config_nal } => {
                         if let Some(stream) = &mut stream_context {
@@ -583,10 +596,11 @@ pub fn entry_point() {
             let frame_state = match xr_frame_waiter.wait() {
                 Ok(state) => state,
                 Err(e) => {
-                    error!("{e}");
-                    panic!();
+                    error!("OpenXR frame wait failed: {e}");
+                    break 'render_loop;
                 }
             };
+            let frame_wait_end = Instant::now();
             let frame_interval =
                 Duration::from_nanos(frame_state.predicted_display_period.as_nanos() as _);
             let vsync_time =
@@ -608,7 +622,7 @@ pub fn entry_point() {
 
             // todo: allow rendering lobby and stream layers at the same time and add cross fade
             let (layer, display_time) = if let Some(stream) = &mut stream_context {
-                stream.render(frame_interval, vsync_time)
+                stream.render(frame_interval, vsync_time, frame_wait_end)
             } else {
                 (lobby.render(vsync_time), vsync_time)
             };
@@ -647,6 +661,17 @@ pub fn entry_point() {
     // grapics_context is dropped here
 }
 
+pub(crate) fn perf_level_to_thermal_status(
+    level: xr::PerfSettingsNotificationLevelEXT,
+) -> alvr_system_info::ThermalStatus {
+    match level {
+        xr::PerfSettingsNotificationLevelEXT::NORMAL => alvr_system_info::ThermalStatus::None,
+        xr::PerfSettingsNotificationLevelEXT::WARNING => alvr_system_info::ThermalStatus::Moderate,
+        xr::PerfSettingsNotificationLevelEXT::IMPAIRED => alvr_system_info::ThermalStatus::Severe,
+        _ => alvr_system_info::ThermalStatus::Moderate,
+    }
+}
+
 #[allow(unused)]
 fn xr_runtime_now(xr_instance: &xr::Instance) -> Option<xr::Time> {
     xr_instance
@@ -660,6 +685,9 @@ fn xr_runtime_now(xr_instance: &xr::Instance) -> Option<xr::Time> {
 fn android_main(app: android_activity::AndroidApp) {
     use android_activity::{InputStatus, MainEvent, PollEvent};
 
+    alvr_client_core::init_logging();
+    alvr_system_info::configure_vr_window();
+
     if alvr_system_info::platform(None, None).is_huawei() {
         huawei::activity::run_android_main(app);
         return;
@@ -670,6 +698,10 @@ fn android_main(app: android_activity::AndroidApp) {
         let context = ndk_context::android_context();
         let vm = unsafe { jni::JavaVM::from_raw(context.vm().cast()) };
         vm.attach_current_thread(|_env| {
+            alvr_system_info::set_current_thread_priority(
+                "alvr-render",
+                alvr_system_info::AndroidThreadPriority::UrgentDisplay,
+            );
             entry_point();
 
             jni::errors::Result::Ok(())

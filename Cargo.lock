@@ -452,6 +452,7 @@ name = "alvr_server_openvr"
 version = "21.0.0-dev17"
 dependencies = [
  "alvr_common",
+ "alvr_events",
  "alvr_filesystem",
  "alvr_packets",
  "alvr_server_core",

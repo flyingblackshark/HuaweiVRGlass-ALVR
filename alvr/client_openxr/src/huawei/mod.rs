@@ -1,4 +1,4 @@
-#[cfg(target_os = "android")]
+#[cfg(any(target_os = "android", test))]
 pub mod activity;
 pub mod input;
 #[cfg(target_os = "android")]
