@@ -15,7 +15,6 @@ const MIN_RING_CAPACITY: usize = 1024;
 pub enum OutputPerformanceMode {
     LowLatency,
     None,
-    PowerSaving,
 }
 
 /// Choose an AAudio performance mode that balances latency and wakeup frequency

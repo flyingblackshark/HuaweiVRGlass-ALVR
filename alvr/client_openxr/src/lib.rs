@@ -110,7 +110,7 @@ fn to_perf_settings_level(level: PerformanceLevel) -> xr::PerfSettingsLevelEXT {
     }
 }
 
-fn set_performance_level(
+pub(crate) fn set_performance_level(
     xr_instance: &xr::Instance,
     xr_session: &xr::Session<xr::OpenGlEs>,
     domain: xr::PerfSettingsDomainEXT,

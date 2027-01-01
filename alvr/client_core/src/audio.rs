@@ -26,7 +26,6 @@ fn to_aaudio_performance_mode(mode: OutputPerformanceMode) -> AudioPerformanceMo
     match mode {
         OutputPerformanceMode::LowLatency => AudioPerformanceMode::LowLatency,
         OutputPerformanceMode::None => AudioPerformanceMode::None,
-        OutputPerformanceMode::PowerSaving => AudioPerformanceMode::PowerSaving,
     }
 }
 

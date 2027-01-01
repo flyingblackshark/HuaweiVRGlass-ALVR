@@ -1,5 +1,6 @@
 use super::{
-    HUAWEI_REFRESH_RATE_HZ, activity, diag_log, input, orthogonal_views_preserving_fov, runtime,
+    HUAWEI_REFRESH_RATE_HZ, activity, diag_log, input, orthogonal_views_preserving_fov, power,
+    runtime,
 };
 use crate::{
     interaction::{self, InteractionContext, InteractionSourcesConfig},
@@ -161,6 +162,29 @@ fn create_swapchain_pair(
         .map_err(|err| format!("enumerate right swapchain images failed: {err}"))?;
 
     Ok([left, right])
+}
+
+fn apply_power_hints(
+    xr_instance: &xr::Instance,
+    xr_session: &xr::Session<xr::OpenGlEs>,
+    update: power::PowerHintUpdate,
+) {
+    if let Some(cpu_level) = update.cpu {
+        crate::set_performance_level(
+            xr_instance,
+            xr_session,
+            xr::PerfSettingsDomainEXT::CPU,
+            cpu_level,
+        );
+    }
+    if let Some(gpu_level) = update.gpu {
+        crate::set_performance_level(
+            xr_instance,
+            xr_session,
+            xr::PerfSettingsDomainEXT::GPU,
+            gpu_level,
+        );
+    }
 }
 
 /// Self-contained OpenXR session loop for Huawei VR Glass using `alvr_huawei_graphics` directly.
@@ -327,7 +351,9 @@ fn run_inner(native_window: *mut c_void) -> Result<(), String> {
             (xr::ReferenceSpaceType::LOCAL, local_space)
         }
     };
-    diag_log(&format!("reference spaces ready: stage={stage_space_type:?}"));
+    diag_log(&format!(
+        "reference spaces ready: stage={stage_space_type:?}"
+    ));
 
     let lobby_renderer = HuaweiFramebufferRenderer::new(
         Rc::clone(&egl_context),
@@ -356,6 +382,7 @@ fn run_inner(native_window: *mut c_void) -> Result<(), String> {
     let mut frame_telemetry = FrameTelemetryState::default();
     let mut last_palm_poses = [Pose::default(); 2];
     let mut view_config_sent = false;
+    let mut power_hints = power::HuaweiPowerHintController::new();
     let mut logged_first_lobby_frame = false;
     let mut logged_first_stream_frame = false;
     let mut logged_first_decoded_frame = false;
@@ -377,6 +404,11 @@ fn run_inner(native_window: *mut c_void) -> Result<(), String> {
                             .begin(xr::ViewConfigurationType::PRIMARY_STEREO)
                             .map_err(|err| format!("xrBeginSession failed: {err}"))?;
                         session_running = true;
+                        apply_power_hints(
+                            &xr_instance,
+                            &xr_session,
+                            power_hints.set_streaming(false),
+                        );
                         core_ctx.resume();
                         diag_log("SessionState::READY -> session started");
                     }
@@ -442,7 +474,8 @@ fn run_inner(native_window: *mut c_void) -> Result<(), String> {
                     // Keep lobby swapchains alive (matching v0.5.0) so HxrSwapchain::~HxrSwapchain
                     // is never called while initializing the streaming swapchains.
                     let _ = xr_session.enumerate_swapchain_formats();
-                    stream_swapchains = Some(create_swapchain_pair(&xr_session, resolution, GL_RGBA8)?);
+                    stream_swapchains =
+                        Some(create_swapchain_pair(&xr_session, resolution, GL_RGBA8)?);
                     stream_renderer = Some(HuaweiStreamRenderer::new(
                         Rc::clone(&egl_context),
                         parsed.view_resolution,
@@ -477,6 +510,7 @@ fn run_inner(native_window: *mut c_void) -> Result<(), String> {
                     controller_velocity_estimators = [input::HuaweiVelocityEstimator::default(); 2];
                     last_poll_timestamp = None;
                     frame_telemetry.reset();
+                    apply_power_hints(&xr_instance, &xr_session, power_hints.set_streaming(true));
                 }
                 ClientCoreEvent::StreamingStopped => {
                     diag_log("StreamingStopped -> returning to lobby");
@@ -488,6 +522,7 @@ fn run_inner(native_window: *mut c_void) -> Result<(), String> {
                     controller_velocity_estimators = [input::HuaweiVelocityEstimator::default(); 2];
                     last_poll_timestamp = None;
                     frame_telemetry.reset();
+                    apply_power_hints(&xr_instance, &xr_session, power_hints.set_streaming(false));
                 }
                 ClientCoreEvent::Haptics {
                     device_id,
@@ -579,13 +614,30 @@ fn run_inner(native_window: *mut c_void) -> Result<(), String> {
                         }
                     }
                 }
-                ClientCoreEvent::RealTimeConfig(_) => {}
+                ClientCoreEvent::RealTimeConfig(config) => {
+                    apply_power_hints(
+                        &xr_instance,
+                        &xr_session,
+                        power_hints.set_real_time_config(
+                            config.cpu_performance_level,
+                            config.gpu_performance_level,
+                        ),
+                    );
+                }
             }
         }
 
         if !session_running {
             thread::sleep(Duration::from_millis(50));
             continue;
+        }
+
+        if xr_instance.exts().ext_performance_settings.is_some() {
+            apply_power_hints(
+                &xr_instance,
+                &xr_session,
+                power_hints.set_thermal_status(core_ctx.current_thermal_status()),
+            );
         }
 
         let frame_state = match huawei_wait_frame(&xr_session) {
@@ -652,16 +704,16 @@ fn run_inner(native_window: *mut c_void) -> Result<(), String> {
         }
 
         let frame_poll_deadline = Instant::now() + frame_interval.mul_f32(0.8);
-        let (frame_timestamp, hardware_buffer, should_report_frame) =
-            if let Some((_, source)) = &mut decoder
-                && let Some(frame) = source.get_frame_until(frame_poll_deadline)
-            {
-                let should_report = frame_telemetry.should_report(frame.timestamp, frame.is_reused)
-                    && !frame.buffer_ptr.is_null();
-                (frame.timestamp, frame.buffer_ptr, should_report)
-            } else {
-                (display_time, ptr::null_mut(), false)
-            };
+        let (frame_timestamp, hardware_buffer, should_report_frame) = if let Some((_, source)) =
+            &mut decoder
+            && let Some(frame) = source.get_frame_until(frame_poll_deadline)
+        {
+            let should_report = frame_telemetry.should_report(frame.timestamp, frame.is_reused)
+                && !frame.buffer_ptr.is_null();
+            (frame.timestamp, frame.buffer_ptr, should_report)
+        } else {
+            (display_time, ptr::null_mut(), false)
+        };
 
         if stream_renderer.is_some() {
             let int_ctx = interaction_context.read();
@@ -860,8 +912,7 @@ fn run_inner(native_window: *mut c_void) -> Result<(), String> {
         } else {
             frame_state.predicted_display_time
         };
-        if let Err(err) =
-            xr_frame_stream.end(end_time, xr::EnvironmentBlendMode::OPAQUE, &[&layer])
+        if let Err(err) = xr_frame_stream.end(end_time, xr::EnvironmentBlendMode::OPAQUE, &[&layer])
         {
             error!("Huawei OpenXR frame end failed: {err}");
             diag_log(&format!("xrEndFrame failed: {err}"));

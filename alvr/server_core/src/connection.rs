@@ -22,8 +22,8 @@ use alvr_events::{AdbEvent, ButtonEvent, EventType};
 use alvr_packets::{
     AUDIO, CONTROL, ClientConnectionResult, ClientConnectionsAction, ClientControlPacket,
     ClientNegotiatedStreamingConfig, ClientStatistics, HAPTICS, NegotiatedStreamingConfigExt,
-    RealTimeConfig, STATISTICS, ServerControlPacket, StreamConfigPacket, TRACKING, VIDEO,
-    VideoPacketHeader,
+    RealTimeConfig, STATISTICS, ServerControlPacket, StreamConfigPacket, TRACKING,
+    ThermalStatePayload, VIDEO, VideoPacketHeader,
 };
 use alvr_session::{
     BodyTrackingSinkConfig, CodecType, ControllersEmulationMode, FrameSize, H264Profile, Settings,
@@ -557,10 +557,8 @@ fn handle_direct_client_connection(
         );
 
         if auto_trust {
-            session_manager.update_client_connections(
-                client_hostname.clone(),
-                ClientConnectionsAction::Trust,
-            );
+            session_manager
+                .update_client_connections(client_hostname.clone(), ClientConnectionsAction::Trust);
         }
 
         session_manager
@@ -575,9 +573,7 @@ fn handle_direct_client_connection(
     }
 
     if !can_connect {
-        info!(
-            "Direct client {client_hostname} ({client_ip}) awaiting trust or already active"
-        );
+        info!("Direct client {client_hostname} ({client_ip}) awaiting trust or already active");
         return;
     }
 
@@ -1519,7 +1515,19 @@ fn connection_pipeline(
                             .send(ServerCoreEvent::ProximityState(headset_is_worn))
                             .ok();
                     }
-                    ClientControlPacket::Reserved(_) | ClientControlPacket::ReservedBuffer(_) => (),
+                    ClientControlPacket::Reserved(payload) => {
+                        if let Some(thermal) = ThermalStatePayload::from_reserved_str(&payload) {
+                            info!(
+                                "Client {client_hostname} thermal state update: {} (source: {})",
+                                thermal.status,
+                                thermal.source.as_deref().unwrap_or("unknown"),
+                            );
+                            ctx.bitrate_manager
+                                .lock()
+                                .report_thermal_status(thermal.status);
+                        }
+                    }
+                    ClientControlPacket::ReservedBuffer(_) => (),
                 }
 
                 disconnection_deadline = Instant::now() + KEEPALIVE_TIMEOUT;
