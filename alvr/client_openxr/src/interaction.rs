@@ -94,14 +94,21 @@ fn check_ext_object<T>(name: &str, result: xr::Result<T>) -> Option<T> {
 }
 
 pub enum ButtonAction {
-    Binary(xr::Action<bool>),
-    Scalar(xr::Action<f32>),
+    Binary {
+        action: xr::Action<bool>,
+        subaction_path: xr::Path,
+    },
+    Scalar {
+        action: xr::Action<f32>,
+        subaction_path: xr::Path,
+    },
 }
 
 pub struct HandInteraction {
     pub controllers_profile_id: u64,
     pub input_ids: HashSet<u64>,
     pub pose_offset: Pose,
+    pub subaction_path: xr::Path,
 
     pub grip_action: xr::Action<xr::Posef>,
     pub grip_space: xr::Space,
@@ -203,6 +210,12 @@ impl InteractionContext {
 
         let mut bindings = vec![];
 
+        let left_hand_path = xr_instance.string_to_path(HAND_LEFT_PATH).unwrap();
+        let right_hand_path = xr_instance.string_to_path(HAND_RIGHT_PATH).unwrap();
+        let left_hand_subaction_paths = [left_hand_path];
+        let right_hand_subaction_paths = [right_hand_path];
+        let both_hand_subaction_paths = [left_hand_path, right_hand_path];
+
         fn binding<'a, T: xr::ActionTy>(action: &'a xr::Action<T>, path: &str) -> xr::Binding<'a> {
             xr::Binding::new(action, action.instance().string_to_path(path).unwrap())
         }
@@ -225,96 +238,221 @@ impl InteractionContext {
 
         // Create actions:
 
-        let mut button_actions = HashMap::new();
         let button_set = CONTROLLER_PROFILE_INFO
             .get(&controllers_profile_id)
             .unwrap()
             .button_set
             .clone();
+        let mut huawei_action_counts = HashMap::new();
+        if platform.is_huawei() {
+            for button_id in &button_set {
+                let info = BUTTON_INFO.get(button_id).unwrap();
+                *huawei_action_counts
+                    .entry(huawei_action_name(info.path))
+                    .or_insert(0_usize) += 1;
+            }
+        }
+
+        let mut huawei_binary_actions = HashMap::<String, xr::Action<bool>>::new();
+        let mut huawei_scalar_actions = HashMap::<String, xr::Action<f32>>::new();
+        let mut button_actions = HashMap::new();
         for button_id in &button_set {
             let info = BUTTON_INFO.get(button_id).unwrap();
 
-            let name = info.path[1..].replace('/', "_");
+            let name = if platform.is_huawei() {
+                huawei_action_name(info.path)
+            } else {
+                info.path[1..].replace('/', "_")
+            };
             let display_name = format!(
                 "{}{}",
                 name[0..1].to_uppercase(),
                 name[1..].replace('_', " ")
             );
 
+            let subaction_path = if platform.is_huawei() {
+                if info.device_id == *HAND_LEFT_ID {
+                    left_hand_path
+                } else {
+                    right_hand_path
+                }
+            } else {
+                xr::Path::NULL
+            };
+            let subaction_paths = if platform.is_huawei()
+                && huawei_action_counts.get(&name).copied().unwrap_or(0) > 1
+            {
+                both_hand_subaction_paths.as_slice()
+            } else if subaction_path == xr::Path::NULL {
+                &[][..]
+            } else {
+                std::slice::from_ref(&subaction_path)
+            };
+
             let action = match info.button_type {
-                ButtonType::Binary => ButtonAction::Binary(
-                    action_set.create_action(&name, &display_name, &[]).unwrap(),
-                ),
-                ButtonType::Scalar => ButtonAction::Scalar(
-                    action_set.create_action(&name, &display_name, &[]).unwrap(),
-                ),
+                ButtonType::Binary => ButtonAction::Binary {
+                    action: if platform.is_huawei() {
+                        if let Some(action) = huawei_binary_actions.get(&name) {
+                            action.clone()
+                        } else {
+                            let action = action_set
+                                .create_action(&name, &display_name, subaction_paths)
+                                .unwrap();
+                            huawei_binary_actions.insert(name.clone(), action.clone());
+                            action
+                        }
+                    } else {
+                        action_set
+                            .create_action(&name, &display_name, subaction_paths)
+                            .unwrap()
+                    },
+                    subaction_path,
+                },
+                ButtonType::Scalar => ButtonAction::Scalar {
+                    action: if platform.is_huawei() {
+                        if let Some(action) = huawei_scalar_actions.get(&name) {
+                            action.clone()
+                        } else {
+                            let action = action_set
+                                .create_action(&name, &display_name, subaction_paths)
+                                .unwrap();
+                            huawei_scalar_actions.insert(name.clone(), action.clone());
+                            action
+                        }
+                    } else {
+                        action_set
+                            .create_action(&name, &display_name, subaction_paths)
+                            .unwrap()
+                    },
+                    subaction_path,
+                },
             };
             button_actions.insert(*button_id, action);
         }
 
-        let left_grip_action = action_set
-            .create_action("left_grip_pose", "Left grip pose", &[])
-            .unwrap();
-        let right_grip_action = action_set
-            .create_action("right_grip_pose", "Right grip pose", &[])
-            .unwrap();
+        let (left_grip_action, right_grip_action, left_aim_action, right_aim_action) =
+            if platform.is_huawei() {
+                // Huawei HVRSDK 3.5.x only accepts `/input/aim/pose` on 6DoF controllers and
+                // requires per-hand pose actions with explicit hand subaction paths.
+                let left_action = action_set
+                    .create_action(
+                        "left_controller_aim_pose",
+                        "Left controller aim pose",
+                        &left_hand_subaction_paths,
+                    )
+                    .unwrap();
+                let right_action = action_set
+                    .create_action(
+                        "right_controller_aim_pose",
+                        "Right controller aim pose",
+                        &right_hand_subaction_paths,
+                    )
+                    .unwrap();
+                (
+                    left_action.clone(),
+                    right_action.clone(),
+                    left_action,
+                    right_action,
+                )
+            } else {
+                (
+                    action_set
+                        .create_action("left_grip_pose", "Left grip pose", &[])
+                        .unwrap(),
+                    action_set
+                        .create_action("right_grip_pose", "Right grip pose", &[])
+                        .unwrap(),
+                    action_set
+                        .create_action("left_aim_pose", "Left aim pose", &[])
+                        .unwrap(),
+                    action_set
+                        .create_action("right_aim_pose", "Right aim pose", &[])
+                        .unwrap(),
+                )
+            };
 
-        let left_aim_action = action_set
-            .create_action("left_aim_pose", "Left aim pose", &[])
-            .unwrap();
-        let right_aim_action = action_set
-            .create_action("right_aim_pose", "Right aim pose", &[])
-            .unwrap();
-
-        let left_vibration_action = action_set
-            .create_action("left_hand_vibration", "Left hand vibration", &[])
-            .unwrap();
-        let right_vibration_action = action_set
-            .create_action("right_hand_vibration", "Right hand vibration", &[])
-            .unwrap();
+        let (left_vibration_action, right_vibration_action) = if platform.is_huawei() {
+            let action = action_set
+                .create_action(
+                    "controller_haptic",
+                    "Controller haptic",
+                    &both_hand_subaction_paths,
+                )
+                .unwrap();
+            (action.clone(), action)
+        } else {
+            (
+                action_set
+                    .create_action("left_hand_vibration", "Left hand vibration", &[])
+                    .unwrap(),
+                action_set
+                    .create_action("right_hand_vibration", "Right hand vibration", &[])
+                    .unwrap(),
+            )
+        };
 
         // Create action bindings:
 
         for (id, action) in &button_actions {
-            let path = &BUTTON_INFO.get(id).unwrap().path;
+            let standard_path = BUTTON_INFO.get(id).unwrap().path;
+            let path = if platform.is_huawei() {
+                remap_huawei_button_path(standard_path)
+            } else {
+                standard_path.to_owned()
+            };
             match action {
-                ButtonAction::Binary(action) => {
-                    bindings.push(binding(action, path));
+                ButtonAction::Binary { action, .. } => {
+                    bindings.push(binding(action, &path));
                 }
-                ButtonAction::Scalar(action) => {
-                    bindings.push(binding(action, path));
+                ButtonAction::Scalar { action, .. } => {
+                    bindings.push(binding(action, &path));
                 }
             }
         }
 
-        bindings.push(binding(
-            &left_grip_action,
-            "/user/hand/left/input/grip/pose",
-        ));
-        bindings.push(binding(
-            &right_grip_action,
-            "/user/hand/right/input/grip/pose",
-        ));
-
-        bindings.push(binding(&left_aim_action, "/user/hand/left/input/aim/pose"));
-        bindings.push(binding(
-            &right_aim_action,
-            "/user/hand/right/input/aim/pose",
-        ));
+        if platform.is_huawei() {
+            bindings.push(binding(&left_grip_action, "/user/hand/left/input/aim/pose"));
+            bindings.push(binding(
+                &right_grip_action,
+                "/user/hand/right/input/aim/pose",
+            ));
+        } else {
+            bindings.push(binding(
+                &left_grip_action,
+                "/user/hand/left/input/grip/pose",
+            ));
+            bindings.push(binding(
+                &right_grip_action,
+                "/user/hand/right/input/grip/pose",
+            ));
+            bindings.push(binding(&left_aim_action, "/user/hand/left/input/aim/pose"));
+            bindings.push(binding(
+                &right_aim_action,
+                "/user/hand/right/input/aim/pose",
+            ));
+        }
 
         bindings.push(binding(
             &left_vibration_action,
             "/user/hand/left/output/haptic",
         ));
         bindings.push(binding(
-            &right_vibration_action,
+            if platform.is_huawei() {
+                &left_vibration_action
+            } else {
+                &right_vibration_action
+            },
             "/user/hand/right/output/haptic",
         ));
 
-        let multimodal_handle = check_ext_object(
-            "MultimodalMeta",
-            MultimodalMeta::new(xr_session.clone(), xr_system),
-        );
+        let multimodal_handle = if platform.is_huawei() {
+            None
+        } else {
+            check_ext_object(
+                "MultimodalMeta",
+                MultimodalMeta::new(xr_session.clone(), xr_system),
+            )
+        };
 
         let mut left_detached_grip_action = None;
         let mut right_detached_grip_action = None;
@@ -361,18 +499,29 @@ impl InteractionContext {
             )
             .unwrap();
 
+        let left_space_subaction_path = if platform.is_huawei() {
+            left_hand_path
+        } else {
+            xr::Path::NULL
+        };
+        let right_space_subaction_path = if platform.is_huawei() {
+            right_hand_path
+        } else {
+            xr::Path::NULL
+        };
+
         let left_grip_space = left_grip_action
-            .create_space(&xr_session, xr::Path::NULL, xr::Posef::IDENTITY)
+            .create_space(&xr_session, left_space_subaction_path, xr::Posef::IDENTITY)
             .unwrap();
         let right_grip_space = right_grip_action
-            .create_space(&xr_session, xr::Path::NULL, xr::Posef::IDENTITY)
+            .create_space(&xr_session, right_space_subaction_path, xr::Posef::IDENTITY)
             .unwrap();
 
         let left_aim_space = left_aim_action
-            .create_space(&xr_session, xr::Path::NULL, xr::Posef::IDENTITY)
+            .create_space(&xr_session, left_space_subaction_path, xr::Posef::IDENTITY)
             .unwrap();
         let right_aim_space = right_aim_action
-            .create_space(&xr_session, xr::Path::NULL, xr::Posef::IDENTITY)
+            .create_space(&xr_session, right_space_subaction_path, xr::Posef::IDENTITY)
             .unwrap();
 
         let left_detached_grip_space = left_detached_grip_action.as_ref().map(|action| {
@@ -386,39 +535,48 @@ impl InteractionContext {
                 .unwrap()
         });
 
-        let left_hand_tracker = check_ext_object(
-            "HandTracker (left)",
-            xr_session.create_hand_tracker(xr::Hand::LEFT),
-        );
-        let right_hand_tracker = check_ext_object(
-            "HandTracker (right)",
-            xr_session.create_hand_tracker(xr::Hand::RIGHT),
-        );
+        let left_hand_tracker = if platform.is_huawei() {
+            None
+        } else {
+            check_ext_object(
+                "HandTracker (left)",
+                xr_session.create_hand_tracker(xr::Hand::LEFT),
+            )
+        };
+        let right_hand_tracker = if platform.is_huawei() {
+            None
+        } else {
+            check_ext_object(
+                "HandTracker (right)",
+                xr_session.create_hand_tracker(xr::Hand::RIGHT),
+            )
+        };
 
-        let eyes_combined =
-            if extra_extensions::supports_eye_gaze_interaction(&xr_session, xr_system) {
-                let action = action_set
-                    .create_action("combined_eye_gaze", "Combined eye gaze", &[])
-                    .unwrap();
+        let eyes_combined = if !platform.is_huawei()
+            && extra_extensions::supports_eye_gaze_interaction(&xr_session, xr_system)
+        {
+            let action = action_set
+                .create_action("combined_eye_gaze", "Combined eye gaze", &[])
+                .unwrap();
 
-                let res = xr_instance.suggest_interaction_profile_bindings(
-                    xr_instance
-                        .string_to_path("/interaction_profiles/ext/eye_gaze_interaction")
-                        .unwrap(),
-                    &[binding(&action, "/user/eyes_ext/input/gaze_ext/pose")],
-                );
-                if res.is_err() {
-                    warn!("Failed to register combined eye gaze input: {res:?}");
-                }
+            let res = xr_instance.suggest_interaction_profile_bindings(
+                xr_instance
+                    .string_to_path("/interaction_profiles/ext/eye_gaze_interaction")
+                    .unwrap(),
+                &[binding(&action, "/user/eyes_ext/input/gaze_ext/pose")],
+            );
+            if res.is_err() {
+                warn!("Failed to register combined eye gaze input: {res:?}");
+            }
 
-                let space = action
-                    .create_space(&xr_session, xr::Path::NULL, xr::Posef::IDENTITY)
-                    .unwrap();
+            let space = action
+                .create_space(&xr_session, xr::Path::NULL, xr::Posef::IDENTITY)
+                .unwrap();
 
-                Some((action, space))
-            } else {
-                None
-            };
+            Some((action, space))
+        } else {
+            None
+        };
 
         // Note: HTC facial tracking can only be created at startup before xrBeginSession. We don't
         // know the reason.
@@ -458,6 +616,7 @@ impl InteractionContext {
                     controllers_profile_id,
                     input_ids: button_set.clone(),
                     pose_offset: get_controller_offset(platform, false),
+                    subaction_path: left_space_subaction_path,
                     grip_action: left_grip_action,
                     grip_space: left_grip_space,
                     aim_action: left_aim_action,
@@ -471,6 +630,7 @@ impl InteractionContext {
                     controllers_profile_id,
                     input_ids: button_set,
                     pose_offset: get_controller_offset(platform, true),
+                    subaction_path: right_space_subaction_path,
                     grip_action: right_grip_action,
                     grip_space: right_grip_space,
                     aim_action: right_aim_action,
@@ -792,7 +952,7 @@ pub fn get_hand_data(
         // only and estimate bounded controller velocities from consecutive valid poses.
         if hand_source
             .grip_action
-            .is_active(xr_session, xr::Path::NULL)
+            .is_active(xr_session, hand_source.subaction_path)
             .unwrap_or(false)
             && let Ok(location) = hand_source.grip_space.locate(reference_space, xr_time)
         {
@@ -975,15 +1135,32 @@ pub fn get_hand_data(
     }
 }
 
+fn huawei_action_name(path: &str) -> String {
+    path[1..]
+        .replace('/', "_")
+        .replace("user_hand_left_", "user_hand_")
+        .replace("user_hand_right_", "user_hand_")
+}
+
+fn remap_huawei_button_path(standard_path: &str) -> String {
+    standard_path
+        .replace("/input/squeeze/", "/input/grip/")
+        .replace("/input/system/click", "/input/home/click")
+}
+
 pub fn update_buttons(
     xr_session: &xr::Session<xr::OpenGlEs>,
+    platform: Platform,
     button_actions: &HashMap<u64, ButtonAction>,
 ) -> Vec<ButtonEntry> {
     let mut button_entries = Vec::new();
     for (id, action) in button_actions {
         match action {
-            ButtonAction::Binary(action) => {
-                let Ok(state) = action.state(xr_session, xr::Path::NULL) else {
+            ButtonAction::Binary {
+                action,
+                subaction_path,
+            } => {
+                let Ok(state) = action.state(xr_session, *subaction_path) else {
                     continue;
                 };
 
@@ -994,8 +1171,20 @@ pub fn update_buttons(
                     });
                 }
             }
-            ButtonAction::Scalar(action) => {
-                let Ok(state) = action.state(xr_session, xr::Path::NULL) else {
+            ButtonAction::Scalar {
+                action,
+                subaction_path,
+            } => {
+                if platform.is_huawei()
+                    && (*id == *LEFT_THUMBSTICK_X_ID
+                        || *id == *LEFT_THUMBSTICK_Y_ID
+                        || *id == *RIGHT_THUMBSTICK_X_ID
+                        || *id == *RIGHT_THUMBSTICK_Y_ID)
+                {
+                    continue;
+                }
+
+                let Ok(state) = action.state(xr_session, *subaction_path) else {
                     continue;
                 };
 
@@ -1009,7 +1198,70 @@ pub fn update_buttons(
         }
     }
 
+    if platform.is_huawei() {
+        append_huawei_thumbstick_entries(
+            xr_session,
+            button_actions,
+            *LEFT_THUMBSTICK_X_ID,
+            *LEFT_THUMBSTICK_Y_ID,
+            &mut button_entries,
+        );
+        append_huawei_thumbstick_entries(
+            xr_session,
+            button_actions,
+            *RIGHT_THUMBSTICK_X_ID,
+            *RIGHT_THUMBSTICK_Y_ID,
+            &mut button_entries,
+        );
+    }
+
     button_entries
+}
+
+fn append_huawei_thumbstick_entries(
+    xr_session: &xr::Session<xr::OpenGlEs>,
+    button_actions: &HashMap<u64, ButtonAction>,
+    x_id: u64,
+    y_id: u64,
+    button_entries: &mut Vec<ButtonEntry>,
+) {
+    let Some(ButtonAction::Scalar {
+        action: x_action,
+        subaction_path: x_subaction_path,
+    }) = button_actions.get(&x_id)
+    else {
+        return;
+    };
+    let Some(ButtonAction::Scalar {
+        action: y_action,
+        subaction_path: y_subaction_path,
+    }) = button_actions.get(&y_id)
+    else {
+        return;
+    };
+    let Ok(x_state) = x_action.state(xr_session, *x_subaction_path) else {
+        return;
+    };
+    let Ok(y_state) = y_action.state(xr_session, *y_subaction_path) else {
+        return;
+    };
+
+    if !x_state.changed_since_last_sync && !y_state.changed_since_last_sync {
+        return;
+    }
+
+    let (x, y) =
+        crate::huawei::input::normalize_thumbstick(x_state.current_state, y_state.current_state);
+    button_entries.extend([
+        ButtonEntry {
+            path_id: x_id,
+            value: ButtonValue::Scalar(x),
+        },
+        ButtonEntry {
+            path_id: y_id,
+            value: ButtonValue::Scalar(y),
+        },
+    ]);
 }
 
 pub fn get_face_data(
@@ -1224,6 +1476,26 @@ mod tests {
                 left.orientation.z,
                 -left.orientation.w,
             )
+        );
+    }
+
+    #[test]
+    fn huawei_button_paths_and_action_names_match_hvrsdk() {
+        assert_eq!(
+            remap_huawei_button_path("/user/hand/left/input/squeeze/click"),
+            "/user/hand/left/input/grip/click"
+        );
+        assert_eq!(
+            remap_huawei_button_path("/user/hand/right/input/squeeze/value"),
+            "/user/hand/right/input/grip/value"
+        );
+        assert_eq!(
+            remap_huawei_button_path("/user/hand/right/input/system/click"),
+            "/user/hand/right/input/home/click"
+        );
+        assert_eq!(
+            huawei_action_name("/user/hand/left/input/trigger/value"),
+            huawei_action_name("/user/hand/right/input/trigger/value")
         );
     }
 }

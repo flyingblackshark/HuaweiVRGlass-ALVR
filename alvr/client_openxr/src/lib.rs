@@ -149,7 +149,7 @@ fn set_performance_level(
     }
 }
 
-#[cfg(feature = "graphics")]
+#[cfg(any(feature = "graphics", target_os = "android"))]
 fn default_view() -> xr::View {
     xr::View {
         pose: xr::Posef {
@@ -567,12 +567,12 @@ pub fn entry_point() {
                         amplitude,
                     } => {
                         let idx = if device_id == *HAND_LEFT_ID { 0 } else { 1 };
-                        let action =
-                            &interaction_context.read().hands_interaction[idx].vibration_action;
+                        let int_ctx = interaction_context.read();
+                        let hand_interaction = &int_ctx.hands_interaction[idx];
 
-                        if let Err(e) = action.apply_feedback(
+                        if let Err(e) = hand_interaction.vibration_action.apply_feedback(
                             &xr_session,
-                            xr::Path::NULL,
+                            hand_interaction.subaction_path,
                             &xr::HapticVibration::new()
                                 .amplitude(amplitude.clamp(0.0, 1.0))
                                 .frequency(frequency.max(0.0))
@@ -699,6 +699,19 @@ pub(crate) fn perf_level_to_thermal_status(
 
 #[allow(unused)]
 fn xr_runtime_now(xr_instance: &xr::Instance) -> Option<xr::Time> {
+    #[cfg(not(windows))]
+    if xr_instance.exts().khr_convert_timespec_time.is_none() {
+        return None;
+    }
+    #[cfg(windows)]
+    if xr_instance
+        .exts()
+        .khr_win32_convert_performance_counter_time
+        .is_none()
+    {
+        return None;
+    }
+
     xr_instance
         .now()
         .ok()

@@ -5,9 +5,15 @@ use alvr_common::{
 use alvr_packets::{ButtonEntry, ButtonValue};
 use std::time::Duration;
 
-const HUAWEI_THUMBSTICK_CENTER: f32 = 0.5;
-const HUAWEI_THUMBSTICK_RANGE_SCALE: f32 = 2.0;
-const HUAWEI_THUMBSTICK_DEADZONE: f32 = 0.12;
+// Huawei HVRSDK 3.5.0.82 (`HxrController::updateInputs`) already maps raw [0.0, 1.0] ADC
+// readings via `(raw - 0.5) * 2.0` into [-1.0, +1.0] before returning them from
+// `xrGetActionStateFloat` (with Y still inverted: up = -1.0, down = +1.0). Applying a second
+// `(v - 0.5) * 2.0` pins the resting thumbstick to the top-left corner (-0.707, +0.707).
+// Compensate for the measured hardware resting center (~(0.485, 0.455) => xr (-0.03, -0.09))
+// and apply a 14% radial deadzone remapped linearly back to [0.0, 1.0].
+const HUAWEI_THUMBSTICK_CENTER_OFFSET_X: f32 = 0.03;
+const HUAWEI_THUMBSTICK_CENTER_OFFSET_Y: f32 = 0.09;
+const HUAWEI_THUMBSTICK_DEADZONE: f32 = 0.14;
 
 const MIN_VELOCITY_DT_S: f32 = 1e-4;
 const MAX_VELOCITY_DT_S: f32 = 0.1;
@@ -23,11 +29,16 @@ pub const MAX_HEAD_ANGULAR_VELOCITY_RAD_S: f32 = 20.0;
 #[cfg_attr(not(target_os = "android"), allow(dead_code))]
 const DEFAULT_HUAWEI_FRAME_INTERVAL: Duration = Duration::from_nanos(14_285_714);
 
-/// Normalizes Huawei 6DoF controller thumbstick axes from [0.0, 1.0] (inverted Y, center 0.5)
-/// into standard [-1.0, 1.0] coordinates with a radial deadzone.
-pub fn normalize_thumbstick(raw_x: f32, raw_y: f32) -> (f32, f32) {
-    let x = ((raw_x - HUAWEI_THUMBSTICK_CENTER) * HUAWEI_THUMBSTICK_RANGE_SCALE).clamp(-1.0, 1.0);
-    let y = (-(raw_y - HUAWEI_THUMBSTICK_CENTER) * HUAWEI_THUMBSTICK_RANGE_SCALE).clamp(-1.0, 1.0);
+/// Normalizes Huawei 6DoF controller thumbstick axes returned by HVRSDK OpenXR (`[-1.0, 1.0]`,
+/// inverted Y) into standard `[-1.0, 1.0]` coordinates (up positive) with center calibration
+/// and a radial deadzone.
+pub fn normalize_thumbstick(xr_x: f32, xr_y: f32) -> (f32, f32) {
+    if !xr_x.is_finite() || !xr_y.is_finite() {
+        return (0.0, 0.0);
+    }
+
+    let x = (xr_x + HUAWEI_THUMBSTICK_CENTER_OFFSET_X).clamp(-1.0, 1.0);
+    let y = (-(xr_y + HUAWEI_THUMBSTICK_CENTER_OFFSET_Y)).clamp(-1.0, 1.0);
     let magnitude = (x * x + y * y).sqrt();
 
     if magnitude <= HUAWEI_THUMBSTICK_DEADZONE {
@@ -43,7 +54,7 @@ pub fn normalize_thumbstick(raw_x: f32, raw_y: f32) -> (f32, f32) {
 }
 
 /// Applies Huawei thumbstick normalization to raw scalar button updates in place.
-#[cfg_attr(not(target_os = "android"), allow(dead_code))]
+#[allow(dead_code)]
 pub fn normalize_thumbstick_entries(
     entries: &mut [ButtonEntry],
     raw_left: &mut (f32, f32),
@@ -298,29 +309,39 @@ mod tests {
 
     #[test]
     fn centers_huawei_range_and_inverts_y() {
-        assert_thumbstick((0.5, 0.5), (0.0, 0.0));
-        assert_thumbstick((0.0, 0.5), (-1.0, 0.0));
-        assert_thumbstick((1.0, 0.5), (1.0, 0.0));
-        assert_thumbstick((0.5, 0.0), (0.0, 1.0));
-        assert_thumbstick((0.5, 1.0), (0.0, -1.0));
+        // Resting center for HVRSDK 3.5.0.82 OpenXR [-1, 1] output
+        assert_thumbstick((-0.03, -0.09), (0.0, 0.0));
+        assert_thumbstick((0.0, 0.0), (0.0, 0.0));
+        // Cardinal full deflections
+        assert_thumbstick((-1.0, -0.09), (-0.96511626, 0.0));
+        assert_thumbstick((1.0, -0.09), (1.0, 0.0));
+        assert_thumbstick((-0.03, -1.09), (0.0, 1.0));
+        assert_thumbstick((-0.03, 0.91), (0.0, -1.0));
     }
 
     #[test]
     fn removes_observed_idle_drift_for_both_controllers() {
-        assert_thumbstick((0.4921208, 0.4589786), (0.0, 0.0));
-        assert_thumbstick((0.48212357, 0.44993356), (0.0, 0.0));
+        // Real HVRSDK 3.5.0.82 OpenXR resting samples captured on Huawei 6DoF controllers
+        assert_thumbstick((-0.058, -0.130), (0.0, 0.0));
+        assert_thumbstick((0.026, -0.120), (0.0, 0.0));
+        assert_thumbstick((-0.053, -0.143), (0.0, 0.0));
+        assert_thumbstick((-0.016, -0.082), (0.0, 0.0));
+        assert_thumbstick((-0.022, -0.079), (0.0, 0.0));
+        // Non-finite inputs are rejected safely
+        assert_thumbstick((f32::NAN, 0.0), (0.0, 0.0));
+        assert_thumbstick((0.0, f32::INFINITY), (0.0, 0.0));
     }
 
     #[test]
     fn applies_a_radial_deadzone_and_clamps_the_outer_range() {
-        let (x, y) = normalize_thumbstick(1.0, 0.0);
+        let (x, y) = normalize_thumbstick(1.0, -1.0);
         let magnitude = (x * x + y * y).sqrt();
 
         assert_near(magnitude, 1.0);
-        assert_near(x, std::f32::consts::FRAC_1_SQRT_2);
-        assert_near(y, std::f32::consts::FRAC_1_SQRT_2);
+        assert!(x > 0.65 && x < 0.78);
+        assert!(y > 0.62 && y < 0.76);
 
-        let (x, y) = normalize_thumbstick(0.75, 0.5);
+        let (x, y) = normalize_thumbstick(0.47, -0.09);
         assert!(x > 0.0 && x < 0.5);
         assert_near(y, 0.0);
     }
