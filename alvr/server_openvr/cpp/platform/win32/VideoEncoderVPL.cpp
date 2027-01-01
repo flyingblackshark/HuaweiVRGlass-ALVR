@@ -18,6 +18,9 @@ constexpr UINT INTEL_VENDOR_ID = 0x8086;
 constexpr mfxU32 SYNC_TIMEOUT_MS = 1000;
 constexpr mfxU32 MIN_BITSTREAM_BUFFER_BYTES = 4 * 1024 * 1024;
 constexpr int MAX_DEVICE_BUSY_RETRIES = 100;
+// Fixed BRCParamMultiplier covers TargetKbps/MaxKbps up to 65535 * 16 = 1,048,560 Kbps (> 1 Gbps)
+// without changing the multiplier at runtime during MFXVideoENCODE_Reset.
+constexpr mfxU16 FIXED_BRC_PARAM_MULTIPLIER = 16;
 
 inline mfxU16 Align16(int value) { return static_cast<mfxU16>((value + 15) & ~15); }
 
@@ -116,6 +119,7 @@ VideoEncoderVPL::VideoEncoderVPL(std::shared_ptr<CD3DRender> d3dRender, int widt
     , m_extCodingOption2 {}
     , m_extVideoSignalInfo {}
     , m_extAv1BitstreamParam {}
+    , m_extEncoderResetOption {}
     , m_bitstream {} { }
 
 VideoEncoderVPL::~VideoEncoderVPL() { Shutdown(); }
@@ -203,6 +207,18 @@ void VideoEncoderVPL::Initialize() {
             );
         }
 
+        // Seed initial bitrate and framerate from the active session when available,
+        // falling back to 30 Mbps / Settings refresh rate if not yet ready.
+        auto initialParams = GetDynamicEncoderParams();
+        if (initialParams.updated) {
+            if (initialParams.bitrate_bps > 0) {
+                m_bitrateBps = initialParams.bitrate_bps;
+            }
+            if (std::isfinite(initialParams.framerate) && initialParams.framerate >= 1.0f) {
+                m_refreshRate = static_cast<int>(std::lround(initialParams.framerate));
+            }
+        }
+
         FillEncodeParams(m_bitrateBps, static_cast<uint32_t>(m_refreshRate));
 
         sts = MFXVideoENCODE_Init(m_session, &m_encodeParams);
@@ -220,14 +236,17 @@ void VideoEncoderVPL::Initialize() {
         }
         m_encoderInitialized = true;
 
-        // Query actual encoder parameters to size output bitstream buffer safely.
-        mfxVideoParam actualParams = {};
-        sts = MFXVideoENCODE_GetVideoParam(m_session, &actualParams);
+        // Synchronize driver-adjusted parameters back into m_encodeParams so subsequent
+        // MFXVideoENCODE_Reset calls never pass stale values, then size the bitstream buffer.
+        SyncEncodeParams();
+
         mfxU32 requiredBytes = MIN_BITSTREAM_BUFFER_BYTES;
-        if (sts >= MFX_ERR_NONE && actualParams.mfx.BufferSizeInKB > 0) {
-            mfxU32 multiplier = std::max<mfxU32>(1, actualParams.mfx.BRCParamMultiplier);
-            mfxU32 vbvBytes = static_cast<mfxU32>(actualParams.mfx.BufferSizeInKB) * multiplier * 1000;
-            requiredBytes = std::max<mfxU32>(requiredBytes, vbvBytes * 4);
+        if (m_encodeParams.mfx.BufferSizeInKB > 0) {
+            uint64_t multiplier = std::max<uint64_t>(1, m_encodeParams.mfx.BRCParamMultiplier);
+            uint64_t vbvBytes
+                = static_cast<uint64_t>(m_encodeParams.mfx.BufferSizeInKB) * multiplier * 1000ULL;
+            uint64_t scaledBytes = std::min<uint64_t>(vbvBytes * 4ULL, UINT32_MAX);
+            requiredBytes = std::max<mfxU32>(requiredBytes, static_cast<mfxU32>(scaledBytes));
         }
         m_bitstreamBuf.resize(requiredBytes);
         m_bitstream = {};
@@ -516,30 +535,79 @@ void VideoEncoderVPL::InitVideoProcessor() {
     }
 }
 
-void VideoEncoderVPL::ConfigureBitrateAndVbv(uint64_t bitrateBps, uint32_t framerate) {
+void VideoEncoderVPL::ConfigureBitrateAndVbv(
+    uint64_t bitrateBps, uint32_t framerate, bool configureVbv
+) {
     const uint32_t safeFramerate = std::max<uint32_t>(1, framerate);
     const uint64_t bitrateKbps = std::max<uint64_t>(100, (bitrateBps + 500) / 1000);
-    const double frameBytes = (static_cast<double>(bitrateBps) / safeFramerate) / 8.0;
-    const uint64_t vbvKB
-        = std::max<uint64_t>(32, static_cast<uint64_t>(std::ceil(frameBytes * 1.1 / 1000.0)));
-    const uint64_t initialDelayKB = std::max<uint64_t>(16, vbvKB / 2);
 
-    const uint64_t maxParam = std::max({ bitrateKbps, vbvKB, initialDelayKB });
-    const mfxU16 multiplier
-        = (maxParam > 65535) ? static_cast<mfxU16>((maxParam + 65534) / 65535) : 1;
+    mfxU16 multiplier = FIXED_BRC_PARAM_MULTIPLIER;
+    if (configureVbv) {
+        const double frameBytes = (static_cast<double>(bitrateBps) / safeFramerate) / 8.0;
+        const uint64_t vbvKB
+            = std::max<uint64_t>(32, static_cast<uint64_t>(std::ceil(frameBytes * 1.1 / 1000.0)));
+        const uint64_t initialDelayKB = std::max<uint64_t>(16, vbvKB / 2);
 
-    m_encodeParams.mfx.BRCParamMultiplier = multiplier;
-    m_encodeParams.mfx.TargetKbps
-        = static_cast<mfxU16>(std::max<uint64_t>(1, bitrateKbps / multiplier));
-    m_encodeParams.mfx.MaxKbps = m_encodeParams.mfx.TargetKbps;
-    m_encodeParams.mfx.BufferSizeInKB
-        = static_cast<mfxU16>(std::max<uint64_t>(1, vbvKB / multiplier));
-    m_encodeParams.mfx.InitialDelayInKB = static_cast<mfxU16>(std::min<uint64_t>(
-        m_encodeParams.mfx.BufferSizeInKB,
-        std::max<uint64_t>(1, initialDelayKB / multiplier)
-    ));
+        m_encodeParams.mfx.BRCParamMultiplier = multiplier;
+        const uint64_t scaledVbv = (vbvKB + multiplier - 1) / multiplier;
+        m_encodeParams.mfx.BufferSizeInKB
+            = static_cast<mfxU16>(std::clamp<uint64_t>(scaledVbv, 1, 65535));
+        const uint64_t scaledInitialDelay = (initialDelayKB + multiplier - 1) / multiplier;
+        m_encodeParams.mfx.InitialDelayInKB = static_cast<mfxU16>(std::clamp<uint64_t>(
+            scaledInitialDelay, 1, static_cast<uint64_t>(m_encodeParams.mfx.BufferSizeInKB)
+        ));
+    } else {
+        multiplier = std::max<mfxU16>(1, m_encodeParams.mfx.BRCParamMultiplier);
+    }
+
+    const mfxU16 quantizedKbps = static_cast<mfxU16>(
+        std::clamp<uint64_t>((bitrateKbps + multiplier / 2) / multiplier, 1, 65535)
+    );
+    m_encodeParams.mfx.TargetKbps = quantizedKbps;
+    m_encodeParams.mfx.MaxKbps = quantizedKbps;
     m_encodeParams.mfx.FrameInfo.FrameRateExtN = safeFramerate;
     m_encodeParams.mfx.FrameInfo.FrameRateExtD = 1;
+}
+
+void VideoEncoderVPL::SyncEncodeParams() {
+    mfxVideoParam syncedParams = m_encodeParams;
+    syncedParams.ExtParam = m_extBuffers.empty() ? nullptr : m_extBuffers.data();
+    syncedParams.NumExtParam = static_cast<mfxU16>(m_extBuffers.size());
+
+    mfxStatus sts = MFXVideoENCODE_GetVideoParam(m_session, &syncedParams);
+    if (sts >= MFX_ERR_NONE) {
+        m_encodeParams = syncedParams;
+        m_encodeParams.ExtParam = m_extBuffers.empty() ? nullptr : m_extBuffers.data();
+        m_encodeParams.NumExtParam = static_cast<mfxU16>(m_extBuffers.size());
+        if (sts > MFX_ERR_NONE) {
+            Debug(
+                "VideoEncoderVPL: MFXVideoENCODE_GetVideoParam warning: %s (%d)\n",
+                MfxStatusToString(sts),
+                sts
+            );
+        }
+        return;
+    }
+
+    Debug(
+        "VideoEncoderVPL: MFXVideoENCODE_GetVideoParam with ExtParam returned %s (%d); retrying "
+        "without ExtParam\n",
+        MfxStatusToString(sts),
+        sts
+    );
+    mfxVideoParam baseParams = {};
+    sts = MFXVideoENCODE_GetVideoParam(m_session, &baseParams);
+    if (sts >= MFX_ERR_NONE) {
+        m_encodeParams = baseParams;
+        m_encodeParams.ExtParam = m_extBuffers.empty() ? nullptr : m_extBuffers.data();
+        m_encodeParams.NumExtParam = static_cast<mfxU16>(m_extBuffers.size());
+    } else {
+        Warn(
+            "VideoEncoderVPL: MFXVideoENCODE_GetVideoParam failed: %s (%d)\n",
+            MfxStatusToString(sts),
+            sts
+        );
+    }
 }
 
 void VideoEncoderVPL::FillEncodeParams(uint64_t bitrateBps, uint32_t framerate) {
@@ -550,6 +618,7 @@ void VideoEncoderVPL::FillEncodeParams(uint64_t bitrateBps, uint32_t framerate) 
     m_extCodingOption2 = {};
     m_extVideoSignalInfo = {};
     m_extAv1BitstreamParam = {};
+    m_extEncoderResetOption = {};
     m_extBuffers.clear();
 
     m_encodeParams.IOPattern = MFX_IOPATTERN_IN_VIDEO_MEMORY;
@@ -644,7 +713,7 @@ void VideoEncoderVPL::FillEncodeParams(uint64_t bitrateBps, uint32_t framerate) 
     m_encodeParams.mfx.FrameInfo.AspectRatioW = 1;
     m_encodeParams.mfx.FrameInfo.AspectRatioH = 1;
 
-    ConfigureBitrateAndVbv(bitrateBps, framerate);
+    ConfigureBitrateAndVbv(bitrateBps, framerate, true);
 
     // Extension buffers for AVC / HEVC
     if (m_codec == ALVR_CODEC_H264 || m_codec == ALVR_CODEC_HEVC) {
@@ -702,9 +771,36 @@ void VideoEncoderVPL::UpdateBitrateAndFramerate(uint64_t bitrateBps, uint32_t fr
     m_bitrateBps = bitrateBps;
     m_refreshRate = static_cast<int>(std::max<uint32_t>(1, framerate));
 
-    ConfigureBitrateAndVbv(m_bitrateBps, static_cast<uint32_t>(m_refreshRate));
+    const mfxU16 prevTargetKbps = m_encodeParams.mfx.TargetKbps;
+    const mfxU16 prevMaxKbps = m_encodeParams.mfx.MaxKbps;
+    const mfxU32 prevFrameRateExtN = m_encodeParams.mfx.FrameInfo.FrameRateExtN;
+    const mfxU32 prevFrameRateExtD = m_encodeParams.mfx.FrameInfo.FrameRateExtD;
+
+    ConfigureBitrateAndVbv(m_bitrateBps, static_cast<uint32_t>(m_refreshRate), false);
+
+    if (m_encodeParams.mfx.TargetKbps == prevTargetKbps && m_encodeParams.mfx.MaxKbps == prevMaxKbps
+        && m_encodeParams.mfx.FrameInfo.FrameRateExtN == prevFrameRateExtN
+        && m_encodeParams.mfx.FrameInfo.FrameRateExtD == prevFrameRateExtD) {
+        return;
+    }
+
+    m_extEncoderResetOption = {};
+    m_extEncoderResetOption.Header.BufferId = MFX_EXTBUFF_ENCODER_RESET_OPTION;
+    m_extEncoderResetOption.Header.BufferSz = sizeof(mfxExtEncoderResetOption);
+    m_extEncoderResetOption.StartNewSequence = MFX_CODINGOPTION_OFF;
+
+    std::vector<mfxExtBuffer*> resetExtBuffers = m_extBuffers;
+    resetExtBuffers.push_back(&m_extEncoderResetOption.Header);
+
+    m_encodeParams.ExtParam = resetExtBuffers.data();
+    m_encodeParams.NumExtParam = static_cast<mfxU16>(resetExtBuffers.size());
 
     mfxStatus sts = MFXVideoENCODE_Reset(m_session, &m_encodeParams);
+
+    // Restore persistent extension buffer list without the reset-only buffer.
+    m_encodeParams.ExtParam = m_extBuffers.empty() ? nullptr : m_extBuffers.data();
+    m_encodeParams.NumExtParam = static_cast<mfxU16>(m_extBuffers.size());
+
     if (sts >= MFX_ERR_NONE) {
         if (sts > MFX_ERR_NONE) {
             Debug(
@@ -712,6 +808,7 @@ void VideoEncoderVPL::UpdateBitrateAndFramerate(uint64_t bitrateBps, uint32_t fr
                 MfxStatusToString(sts),
                 sts
             );
+            SyncEncodeParams();
         }
         return;
     }
@@ -733,7 +830,15 @@ void VideoEncoderVPL::UpdateBitrateAndFramerate(uint64_t bitrateBps, uint32_t fr
         );
         return;
     }
+    if (sts > MFX_ERR_NONE) {
+        Warn(
+            "VideoEncoderVPL: MFXVideoENCODE_Init after reset returned warning: %s (%d)\n",
+            MfxStatusToString(sts),
+            sts
+        );
+    }
     m_encoderInitialized = true;
+    SyncEncodeParams();
     m_forceNextIdr = true;
 }
 
