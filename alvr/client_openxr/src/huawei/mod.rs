@@ -1,6 +1,8 @@
 #[cfg(any(target_os = "android", test))]
 pub mod activity;
 pub mod input;
+#[cfg(any(target_os = "android", test))]
+pub mod power;
 #[cfg(target_os = "android")]
 pub mod runtime;
 #[cfg(target_os = "android")]

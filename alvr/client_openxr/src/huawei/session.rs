@@ -1,4 +1,6 @@
-use super::{HUAWEI_REFRESH_RATE_HZ, activity, input, orthogonal_views_preserving_fov, runtime};
+use super::{
+    HUAWEI_REFRESH_RATE_HZ, activity, input, orthogonal_views_preserving_fov, power, runtime,
+};
 use crate::{
     interaction::{self, InteractionContext, InteractionSourcesConfig},
     stream::{FrameTelemetryState, ParsedStreamConfig, compute_vsync_queue},
@@ -50,6 +52,29 @@ fn create_swapchain_pair(
     let _ = right.enumerate_images().unwrap();
 
     [left, right]
+}
+
+fn apply_power_hints(
+    xr_instance: &xr::Instance,
+    xr_session: &xr::Session<xr::OpenGlEs>,
+    update: power::PowerHintUpdate,
+) {
+    if let Some(cpu_level) = update.cpu {
+        crate::set_performance_level(
+            xr_instance,
+            xr_session,
+            xr::PerfSettingsDomainEXT::CPU,
+            cpu_level,
+        );
+    }
+    if let Some(gpu_level) = update.gpu {
+        crate::set_performance_level(
+            xr_instance,
+            xr_session,
+            xr::PerfSettingsDomainEXT::GPU,
+            gpu_level,
+        );
+    }
 }
 
 /// Self-contained OpenXR session loop for Huawei VR Glass using `alvr_huawei_graphics` directly.
@@ -177,6 +202,7 @@ pub fn run(native_window: *mut c_void) {
     let mut raw_left_stick = (0.5_f32, 0.5_f32);
     let mut raw_right_stick = (0.5_f32, 0.5_f32);
     let mut view_config_sent = false;
+    let mut power_hints = power::HuaweiPowerHintController::new();
 
     loop {
         if activity::is_exit_requested() {
@@ -192,6 +218,11 @@ pub fn run(native_window: *mut c_void) {
                             .begin(xr::ViewConfigurationType::PRIMARY_STEREO)
                             .unwrap();
                         session_running = true;
+                        apply_power_hints(
+                            &xr_instance,
+                            &xr_session,
+                            power_hints.set_streaming(false),
+                        );
                         core_ctx.resume();
                     }
                     xr::SessionState::STOPPING => {
@@ -257,6 +288,7 @@ pub fn run(native_window: *mut c_void) {
                     controller_velocity_estimators = [input::HuaweiVelocityEstimator::default(); 2];
                     last_poll_timestamp = None;
                     frame_telemetry.reset();
+                    apply_power_hints(&xr_instance, &xr_session, power_hints.set_streaming(true));
                 }
                 ClientCoreEvent::StreamingStopped => {
                     decoder_source = None;
@@ -266,6 +298,7 @@ pub fn run(native_window: *mut c_void) {
                     controller_velocity_estimators = [input::HuaweiVelocityEstimator::default(); 2];
                     last_poll_timestamp = None;
                     frame_telemetry.reset();
+                    apply_power_hints(&xr_instance, &xr_session, power_hints.set_streaming(false));
                     swapchains =
                         create_swapchain_pair(&xr_session, default_view_resolution, GL_RGBA8);
                 }
@@ -333,7 +366,16 @@ pub fn run(native_window: *mut c_void) {
                         }
                     }
                 }
-                ClientCoreEvent::RealTimeConfig(_) => {}
+                ClientCoreEvent::RealTimeConfig(config) => {
+                    apply_power_hints(
+                        &xr_instance,
+                        &xr_session,
+                        power_hints.set_real_time_config(
+                            config.cpu_performance_level,
+                            config.gpu_performance_level,
+                        ),
+                    );
+                }
             }
         }
 
@@ -341,6 +383,12 @@ pub fn run(native_window: *mut c_void) {
             thread::sleep(Duration::from_millis(50));
             continue;
         }
+
+        apply_power_hints(
+            &xr_instance,
+            &xr_session,
+            power_hints.set_thermal_status(core_ctx.current_thermal_status()),
+        );
 
         let frame_state = match xr_frame_waiter.wait() {
             Ok(state) => state,
@@ -407,16 +455,16 @@ pub fn run(native_window: *mut c_void) {
         }
 
         let frame_poll_deadline = Instant::now() + frame_interval.mul_f32(0.8);
-        let (frame_timestamp, hardware_buffer, should_report_frame) =
-            if let Some(source) = &mut decoder_source
-                && let Some(frame) = source.get_frame_until(frame_poll_deadline)
-            {
-                let should_report = frame_telemetry.should_report(frame.timestamp, frame.is_reused)
-                    && !frame.buffer_ptr.is_null();
-                (frame.timestamp, frame.buffer_ptr, should_report)
-            } else {
-                (display_time, ptr::null_mut(), false)
-            };
+        let (frame_timestamp, hardware_buffer, should_report_frame) = if let Some(source) =
+            &mut decoder_source
+            && let Some(frame) = source.get_frame_until(frame_poll_deadline)
+        {
+            let should_report = frame_telemetry.should_report(frame.timestamp, frame.is_reused)
+                && !frame.buffer_ptr.is_null();
+            (frame.timestamp, frame.buffer_ptr, should_report)
+        } else {
+            (display_time, ptr::null_mut(), false)
+        };
 
         if stream_renderer.is_some() {
             let int_ctx = interaction_context.read();

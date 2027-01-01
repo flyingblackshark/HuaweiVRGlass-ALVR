@@ -398,6 +398,7 @@ version = "21.0.0-dev17"
 dependencies = [
  "alvr_common",
  "alvr_session",
+ "alvr_system_info",
  "regex",
  "serde",
  "serde_json",
@@ -416,6 +417,7 @@ dependencies = [
  "alvr_server_io",
  "alvr_session",
  "alvr_sockets",
+ "alvr_system_info",
  "ash",
  "axum",
  "chrono",

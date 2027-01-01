@@ -333,6 +333,13 @@ impl ClientCoreContext {
         }
     }
 
+    pub fn current_thermal_status(&self) -> alvr_system_info::ThermalStatus {
+        self.connection_context
+            .thermal_monitor
+            .lock()
+            .current_status()
+    }
+
     pub fn report_submit(&self, timestamp: Duration, vsync_queue: Duration) {
         dbg_client_core!("report_submit");
 
