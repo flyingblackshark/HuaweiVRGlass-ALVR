@@ -253,6 +253,9 @@ void Hmd::StartStreaming() {
     vr::VRDriverInput()->UpdateBooleanComponent(m_proximity, true, 0.0);
 
     if (m_streamComponentsInitialized) {
+        if (m_encoder) {
+            m_encoder->OnStreamStart();
+        }
         return;
     }
 
