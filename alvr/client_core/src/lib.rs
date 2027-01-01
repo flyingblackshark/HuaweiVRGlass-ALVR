@@ -16,6 +16,9 @@ mod thermal;
 #[cfg(target_os = "android")]
 mod audio;
 
+#[cfg(any(target_os = "android", test))]
+mod audio_buffer;
+
 pub mod video_decoder;
 
 use alvr_common::{

@@ -1,29 +1,75 @@
-use alvr_audio::Device;
+use crate::audio_buffer::{
+    IngestEvent, OutputPerformanceMode, PlaybackShared, playback_channel,
+    select_output_performance_mode, spsc_channel,
+};
 use alvr_common::{
+    ConnectionError,
     anyhow::{Result, bail},
+    info,
     parking_lot::Mutex,
+    warn,
 };
 use alvr_session::AudioBufferingConfig;
 use alvr_sockets::{StreamReceiver, StreamSender};
 use ndk::audio::{
     AudioCallbackResult, AudioDirection, AudioError, AudioFormat, AudioInputPreset,
-    AudioPerformanceMode, AudioSharingMode, AudioStreamBuilder,
+    AudioPerformanceMode, AudioSharingMode, AudioStream, AudioStreamBuilder,
 };
-use std::{
-    collections::VecDeque,
-    mem, slice,
-    sync::{Arc, mpsc},
-    time::Duration,
-};
+use std::{mem, slice, sync::Arc, thread, time::Duration};
 
-const INPUT_SAMPLES_MAX_BUFFER_COUNT: usize = 20;
-const INPUT_RECV_TIMEOUT: Duration = Duration::from_millis(20);
+const DEFAULT_INPUT_SAMPLE_RATE: u32 = 48_000;
+const INPUT_RING_DURATION_MS: usize = 200;
+const INPUT_POLL_INTERVAL: Duration = Duration::from_millis(5);
+const RECEIVE_TIMEOUT: Duration = Duration::from_millis(500);
+
+fn to_aaudio_performance_mode(mode: OutputPerformanceMode) -> AudioPerformanceMode {
+    match mode {
+        OutputPerformanceMode::LowLatency => AudioPerformanceMode::LowLatency,
+        OutputPerformanceMode::None => AudioPerformanceMode::None,
+        OutputPerformanceMode::PowerSaving => AudioPerformanceMode::PowerSaving,
+    }
+}
+
+/// Probe the native AAudio input sample rate once without initializing `cpal`/Oboe.
+/// Falls back to 48 kHz if the device or permissions prevent opening an input stream.
+pub fn probe_input_sample_rate() -> u32 {
+    let stream_res = AudioStreamBuilder::new().and_then(|builder| {
+        builder
+            .direction(AudioDirection::Input)
+            .channel_count(1)
+            .format(AudioFormat::PCM_I16)
+            .input_preset(AudioInputPreset::VoiceCommunication)
+            .sharing_mode(AudioSharingMode::Shared)
+            .open_stream()
+    });
+
+    match stream_res {
+        Ok(stream) => {
+            let rate = stream.sample_rate();
+            if rate >= 8_000 {
+                info!("Probed native AAudio input sample rate: {rate} Hz");
+                rate as u32
+            } else {
+                warn!(
+                    "AAudio input probe returned invalid sample rate {rate}, falling back to {DEFAULT_INPUT_SAMPLE_RATE} Hz"
+                );
+                DEFAULT_INPUT_SAMPLE_RATE
+            }
+        }
+        Err(e) => {
+            warn!(
+                "Failed to probe AAudio input sample rate ({e}), falling back to {DEFAULT_INPUT_SAMPLE_RATE} Hz"
+            );
+            DEFAULT_INPUT_SAMPLE_RATE
+        }
+    }
+}
 
 #[allow(unused_variables)]
 pub fn record_audio_blocking(
     is_running: Arc<dyn Fn() -> bool + Send + Sync>,
     mut sender: StreamSender<()>,
-    device: &Device,
+    sample_rate: u32,
     channels_count: u16,
     mute: bool,
 ) -> Result<()> {
@@ -32,12 +78,15 @@ pub fn record_audio_blocking(
         "This code only supports mono microphone input"
     );
 
-    let sample_rate = alvr_audio::input_sample_rate(device)?;
+    if sample_rate < 8_000 {
+        bail!("Invalid microphone sample rate: {sample_rate}");
+    }
 
     let error = Arc::new(Mutex::new(None::<AudioError>));
 
-    let (samples_sender, samples_receiver) =
-        mpsc::sync_channel::<Vec<u8>>(INPUT_SAMPLES_MAX_BUFFER_COUNT);
+    let ring_capacity_bytes =
+        (sample_rate as usize * INPUT_RING_DURATION_MS / 1000) * mem::size_of::<i16>();
+    let (mut ring_producer, mut ring_consumer) = spsc_channel::<u8>(ring_capacity_bytes);
 
     let stream = AudioStreamBuilder::new()?
         .direction(AudioDirection::Input)
@@ -48,19 +97,19 @@ pub fn record_audio_blocking(
         .performance_mode(AudioPerformanceMode::LowLatency)
         .sharing_mode(AudioSharingMode::Shared)
         .data_callback(Box::new(move |_, data_ptr, frames_count| {
-            let buffer_size = frames_count as usize * mem::size_of::<i16>();
-
-            let sample_buffer =
-                unsafe { slice::from_raw_parts(data_ptr as *mut u8, buffer_size) }.to_vec();
-
-            // it will block only when the channel is full
-            samples_sender.send(sample_buffer).ok();
+            if frames_count > 0 {
+                let buffer_size = frames_count as usize * mem::size_of::<i16>();
+                let sample_bytes =
+                    unsafe { slice::from_raw_parts(data_ptr as *const u8, buffer_size) };
+                // Lock-free, non-blocking copy into pre-allocated ring buffer.
+                ring_producer.push_slice(sample_bytes);
+            }
 
             AudioCallbackResult::Continue
         }))
         .error_callback({
             let error = Arc::clone(&error);
-            Box::new(move |_, e| *error.lock() = Some(e.into()))
+            Box::new(move |_, e| *error.lock() = Some(e))
         })
         .open_stream()?;
 
@@ -74,9 +123,23 @@ pub fn record_audio_blocking(
 
     stream.request_start()?;
 
+    let chunk_bytes = ((sample_rate as usize / 100).max(64)) * mem::size_of::<i16>();
+    let mut send_buffer = vec![0u8; chunk_bytes];
+
     while is_running() && error.lock().is_none() {
-        while let Ok(sample_buffer) = samples_receiver.recv_timeout(INPUT_RECV_TIMEOUT) {
-            sender.send_header_with_payload(&(), &sample_buffer).ok();
+        let available = ring_consumer.len();
+        // Keep transfers aligned to 16-bit PCM sample boundaries.
+        let aligned_to_read =
+            (available.min(send_buffer.len()) / mem::size_of::<i16>()) * mem::size_of::<i16>();
+        if aligned_to_read > 0 {
+            let read = ring_consumer.pop_slice(&mut send_buffer[..aligned_to_read]);
+            if read > 0 {
+                sender
+                    .send_header_with_payload(&(), &send_buffer[..read])
+                    .ok();
+            }
+        } else {
+            thread::sleep(INPUT_POLL_INTERVAL);
         }
     }
 
@@ -90,10 +153,65 @@ pub fn record_audio_blocking(
     Ok(())
 }
 
-#[allow(unused_variables)]
+fn open_output_stream(
+    shared: Arc<PlaybackShared>,
+    error: Arc<Mutex<Option<AudioError>>>,
+    sample_rate: u32,
+    performance_mode: AudioPerformanceMode,
+    format: AudioFormat,
+) -> Result<AudioStream> {
+    let mut consumer = shared.make_consumer();
+
+    let builder = AudioStreamBuilder::new()?
+        .direction(AudioDirection::Output)
+        .channel_count(2)
+        .sample_rate(sample_rate as _)
+        .format(format)
+        .performance_mode(performance_mode)
+        .sharing_mode(AudioSharingMode::Shared)
+        .data_callback(match format {
+            AudioFormat::PCM_I16 => Box::new(move |_, data_ptr, frames_count| {
+                if frames_count > 0 {
+                    let out_frames = unsafe {
+                        slice::from_raw_parts_mut(data_ptr as *mut i16, frames_count as usize * 2)
+                    };
+                    consumer.render_i16(out_frames);
+                }
+                AudioCallbackResult::Continue
+            }),
+            AudioFormat::PCM_Float => Box::new(move |_, data_ptr, frames_count| {
+                if frames_count > 0 {
+                    let out_frames = unsafe {
+                        slice::from_raw_parts_mut(data_ptr as *mut f32, frames_count as usize * 2)
+                    };
+                    consumer.render_f32(out_frames);
+                }
+                AudioCallbackResult::Continue
+            }),
+            other => bail!("Unsupported requested AAudio output format: {other:?}"),
+        })
+        .error_callback(Box::new(move |_, e| *error.lock() = Some(e)));
+
+    let stream = builder.open_stream()?;
+
+    // If configuration changed, the stream must be restarted
+    if stream.channel_count() != 2
+        || stream.sample_rate() != sample_rate as i32
+        || stream.format() != format
+    {
+        bail!(
+            "Invalid audio configuration (channels={}, rate={}, format={:?})",
+            stream.channel_count(),
+            stream.sample_rate(),
+            stream.format()
+        );
+    }
+
+    Ok(stream)
+}
+
 pub fn play_audio_loop(
     is_running: impl Fn() -> bool,
-    device: &Device,
     channels_count: u16,
     sample_rate: u32,
     config: AudioBufferingConfig,
@@ -103,71 +221,70 @@ pub fn play_audio_loop(
 
     // the client sends invalid sample rates sometimes, and we crash if we try and use one
     // (batch_frames_count ends up zero and the audio callback gets confused)
-    if sample_rate < 8000 {
+    if sample_rate < 8_000 {
         bail!("Invalid audio sample rate");
     }
 
-    let batch_frames_count = sample_rate as usize * config.batch_ms as usize / 1000;
+    let fade_frames_count = (sample_rate as usize * config.batch_ms as usize / 1000).max(1);
     let average_buffer_frames_count =
         sample_rate as usize * config.average_buffering_ms as usize / 1000;
 
-    let sample_buffer = Arc::new(Mutex::new(VecDeque::new()));
-    let error = Arc::new(Mutex::new(None));
+    let (mut producer, shared) =
+        playback_channel(2, fade_frames_count, average_buffer_frames_count);
+    let error = Arc::new(Mutex::new(None::<AudioError>));
 
-    let stream = AudioStreamBuilder::new()?
-        .direction(AudioDirection::Output)
-        .channel_count(2)
-        .sample_rate(sample_rate as _)
-        .format(AudioFormat::PCM_Float)
-        .frames_per_data_callback(batch_frames_count as _)
-        .performance_mode(AudioPerformanceMode::LowLatency)
-        .sharing_mode(AudioSharingMode::Shared)
-        .data_callback({
-            let sample_buffer = Arc::clone(&sample_buffer);
-            Box::new(move |_, data_ptr, frames_count| {
-                assert!(frames_count == batch_frames_count as i32);
+    let perf_mode = to_aaudio_performance_mode(select_output_performance_mode(&config));
 
-                let samples = alvr_audio::get_next_frame_batch(
-                    &mut *sample_buffer.lock(),
-                    2,
-                    batch_frames_count as _,
-                );
+    let stream = match open_output_stream(
+        Arc::clone(&shared),
+        Arc::clone(&error),
+        sample_rate,
+        perf_mode,
+        AudioFormat::PCM_I16,
+    ) {
+        Ok(stream) => stream,
+        Err(e) => {
+            warn!("Failed to open PCM_I16 AAudio output stream ({e}), falling back to PCM_Float");
+            open_output_stream(
+                Arc::clone(&shared),
+                Arc::clone(&error),
+                sample_rate,
+                perf_mode,
+                AudioFormat::PCM_Float,
+            )?
+        }
+    };
 
-                let out_frames = unsafe {
-                    // 2 channels
-                    slice::from_raw_parts_mut(data_ptr as *mut f32, frames_count as usize * 2)
-                };
-                out_frames.copy_from_slice(&samples);
-
-                AudioCallbackResult::Continue
-            })
-        })
-        .error_callback({
-            let error = Arc::clone(&error);
-            Box::new(move |_, e| *error.lock() = Some(e))
-        })
-        .open_stream()?;
-
-    // If configuration changed, the stream must be restarted
-    if stream.channel_count() != 2
-        || stream.sample_rate() != sample_rate as i32
-        || stream.format() != AudioFormat::PCM_Float
-        || stream.frames_per_data_callback() != Some(batch_frames_count as _)
-    {
-        bail!("Invalid audio configuration");
-    }
+    info!(
+        "Opened AAudio output stream: format={:?}, rate={}Hz, perf_mode={:?}, frames_per_burst={}, buffer_capacity={}",
+        stream.format(),
+        stream.sample_rate(),
+        stream.performance_mode(),
+        stream.frames_per_burst(),
+        stream.buffer_capacity_in_frames()
+    );
 
     stream.request_start()?;
 
-    alvr_audio::receive_samples_loop(
-        || is_running() && error.lock().is_none(),
-        receiver,
-        sample_buffer,
-        2,
-        batch_frames_count,
-        average_buffer_frames_count,
-    )
-    .ok();
+    while is_running() && error.lock().is_none() {
+        let data = match receiver.recv(RECEIVE_TIMEOUT) {
+            Ok(data) => data,
+            Err(ConnectionError::TryAgain(_)) => continue,
+            Err(ConnectionError::Other(_)) => break,
+        };
+        let Ok((_, packet)) = data.get() else {
+            break;
+        };
+
+        match producer.ingest_packet(packet, data.had_packet_loss()) {
+            IngestEvent::Normal => {}
+            IngestEvent::PacketLoss => info!("Audio packet loss!"),
+            IngestEvent::Recovered => info!("Audio recovered"),
+            IngestEvent::Overflow { buffered_frames } => {
+                info!("Audio buffer overflow! size: {buffered_frames}");
+            }
+        }
+    }
 
     // Note: request_stop() is asynchronous, and must be called always, even on error
     stream.request_stop()?;

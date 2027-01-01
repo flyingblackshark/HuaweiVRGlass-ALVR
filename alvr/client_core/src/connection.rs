@@ -295,7 +295,9 @@ fn connection_pipeline(
 
     *connection_state_lock = ConnectionState::Connecting;
 
-    // TODO: Don't fetch cpal sample rate, get directly from AAudio
+    #[cfg(target_os = "android")]
+    let microphone_sample_rate = audio::probe_input_sample_rate();
+    #[cfg(not(target_os = "android"))]
     let microphone_sample_rate =
         alvr_audio::input_sample_rate(&alvr_audio::new_input(None).to_con()?).to_con()?;
 
@@ -520,6 +522,7 @@ fn connection_pipeline(
     // ---------- GAME AUDIO STREAM ----------
 
     let game_audio_thread = if let Switch::Enabled(config) = settings.audio.game_audio {
+        #[cfg(not(target_os = "android"))]
         let device = alvr_audio::new_output(None).to_con()?;
 
         let mut game_audio_receiver =
@@ -528,14 +531,24 @@ fn connection_pipeline(
             let ctx = Arc::clone(&ctx);
             move || {
                 while is_streaming(&ctx) {
-                    alvr_common::show_err(audio::play_audio_loop(
+                    #[cfg(target_os = "android")]
+                    let res = audio::play_audio_loop(
+                        || is_streaming(&ctx),
+                        2,
+                        negotiated_config.game_audio_sample_rate,
+                        config.buffering.clone(),
+                        &mut game_audio_receiver,
+                    );
+                    #[cfg(not(target_os = "android"))]
+                    let res = audio::play_audio_loop(
                         || is_streaming(&ctx),
                         &device,
                         2,
                         negotiated_config.game_audio_sample_rate,
                         config.buffering.clone(),
                         &mut game_audio_receiver,
-                    ));
+                    );
+                    alvr_common::show_err(res);
                 }
             }
         })
@@ -546,6 +559,7 @@ fn connection_pipeline(
     // ---------- MICROPHONE STREAM ----------
 
     let microphone_thread = if matches!(settings.audio.microphone, Switch::Enabled(_)) {
+        #[cfg(not(target_os = "android"))]
         let device = alvr_audio::new_input(None).to_con()?;
 
         let microphone_sender = socket.request_stream(AUDIO, preferred_transports.microphone);
@@ -554,13 +568,23 @@ fn connection_pipeline(
             move || {
                 while is_streaming(&ctx) {
                     let ctx = Arc::clone(&ctx);
-                    match audio::record_audio_blocking(
+                    #[cfg(target_os = "android")]
+                    let res = audio::record_audio_blocking(
+                        Arc::new(move || is_streaming(&ctx)),
+                        microphone_sender.clone(),
+                        microphone_sample_rate,
+                        1,
+                        false,
+                    );
+                    #[cfg(not(target_os = "android"))]
+                    let res = audio::record_audio_blocking(
                         Arc::new(move || is_streaming(&ctx)),
                         microphone_sender.clone(),
                         &device,
                         1,
                         false,
-                    ) {
+                    );
+                    match res {
                         Ok(()) => break,
                         Err(e) => {
                             error!("Audio record error: {e}");
