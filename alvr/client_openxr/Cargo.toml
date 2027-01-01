@@ -8,10 +8,14 @@ license.workspace = true
 [lib]
 crate-type = ["cdylib"]
 
+[features]
+default = ["graphics"]
+graphics = ["dep:alvr_graphics", "alvr_client_core/graphics"]
+
 [dependencies]
 alvr_common.workspace = true
-alvr_client_core.workspace = true
-alvr_graphics.workspace = true
+alvr_client_core = { workspace = true, default-features = false, features = ["link-stdcpp-shared"] }
+alvr_graphics = { workspace = true, optional = true }
 alvr_packets.workspace = true
 alvr_session.workspace = true
 alvr_system_info.workspace = true
@@ -40,6 +44,10 @@ path = "../../build/alvr_client_android/debug.keystore"
 keystore_password = "alvrclient"
 
 [package.metadata.android.signing.distribution]
+path = "../../build/alvr_client_android/debug.keystore"
+keystore_password = "alvrclient"
+
+[package.metadata.android.signing.distribution-huawei]
 path = "../../build/alvr_client_android/debug.keystore"
 keystore_password = "alvrclient"
 

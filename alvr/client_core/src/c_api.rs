@@ -5,8 +5,8 @@ use crate::{
     video_decoder::{self, VideoDecoderConfig, VideoDecoderSource},
 };
 use alvr_common::{
-    AlvrCodecType, AlvrFov, AlvrFoveatedEncodingParams, AlvrPose, AlvrQuat, AlvrViewParams,
-    DeviceMotion, Pose, ViewParams,
+    AlvrCodecType, AlvrFoveatedEncodingParams, AlvrPose, AlvrQuat, AlvrViewParams, DeviceMotion,
+    Pose,
     anyhow::Result,
     debug, error,
     glam::{UVec2, Vec2, Vec3},
@@ -14,18 +14,22 @@ use alvr_common::{
     parking_lot::Mutex,
     warn,
 };
+#[cfg(feature = "graphics")]
+use alvr_common::{AlvrFov, ViewParams};
+#[cfg(feature = "graphics")]
 use alvr_graphics::{
     GraphicsContext, HandData, LobbyRenderer, LobbyViewParams, SDR_FORMAT_GL, StreamRenderer,
     StreamViewParams,
 };
 use alvr_packets::{ButtonEntry, ButtonValue, FaceData, TrackingData};
-use alvr_session::{CodecType, MediacodecPropType, MediacodecProperty, UpscalingConfig};
+#[cfg(feature = "graphics")]
+use alvr_session::UpscalingConfig;
+use alvr_session::{CodecType, MediacodecPropType, MediacodecProperty};
+#[cfg(feature = "graphics")]
+use std::{cell::RefCell, rc::Rc};
 use std::{
-    cell::RefCell,
     ffi::{CStr, CString, c_char, c_void},
-    ptr,
-    rc::Rc,
-    slice,
+    ptr, slice,
     time::{Duration, Instant},
 };
 
@@ -602,240 +606,246 @@ pub extern "C" fn alvr_report_submit(target_timestamp_ns: u64, vsync_queue_ns: u
 
 // OpenGL-related interface
 
-thread_local! {
-    static GRAPHICS_CONTEXT: RefCell<Option<Rc<GraphicsContext>>> = const { RefCell::new(None) };
-    static LOBBY_RENDERER: RefCell<Option<LobbyRenderer>> = const { RefCell::new(None) };
-    static STREAM_RENDERER: RefCell<Option<StreamRenderer>> = const { RefCell::new(None) };
-}
+#[cfg(feature = "graphics")]
+mod opengl {
+    use super::*;
 
-#[repr(C)]
-pub struct AlvrLobbyViewParams {
-    swapchain_index: u32,
-    view_params: AlvrViewParams,
-}
+    thread_local! {
+        static GRAPHICS_CONTEXT: RefCell<Option<Rc<GraphicsContext>>> = const { RefCell::new(None) };
+        static LOBBY_RENDERER: RefCell<Option<LobbyRenderer>> = const { RefCell::new(None) };
+        static STREAM_RENDERER: RefCell<Option<StreamRenderer>> = const { RefCell::new(None) };
+    }
 
-#[repr(C)]
-pub struct AlvrStreamViewParams {
-    swapchain_index: u32,
-    reprojection_rotation: AlvrQuat,
-    fov: AlvrFov,
-}
+    #[repr(C)]
+    pub struct AlvrLobbyViewParams {
+        swapchain_index: u32,
+        view_params: AlvrViewParams,
+    }
 
-#[repr(C)]
-pub struct AlvrStreamConfig {
-    view_resolution_width: u32,
-    view_resolution_height: u32,
-    swapchain_textures: *mut *const u32,
-    swapchain_length: u32,
-    enable_foveation: bool,
-    /// Copy the server-aligned parameters from the StreamingStarted event.
-    foveated_encoding: AlvrFoveatedEncodingParams,
-    enable_upscaling: bool,
-    upscaling_edge_direction: bool,
-    upscaling_edge_threshold: f32,
-    upscaling_edge_sharpness: f32,
-    upscale_factor: f32,
-}
+    #[repr(C)]
+    pub struct AlvrStreamViewParams {
+        swapchain_index: u32,
+        reprojection_rotation: AlvrQuat,
+        fov: AlvrFov,
+    }
 
-#[unsafe(no_mangle)]
-pub extern "C" fn alvr_initialize_opengl() {
-    GRAPHICS_CONTEXT.set(Some(Rc::new(GraphicsContext::new_gl())));
-}
+    #[repr(C)]
+    pub struct AlvrStreamConfig {
+        view_resolution_width: u32,
+        view_resolution_height: u32,
+        swapchain_textures: *mut *const u32,
+        swapchain_length: u32,
+        enable_foveation: bool,
+        /// Copy the server-aligned parameters from the StreamingStarted event.
+        foveated_encoding: AlvrFoveatedEncodingParams,
+        enable_upscaling: bool,
+        upscaling_edge_direction: bool,
+        upscaling_edge_threshold: f32,
+        upscaling_edge_sharpness: f32,
+        upscale_factor: f32,
+    }
 
-#[unsafe(no_mangle)]
-pub extern "C" fn alvr_destroy_opengl() {
-    GRAPHICS_CONTEXT.set(None);
-}
+    #[unsafe(no_mangle)]
+    pub extern "C" fn alvr_initialize_opengl() {
+        GRAPHICS_CONTEXT.set(Some(Rc::new(GraphicsContext::new_gl())));
+    }
 
-fn convert_swapchain_array(
-    swapchain_textures: *mut *const u32,
-    swapchain_length: u32,
-) -> [Vec<u32>; 2] {
-    let swapchain_length = swapchain_length as usize;
-    let mut left_swapchain = vec![0; swapchain_length];
-    unsafe {
-        ptr::copy_nonoverlapping(
-            *swapchain_textures,
-            left_swapchain.as_mut_ptr(),
-            swapchain_length,
-        )
-    };
-    let mut right_swapchain = vec![0; swapchain_length];
-    unsafe {
-        ptr::copy_nonoverlapping(
-            *swapchain_textures.offset(1),
-            right_swapchain.as_mut_ptr(),
-            swapchain_length,
-        )
-    };
+    #[unsafe(no_mangle)]
+    pub extern "C" fn alvr_destroy_opengl() {
+        GRAPHICS_CONTEXT.set(None);
+    }
 
-    [left_swapchain, right_swapchain]
-}
+    fn convert_swapchain_array(
+        swapchain_textures: *mut *const u32,
+        swapchain_length: u32,
+    ) -> [Vec<u32>; 2] {
+        let swapchain_length = swapchain_length as usize;
+        let mut left_swapchain = vec![0; swapchain_length];
+        unsafe {
+            ptr::copy_nonoverlapping(
+                *swapchain_textures,
+                left_swapchain.as_mut_ptr(),
+                swapchain_length,
+            )
+        };
+        let mut right_swapchain = vec![0; swapchain_length];
+        unsafe {
+            ptr::copy_nonoverlapping(
+                *swapchain_textures.offset(1),
+                right_swapchain.as_mut_ptr(),
+                swapchain_length,
+            )
+        };
 
-#[unsafe(no_mangle)]
-pub extern "C" fn alvr_resume_opengl(
-    preferred_view_width: u32,
-    preferred_view_height: u32,
-    swapchain_textures: *mut *const u32,
-    swapchain_length: u32,
-) {
-    LOBBY_RENDERER.set(Some(LobbyRenderer::new(
-        GRAPHICS_CONTEXT.with_borrow(|c| c.as_ref().unwrap().clone()),
-        UVec2::new(preferred_view_width, preferred_view_height),
-        convert_swapchain_array(swapchain_textures, swapchain_length),
-        "",
-    )));
-}
+        [left_swapchain, right_swapchain]
+    }
 
-#[unsafe(no_mangle)]
-pub extern "C" fn alvr_pause_opengl() {
-    STREAM_RENDERER.set(None);
-    LOBBY_RENDERER.set(None)
-}
+    #[unsafe(no_mangle)]
+    pub extern "C" fn alvr_resume_opengl(
+        preferred_view_width: u32,
+        preferred_view_height: u32,
+        swapchain_textures: *mut *const u32,
+        swapchain_length: u32,
+    ) {
+        LOBBY_RENDERER.set(Some(LobbyRenderer::new(
+            GRAPHICS_CONTEXT.with_borrow(|c| c.as_ref().unwrap().clone()),
+            UVec2::new(preferred_view_width, preferred_view_height),
+            convert_swapchain_array(swapchain_textures, swapchain_length),
+            "",
+        )));
+    }
 
-#[unsafe(no_mangle)]
-pub extern "C" fn alvr_update_hud_message_opengl(message: *const c_char) {
-    LOBBY_RENDERER.with_borrow(|renderer| {
-        if let Some(renderer) = renderer {
-            renderer.update_hud_message(unsafe { CStr::from_ptr(message) }.to_str().unwrap());
-        }
-    });
-}
+    #[unsafe(no_mangle)]
+    pub extern "C" fn alvr_pause_opengl() {
+        STREAM_RENDERER.set(None);
+        LOBBY_RENDERER.set(None)
+    }
 
-#[unsafe(no_mangle)]
-pub extern "C" fn alvr_start_stream_opengl(config: AlvrStreamConfig) {
-    let view_resolution = UVec2::new(config.view_resolution_width, config.view_resolution_height);
-    let swapchain_textures =
-        convert_swapchain_array(config.swapchain_textures, config.swapchain_length);
-    let foveated_encoding = config.enable_foveation.then_some(config.foveated_encoding);
-    let upscaling = config.enable_upscaling.then_some(UpscalingConfig {
-        edge_direction: config.upscaling_edge_direction,
-        edge_sharpness: config.upscaling_edge_sharpness,
-        edge_threshold: config.upscaling_edge_threshold,
-        upscale_factor: config.upscale_factor,
-    });
+    #[unsafe(no_mangle)]
+    pub extern "C" fn alvr_update_hud_message_opengl(message: *const c_char) {
+        LOBBY_RENDERER.with_borrow(|renderer| {
+            if let Some(renderer) = renderer {
+                renderer.update_hud_message(unsafe { CStr::from_ptr(message) }.to_str().unwrap());
+            }
+        });
+    }
 
-    STREAM_RENDERER.set(Some(StreamRenderer::new(
-        GRAPHICS_CONTEXT.with_borrow(|c| c.as_ref().unwrap().clone()),
-        view_resolution,
-        alvr_graphics::compute_target_view_resolution(view_resolution, &upscaling),
-        swapchain_textures,
-        SDR_FORMAT_GL,
-        foveated_encoding,
-        true,
-        false, // TODO: limited range fix config
-        1.0,   // TODO: encoding gamma config
-        upscaling,
-    )));
-}
+    #[unsafe(no_mangle)]
+    pub extern "C" fn alvr_start_stream_opengl(config: AlvrStreamConfig) {
+        let view_resolution =
+            UVec2::new(config.view_resolution_width, config.view_resolution_height);
+        let swapchain_textures =
+            convert_swapchain_array(config.swapchain_textures, config.swapchain_length);
+        let foveated_encoding = config.enable_foveation.then_some(config.foveated_encoding);
+        let upscaling = config.enable_upscaling.then_some(UpscalingConfig {
+            edge_direction: config.upscaling_edge_direction,
+            edge_sharpness: config.upscaling_edge_sharpness,
+            edge_threshold: config.upscaling_edge_threshold,
+            upscale_factor: config.upscale_factor,
+        });
 
-// todo: support hands
-#[unsafe(no_mangle)]
-pub extern "C" fn alvr_render_lobby_opengl(
-    view_inputs: *const AlvrLobbyViewParams,
-    render_background: bool,
-) {
-    let view_inputs = unsafe {
-        [
-            LobbyViewParams {
-                swapchain_index: (*view_inputs).swapchain_index,
-                view_params: alvr_common::from_capi_view_params(&(*view_inputs).view_params),
-            },
-            LobbyViewParams {
-                swapchain_index: (*view_inputs.offset(1)).swapchain_index,
-                view_params: alvr_common::from_capi_view_params(
-                    &(*view_inputs.offset(1)).view_params,
-                ),
-            },
-        ]
-    };
+        STREAM_RENDERER.set(Some(StreamRenderer::new(
+            GRAPHICS_CONTEXT.with_borrow(|c| c.as_ref().unwrap().clone()),
+            view_resolution,
+            alvr_session::compute_target_view_resolution(view_resolution, &upscaling),
+            swapchain_textures,
+            SDR_FORMAT_GL,
+            foveated_encoding,
+            true,
+            false, // TODO: limited range fix config
+            1.0,   // TODO: encoding gamma config
+            upscaling,
+        )));
+    }
 
-    LOBBY_RENDERER.with_borrow(|renderer| {
-        if let Some(renderer) = renderer {
-            renderer.render(
-                view_inputs,
-                [
-                    HandData {
-                        grip_motion: None,
-                        detached_grip_motion: None,
-                        skeleton_joints: None,
-                    },
-                    HandData {
-                        grip_motion: None,
-                        detached_grip_motion: None,
-                        skeleton_joints: None,
-                    },
-                ],
-                None,
-                vec![],
-                render_background,
-                false,
-            );
-        }
-    });
-}
+    // todo: support hands
+    #[unsafe(no_mangle)]
+    pub extern "C" fn alvr_render_lobby_opengl(
+        view_inputs: *const AlvrLobbyViewParams,
+        render_background: bool,
+    ) {
+        let view_inputs = unsafe {
+            [
+                LobbyViewParams {
+                    swapchain_index: (*view_inputs).swapchain_index,
+                    view_params: alvr_common::from_capi_view_params(&(*view_inputs).view_params),
+                },
+                LobbyViewParams {
+                    swapchain_index: (*view_inputs.offset(1)).swapchain_index,
+                    view_params: alvr_common::from_capi_view_params(
+                        &(*view_inputs.offset(1)).view_params,
+                    ),
+                },
+            ]
+        };
 
-/// view_params: array of 2
-/// Pass the matched frame's centers when available, otherwise reuse the previous centers.
-/// Pass null to use negotiated centers before the first update or when FFR is off.
-/// When reusing the staged image, also reuse that image's metadata.
-/// Safety: `foveation_center_shifts` must be null or point to an initialized
-/// `float[2][2]` array, in left/right eye and X/Y order, that remains valid for this call.
-/// The centers must be encoder-aligned. They are copied; the pointer is not retained.
-#[unsafe(no_mangle)]
-pub extern "C" fn alvr_render_stream_opengl(
-    hardware_buffer: *mut c_void,
-    view_params: *const AlvrStreamViewParams,
-    foveation_center_shifts: *const [[f32; 2]; 2],
-) {
-    STREAM_RENDERER.with_borrow(|renderer| {
-        if let Some(renderer) = renderer {
-            let left_params = unsafe { &*view_params };
-            let right_params = unsafe { &*view_params.offset(1) };
-            renderer.render(
-                hardware_buffer,
-                [
-                    StreamViewParams {
-                        swapchain_index: left_params.swapchain_index,
-                        input_view_params: ViewParams {
-                            pose: Pose::IDENTITY,
-                            fov: alvr_common::from_capi_fov(&left_params.fov),
+        LOBBY_RENDERER.with_borrow(|renderer| {
+            if let Some(renderer) = renderer {
+                renderer.render(
+                    view_inputs,
+                    [
+                        HandData {
+                            grip_motion: None,
+                            detached_grip_motion: None,
+                            skeleton_joints: None,
                         },
-                        output_view_params: ViewParams {
-                            pose: Pose {
-                                orientation: alvr_common::from_capi_quat(
-                                    &left_params.reprojection_rotation,
-                                ),
-                                position: Vec3::ZERO,
+                        HandData {
+                            grip_motion: None,
+                            detached_grip_motion: None,
+                            skeleton_joints: None,
+                        },
+                    ],
+                    None,
+                    vec![],
+                    render_background,
+                    false,
+                );
+            }
+        });
+    }
+
+    /// view_params: array of 2
+    /// Pass the matched frame's centers when available, otherwise reuse the previous centers.
+    /// Pass null to use negotiated centers before the first update or when FFR is off.
+    /// When reusing the staged image, also reuse that image's metadata.
+    /// Safety: `foveation_center_shifts` must be null or point to an initialized
+    /// `float[2][2]` array, in left/right eye and X/Y order, that remains valid for this call.
+    /// The centers must be encoder-aligned. They are copied; the pointer is not retained.
+    #[unsafe(no_mangle)]
+    pub extern "C" fn alvr_render_stream_opengl(
+        hardware_buffer: *mut c_void,
+        view_params: *const AlvrStreamViewParams,
+        foveation_center_shifts: *const [[f32; 2]; 2],
+    ) {
+        STREAM_RENDERER.with_borrow(|renderer| {
+            if let Some(renderer) = renderer {
+                let left_params = unsafe { &*view_params };
+                let right_params = unsafe { &*view_params.offset(1) };
+                renderer.render(
+                    hardware_buffer,
+                    [
+                        StreamViewParams {
+                            swapchain_index: left_params.swapchain_index,
+                            input_view_params: ViewParams {
+                                pose: Pose::IDENTITY,
+                                fov: alvr_common::from_capi_fov(&left_params.fov),
                             },
-                            fov: alvr_common::from_capi_fov(&left_params.fov),
-                        },
-                    },
-                    StreamViewParams {
-                        swapchain_index: right_params.swapchain_index,
-                        input_view_params: ViewParams {
-                            pose: Pose::IDENTITY,
-                            fov: alvr_common::from_capi_fov(&right_params.fov),
-                        },
-                        output_view_params: ViewParams {
-                            pose: Pose {
-                                orientation: alvr_common::from_capi_quat(
-                                    &right_params.reprojection_rotation,
-                                ),
-                                position: Vec3::ZERO,
+                            output_view_params: ViewParams {
+                                pose: Pose {
+                                    orientation: alvr_common::from_capi_quat(
+                                        &left_params.reprojection_rotation,
+                                    ),
+                                    position: Vec3::ZERO,
+                                },
+                                fov: alvr_common::from_capi_fov(&left_params.fov),
                             },
-                            fov: alvr_common::from_capi_fov(&right_params.fov),
                         },
-                    },
-                ],
-                None,
-                // # Safety: the caller provides either null or a valid 2x2 centers array.
-                unsafe { foveation_center_shifts.as_ref() }
-                    .map(|centers| centers.map(Vec2::from_array)),
-            );
-        }
-    });
-}
+                        StreamViewParams {
+                            swapchain_index: right_params.swapchain_index,
+                            input_view_params: ViewParams {
+                                pose: Pose::IDENTITY,
+                                fov: alvr_common::from_capi_fov(&right_params.fov),
+                            },
+                            output_view_params: ViewParams {
+                                pose: Pose {
+                                    orientation: alvr_common::from_capi_quat(
+                                        &right_params.reprojection_rotation,
+                                    ),
+                                    position: Vec3::ZERO,
+                                },
+                                fov: alvr_common::from_capi_fov(&right_params.fov),
+                            },
+                        },
+                    ],
+                    None,
+                    // # Safety: the caller provides either null or a valid 2x2 centers array.
+                    unsafe { foveation_center_shifts.as_ref() }
+                        .map(|centers| centers.map(Vec2::from_array)),
+                );
+            }
+        });
+    }
+} // mod opengl
 
 // Decoder-related interface
 

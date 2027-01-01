@@ -33,3 +33,10 @@ strip = false
 inherits = "release"
 codegen-units = 1
 lto = true
+
+[profile.distribution-huawei]
+inherits = "distribution"
+debug = false
+# Keep unwinding enabled so huawei::activity::catch_unwind crash diagnostics and JNI boundaries work.
+panic = "unwind"
+strip = "symbols"

@@ -459,7 +459,7 @@ fn run_inner(native_window: *mut c_void) -> Result<(), String> {
                 }
                 ClientCoreEvent::StreamingStarted(config) => {
                     let parsed = ParsedStreamConfig::new(&config);
-                    let resolution = alvr_graphics::compute_target_view_resolution(
+                    let resolution = alvr_session::compute_target_view_resolution(
                         parsed.view_resolution,
                         &parsed.upscaling,
                     );
@@ -837,7 +837,7 @@ fn run_inner(native_window: *mut c_void) -> Result<(), String> {
         let active_swapchains = stream_swapchains.as_mut().unwrap_or(&mut lobby_swapchains);
         let resolution = stream_config
             .as_ref()
-            .map(|c| alvr_graphics::compute_target_view_resolution(c.view_resolution, &c.upscaling))
+            .map(|c| alvr_session::compute_target_view_resolution(c.view_resolution, &c.upscaling))
             .unwrap_or(default_view_resolution);
 
         if should_report_frame
