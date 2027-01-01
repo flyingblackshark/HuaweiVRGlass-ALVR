@@ -44,6 +44,7 @@ use std::{
 };
 
 const RETRY_CONNECT_MIN_INTERVAL: Duration = Duration::from_secs(1);
+const DIRECT_ACCEPT_POLL_TIMEOUT: Duration = Duration::from_millis(200);
 const HANDSHAKE_ACTION_TIMEOUT: Duration = Duration::from_secs(2);
 pub const STREAMING_RECV_TIMEOUT: Duration = Duration::from_millis(500);
 const REAL_TIME_UPDATE_INTERVAL: Duration = Duration::from_secs(1);
@@ -297,9 +298,33 @@ pub fn discovery_loop(ctx: Arc<ConnectionContext>, lifecycle_state: Arc<RwLock<L
         }
     };
 
+    let direct_client_listener = alvr_sockets::get_client_listener(DIRECT_ACCEPT_POLL_TIMEOUT)
+        .inspect_err(|e| {
+            warn!(
+                "Failed to bind direct client listener on TCP port {}: {e}",
+                alvr_sockets::SERVER_PORT
+            );
+        })
+        .ok();
+
     let mut wired_connection = None;
 
     while *lifecycle_state.read() != LifecycleState::ShuttingDown {
+        if let Some(listener) = &direct_client_listener
+            && let Ok((handshake_connection, client_ip)) = HandshakeConnection::connect_to(
+                HANDSHAKE_ACTION_TIMEOUT,
+                alvr_sockets::PeerType::DirectClient(listener),
+            )
+        {
+            handle_direct_client_connection(
+                Arc::clone(&ctx),
+                Arc::clone(&lifecycle_state),
+                handshake_connection,
+                client_ip,
+            );
+            continue;
+        }
+
         dbg_connection!("discovery_loop: Try connect to wired device");
 
         let mut wired_client_ips = HashMap::new();
@@ -496,6 +521,85 @@ pub fn discovery_loop(ctx: Arc<ConnectionContext>, lifecycle_state: Arc<RwLock<L
     alvr_common::dbg_connection!("discovery_loop: End");
 }
 
+fn handle_direct_client_connection(
+    ctx: Arc<ConnectionContext>,
+    lifecycle_state: Arc<RwLock<LifecycleState>>,
+    mut handshake_connection: HandshakeConnection,
+    client_ip: IpAddr,
+) {
+    let client_hostname = match handshake_connection.recv::<String>(HANDSHAKE_ACTION_TIMEOUT) {
+        Ok(hostname) if !hostname.trim().is_empty() => hostname,
+        Ok(_) => {
+            warn!("Ignoring direct client connection from {client_ip} with empty hostname");
+            return;
+        }
+        Err(e) => {
+            debug!("Direct client handshake from {client_ip} failed reading hostname: {e}");
+            return;
+        }
+    };
+
+    let can_connect = {
+        let mut session_manager = SESSION_MANAGER.write();
+        let auto_trust = session_manager
+            .settings()
+            .connection
+            .client_discovery
+            .as_option()
+            .is_some_and(|c| c.auto_trust_clients);
+
+        session_manager.update_client_connections(
+            client_hostname.clone(),
+            ClientConnectionsAction::AddIfMissing {
+                trusted: false,
+                manual_ips: vec![client_ip],
+            },
+        );
+
+        if auto_trust {
+            session_manager.update_client_connections(
+                client_hostname.clone(),
+                ClientConnectionsAction::Trust,
+            );
+        }
+
+        session_manager
+            .client_list()
+            .get(&client_hostname)
+            .is_some_and(|c| c.trusted && c.connection_state == ConnectionState::Disconnected)
+    };
+
+    if let Err(e) = handshake_connection.send(&can_connect) {
+        debug!("Failed sending trust state to direct client {client_hostname}: {e}");
+        return;
+    }
+
+    if !can_connect {
+        info!(
+            "Direct client {client_hostname} ({client_ip}) awaiting trust or already active"
+        );
+        return;
+    }
+
+    let connection_result =
+        match handshake_connection.recv::<ClientConnectionResult>(HANDSHAKE_ACTION_TIMEOUT) {
+            Ok(res) => res,
+            Err(e) => {
+                error!("Direct client handshake error for {client_hostname}: {e}");
+                return;
+            }
+        };
+
+    spawn_client_connection_thread(
+        ctx,
+        lifecycle_state,
+        handshake_connection,
+        connection_result,
+        client_hostname,
+        client_ip,
+    );
+}
+
 fn try_connect(
     ctx: Arc<ConnectionContext>,
     lifecycle_state: Arc<RwLock<LifecycleState>>,
@@ -512,7 +616,27 @@ fn try_connect(
         con_bail!("unreachable");
     };
 
-    dbg_connection!("try_connect: Pushing new client connection thread");
+    spawn_client_connection_thread(
+        ctx,
+        lifecycle_state,
+        handshake_connection,
+        connection_result,
+        client_hostname,
+        client_ip,
+    );
+
+    Ok(())
+}
+
+fn spawn_client_connection_thread(
+    ctx: Arc<ConnectionContext>,
+    lifecycle_state: Arc<RwLock<LifecycleState>>,
+    handshake_connection: HandshakeConnection,
+    connection_result: ClientConnectionResult,
+    client_hostname: String,
+    client_ip: IpAddr,
+) {
+    dbg_connection!("spawn_client_connection_thread: Pushing new client connection thread");
 
     ctx.connection_threads.lock().push(thread::spawn({
         let ctx = Arc::clone(&ctx);
@@ -542,8 +666,6 @@ fn try_connect(
                 .update_client_connections(client_hostname, action);
         }
     }));
-
-    Ok(())
 }
 
 fn connection_pipeline(

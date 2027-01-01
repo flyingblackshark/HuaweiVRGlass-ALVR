@@ -1,5 +1,5 @@
 use crate::{
-    CLIENT_PORT,
+    CLIENT_PORT, SERVER_PORT,
     tcp::{accept_from_server, bind, connect_to_client},
 };
 use alvr_common::{ConResult, HandleTryAgain, ToCon, anyhow::Result, con_bail};
@@ -8,7 +8,7 @@ use serde::{Serialize, de::DeserializeOwned};
 use std::{
     io::{Read, Write},
     mem,
-    net::{IpAddr, TcpListener, TcpStream},
+    net::{IpAddr, SocketAddr, TcpListener, TcpStream},
     time::{Duration, Instant},
 };
 
@@ -93,6 +93,12 @@ pub fn get_server_listener(timeout: Duration) -> Result<TcpListener> {
     Ok(listener)
 }
 
+pub fn get_client_listener(timeout: Duration) -> Result<TcpListener> {
+    let listener = bind(timeout, SERVER_PORT)?;
+
+    Ok(listener)
+}
+
 pub struct HandshakeConnection {
     pub(crate) inner: TcpStream,
 }
@@ -100,6 +106,8 @@ pub struct HandshakeConnection {
 pub enum PeerType<'a> {
     AnyClient(Vec<IpAddr>),
     Server(&'a TcpListener),
+    SpecificServer(&'a TcpListener, IpAddr),
+    DirectClient(&'a TcpListener),
 }
 
 impl HandshakeConnection {
@@ -107,7 +115,25 @@ impl HandshakeConnection {
         let socket = match peer {
             PeerType::AnyClient(ips) => connect_to_client(timeout, &ips, CLIENT_PORT)?,
             PeerType::Server(listener) => accept_from_server(listener, None, timeout)?,
+            PeerType::SpecificServer(listener, expected_ip) => {
+                accept_from_server(listener, Some(expected_ip), timeout)?
+            }
+            PeerType::DirectClient(listener) => accept_from_server(listener, None, timeout)?,
         };
+
+        let peer_ip = socket.peer_addr().to_con()?.ip();
+
+        Ok((Self { inner: socket }, peer_ip))
+    }
+
+    pub fn connect_direct(
+        connect_timeout: Duration,
+        io_timeout: Duration,
+        addr: SocketAddr,
+    ) -> ConResult<(Self, IpAddr)> {
+        let socket = TcpStream::connect_timeout(&addr, connect_timeout).handle_try_again()?;
+        socket.set_read_timeout(Some(io_timeout)).to_con()?;
+        socket.set_nodelay(true).to_con()?;
 
         let peer_ip = socket.peer_addr().to_con()?.ip();
 
