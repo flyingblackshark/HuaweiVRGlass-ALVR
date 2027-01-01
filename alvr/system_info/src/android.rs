@@ -336,8 +336,9 @@ pub fn set_wifi_lock(enabled: bool) {
             let mut slot = WIFI_LOCK.lock();
             let mut ops = JniWifiLockOps { env };
             match slot.set(enabled, &mut ops) {
-                Ok(WifiLockOutcome::Acquired | WifiLockOutcome::Released | WifiLockOutcome::NoOp) => {
-                }
+                Ok(
+                    WifiLockOutcome::Acquired | WifiLockOutcome::Released | WifiLockOutcome::NoOp,
+                ) => {}
                 Ok(WifiLockOutcome::Mismatch { expected, actual }) => {
                     warn!("Failed to set wifi lock: expected {expected}, got {actual}");
                 }
@@ -351,8 +352,9 @@ pub fn set_wifi_lock(enabled: bool) {
             let mut slot = MULTICAST_LOCK.lock();
             let mut ops = JniMulticastLockOps { env };
             match slot.set(enabled, &mut ops) {
-                Ok(WifiLockOutcome::Acquired | WifiLockOutcome::Released | WifiLockOutcome::NoOp) => {
-                }
+                Ok(
+                    WifiLockOutcome::Acquired | WifiLockOutcome::Released | WifiLockOutcome::NoOp,
+                ) => {}
                 Ok(WifiLockOutcome::Mismatch { expected, actual }) => {
                     warn!("Failed to set multicast lock: expected {expected}, got {actual}");
                 }
@@ -423,11 +425,7 @@ pub fn configure_vr_window() {
         {
             Ok(supported) => supported,
             Err(err) => {
-                let msg = jni_err(
-                    env,
-                    "PowerManager.isSustainedPerformanceModeSupported",
-                    err,
-                );
+                let msg = jni_err(env, "PowerManager.isSustainedPerformanceModeSupported", err);
                 warn!("Failed to query sustained performance mode support: {msg}");
                 return Ok(());
             }
