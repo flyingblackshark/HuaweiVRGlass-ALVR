@@ -130,33 +130,17 @@ private:
     bool m_active;
 };
 
-UINT ResolveDstArraySlice(
-    mfxSession session, mfxFrameSurface1* dstSurface, ID3D11Texture2D* dstTex, UINT arraySize
-) {
+UINT ResolveDstArraySlice(mfxFrameSurface1* dstSurface, ID3D11Texture2D* dstTex, UINT arraySize) {
     if (arraySize <= 1) {
         return 0;
     }
 
     UINT arraySlice = 0;
-    bool resolved = false;
 
-    if (dstSurface->Data.MemId) {
-        mfxHDLPair hdlPair = {};
-        if (session
-            && MFXVideoCORE_GetFrameHDL(
-                   session, dstSurface->Data.MemId, reinterpret_cast<mfxHDL*>(&hdlPair)
-               ) == MFX_ERR_NONE
-            && hdlPair.first == dstTex) {
-            arraySlice = static_cast<UINT>(reinterpret_cast<uintptr_t>(hdlPair.second));
-            resolved = true;
-        }
-
-        if (!resolved && reinterpret_cast<uintptr_t>(dstSurface->Data.MemId) >= 0x10000) {
-            const auto* memPair = static_cast<const mfxHDLPair*>(dstSurface->Data.MemId);
-            if (memPair->first == dstTex) {
-                arraySlice = static_cast<UINT>(reinterpret_cast<uintptr_t>(memPair->second));
-                resolved = true;
-            }
+    if (dstSurface->Data.MemId && reinterpret_cast<uintptr_t>(dstSurface->Data.MemId) >= 0x10000) {
+        const auto* memPair = static_cast<const mfxHDLPair*>(dstSurface->Data.MemId);
+        if (memPair->first == dstTex) {
+            arraySlice = static_cast<UINT>(reinterpret_cast<uintptr_t>(memPair->second));
         }
     }
 
@@ -883,8 +867,7 @@ void VideoEncoderVPL::CopyToEncoderSurface(
         && srcDesc.MipLevels == dstDesc.MipLevels) {
         context->CopyResource(dstTex, srcYuvTex);
     } else {
-        const UINT arraySlice
-            = ResolveDstArraySlice(m_session, dstSurface, dstTex, dstDesc.ArraySize);
+        const UINT arraySlice = ResolveDstArraySlice(dstSurface, dstTex, dstDesc.ArraySize);
         const UINT dstSubresource
             = D3D11CalcSubresource(0, arraySlice, std::max<UINT>(1, dstDesc.MipLevels));
         const UINT copyWidth = std::min(srcDesc.Width, dstDesc.Width) & ~1U;
