@@ -7,9 +7,16 @@ $ErrorActionPreference = 'Stop'
 $PSNativeCommandUseErrorActionPreference = $true
 
 function New-AlvrPath {
-    param([Parameter(Mandatory)][string[]]$Names)
+    param([Parameter(Mandatory)][object[]]$Segments)
 
-    @($Names | ForEach-Object { @{ Name = $_ } })
+    @($Segments | ForEach-Object {
+        if ($_ -is [int]) {
+            @{ Index = $_ }
+        }
+        else {
+            @{ Name = [string]$_ }
+        }
+    })
 }
 
 $values = @(
@@ -47,7 +54,31 @@ $values = @(
     },
     @{
         path = New-AlvrPath @('session_settings', 'video', 'foveated_encoding', 'enabled')
-        value = $false
+        value = $true
+    },
+    @{
+        path = New-AlvrPath @('session_settings', 'video', 'foveated_encoding', 'content', 'center_size', 'content', 0)
+        value = 0.5
+    },
+    @{
+        path = New-AlvrPath @('session_settings', 'video', 'foveated_encoding', 'content', 'center_size', 'content', 1)
+        value = 0.5
+    },
+    @{
+        path = New-AlvrPath @('session_settings', 'video', 'foveated_encoding', 'content', 'center_shift', 'content', 0)
+        value = 0.0
+    },
+    @{
+        path = New-AlvrPath @('session_settings', 'video', 'foveated_encoding', 'content', 'center_shift', 'content', 1)
+        value = 0.0
+    },
+    @{
+        path = New-AlvrPath @('session_settings', 'video', 'foveated_encoding', 'content', 'edge_ratio', 'content', 0)
+        value = 4.0
+    },
+    @{
+        path = New-AlvrPath @('session_settings', 'video', 'foveated_encoding', 'content', 'edge_ratio', 'content', 1)
+        value = 4.0
     },
     @{
         path = New-AlvrPath @('session_settings', 'video', 'max_buffering_frames')
@@ -102,7 +133,7 @@ catch {
 }
 
 Write-Host '已应用 Huawei VR Glass Runtime 比例配置：'
-Write-Host '  串流：Runtime 推荐分辨率 1.0x（当前实际对齐为 1536x1536/眼），H.264，14 Mbps'
-Write-Host '  显示目标：Runtime 推荐分辨率 1.0x，首选 72 Hz，固定注视点编码关闭'
+Write-Host '  串流：Runtime 推荐分辨率 1.0x（1536x1536/眼，均衡注视点编码后约 960x960/眼），H.264，14 Mbps'
+Write-Host '  显示目标：Runtime 推荐分辨率 1.0x，首选 72 Hz，固定注视点编码开启（center_size 0.5/0.5，center_shift 0.0/0.0，edge_ratio 4.0/4.0）'
 Write-Host '  延迟：客户端缓冲 1 帧，PC 待发送队列 1 帧，TCP'
 Write-Host '请在 Dashboard 中重启 SteamVR，使分辨率和刷新率生效。'
