@@ -23,6 +23,28 @@ pub const HUAWEI_STREAM_VERTEX_SHADER: &str =
 pub const HUAWEI_STREAM_FRAGMENT_SHADER: &str =
     include_str!("../resources/huawei_stream_fragment.glsl");
 
+#[cfg_attr(not(target_os = "android"), allow(dead_code))]
+pub(crate) fn pre_draw_invalidation_attachments(is_default_fbo: bool) -> [u32; 3] {
+    if is_default_fbo {
+        [gl::COLOR, gl::DEPTH, gl::STENCIL]
+    } else {
+        [
+            gl::COLOR_ATTACHMENT0,
+            gl::DEPTH_ATTACHMENT,
+            gl::STENCIL_ATTACHMENT,
+        ]
+    }
+}
+
+#[cfg_attr(not(target_os = "android"), allow(dead_code))]
+pub(crate) fn post_draw_invalidation_attachments(is_default_fbo: bool) -> [u32; 2] {
+    if is_default_fbo {
+        [gl::DEPTH, gl::STENCIL]
+    } else {
+        [gl::DEPTH_ATTACHMENT, gl::STENCIL_ATTACHMENT]
+    }
+}
+
 pub fn check_error(gl: &gl::Context, message_context: &str) {
     let err = unsafe { gl.get_error() };
     if err != gl::NO_ERROR {
@@ -104,8 +126,36 @@ mod tests {
         ] {
             assert!(shader.starts_with("#version 300 es"));
         }
+        assert!(HUAWEI_LOBBY_VERTEX_SHADER.contains("precision highp float;"));
+        assert!(HUAWEI_LOBBY_VERTEX_SHADER.contains("out vec2 uv;"));
+        assert!(HUAWEI_LOBBY_FRAGMENT_SHADER.contains("precision mediump float;"));
+        assert!(HUAWEI_LOBBY_FRAGMENT_SHADER.contains("in highp vec2 uv;"));
         assert!(HUAWEI_STREAM_FRAGMENT_SHADER.contains("FIX_LIMITED_RANGE"));
         assert!(HUAWEI_STREAM_FRAGMENT_SHADER.contains("precision mediump float;"));
         assert!(HUAWEI_STREAM_FRAGMENT_SHADER.contains("in highp vec2 eye_uv;"));
+    }
+
+    #[test]
+    fn tbdr_invalidation_attachments_match_fbo_type() {
+        assert_eq!(
+            pre_draw_invalidation_attachments(true),
+            [gl::COLOR, gl::DEPTH, gl::STENCIL]
+        );
+        assert_eq!(
+            pre_draw_invalidation_attachments(false),
+            [
+                gl::COLOR_ATTACHMENT0,
+                gl::DEPTH_ATTACHMENT,
+                gl::STENCIL_ATTACHMENT,
+            ]
+        );
+        assert_eq!(
+            post_draw_invalidation_attachments(true),
+            [gl::DEPTH, gl::STENCIL]
+        );
+        assert_eq!(
+            post_draw_invalidation_attachments(false),
+            [gl::DEPTH_ATTACHMENT, gl::STENCIL_ATTACHMENT]
+        );
     }
 }

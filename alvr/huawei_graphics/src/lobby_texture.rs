@@ -3,7 +3,7 @@ use glyph_brush_layout::{
     ab_glyph::{Font, FontRef, ScaleFont},
 };
 
-pub const HUAWEI_LOBBY_TEXTURE_SIDE: usize = 1552;
+pub const HUAWEI_LOBBY_TEXTURE_SIDE: usize = 1024;
 const HUAWEI_LOBBY_DESIGN_SIDE: f32 = 1024.0;
 const HUAWEI_LOBBY_FONT_SIZE: f32 = 41.0;
 const HUAWEI_LOBBY_CONTENT_SCALE: f32 = 0.62;
@@ -237,6 +237,7 @@ mod tests {
 
     #[test]
     fn renders_expected_rgba_lobby_texture_dimensions() {
+        assert_eq!(HUAWEI_LOBBY_TEXTURE_SIDE, 1024);
         let pixels = render_huawei_lobby_texture("正在搜索电脑串流端…");
         assert_eq!(
             pixels.len(),

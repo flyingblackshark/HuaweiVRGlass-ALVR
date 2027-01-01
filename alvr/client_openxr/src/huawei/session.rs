@@ -9,9 +9,11 @@ use alvr_client_core::{
 };
 use alvr_common::{
     HAND_LEFT_ID, HAND_RIGHT_ID, HEAD_ID, Pose, ViewParams, error, glam::UVec2, info,
-    parking_lot::RwLock,
+    parking_lot::RwLock, warn,
 };
-use alvr_huawei_graphics::{HuaweiEglContext, HuaweiFramebufferRenderer, HuaweiStreamRenderer};
+use alvr_huawei_graphics::{
+    HUAWEI_LOBBY_TEXTURE_SIDE, HuaweiEglContext, HuaweiFramebufferRenderer, HuaweiStreamRenderer,
+};
 use alvr_packets::TrackingData;
 use alvr_system_info::Platform;
 use openxr as xr;
@@ -26,13 +28,86 @@ use std::{
 
 const GL_RGBA8: u32 = 0x8058;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LobbySwapchainMode {
+    StaticImage,
+    PerFrame,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LobbyFrameAction {
+    ReuseExisting,
+    RenderCurrentSwapchains,
+    RecreateAndRender,
+}
+
+#[derive(Debug)]
+struct HuaweiLobbyState {
+    mode: LobbySwapchainMode,
+    dirty: bool,
+    static_populated: bool,
+}
+
+impl HuaweiLobbyState {
+    fn new(mode: LobbySwapchainMode) -> Self {
+        Self {
+            mode,
+            dirty: true,
+            static_populated: false,
+        }
+    }
+
+    fn mark_dirty(&mut self) {
+        self.dirty = true;
+    }
+
+    fn on_swapchains_created(&mut self, mode: LobbySwapchainMode) {
+        self.mode = mode;
+        self.dirty = true;
+        self.static_populated = false;
+    }
+
+    fn frame_action(&self) -> LobbyFrameAction {
+        match self.mode {
+            LobbySwapchainMode::PerFrame => LobbyFrameAction::RenderCurrentSwapchains,
+            LobbySwapchainMode::StaticImage => {
+                if !self.dirty && self.static_populated {
+                    LobbyFrameAction::ReuseExisting
+                } else if self.static_populated {
+                    LobbyFrameAction::RecreateAndRender
+                } else {
+                    LobbyFrameAction::RenderCurrentSwapchains
+                }
+            }
+        }
+    }
+
+    fn mark_rendered(&mut self) {
+        self.dirty = false;
+        if self.mode == LobbySwapchainMode::StaticImage {
+            self.static_populated = true;
+        }
+    }
+
+    fn fallback_to_per_frame(&mut self) {
+        self.mode = LobbySwapchainMode::PerFrame;
+        self.dirty = true;
+        self.static_populated = false;
+    }
+
+    fn prefers_static_swapchain(&self) -> bool {
+        self.mode == LobbySwapchainMode::StaticImage
+    }
+}
+
 fn create_swapchain_pair(
     xr_session: &xr::Session<xr::OpenGlEs>,
     resolution: UVec2,
     format: u32,
-) -> [xr::Swapchain<xr::OpenGlEs>; 2] {
+    create_flags: xr::SwapchainCreateFlags,
+) -> xr::Result<[xr::Swapchain<xr::OpenGlEs>; 2]> {
     let info = xr::SwapchainCreateInfo {
-        create_flags: xr::SwapchainCreateFlags::EMPTY,
+        create_flags,
         usage_flags: xr::SwapchainUsageFlags::COLOR_ATTACHMENT | xr::SwapchainUsageFlags::SAMPLED,
         format,
         sample_count: 1,
@@ -44,12 +119,58 @@ fn create_swapchain_pair(
     };
 
     // Huawei's legacy runtime expects each swapchain to be enumerated immediately after creation.
-    let left = xr_session.create_swapchain(&info).unwrap();
-    let _ = left.enumerate_images().unwrap();
-    let right = xr_session.create_swapchain(&info).unwrap();
-    let _ = right.enumerate_images().unwrap();
+    let left = xr_session.create_swapchain(&info)?;
+    let _ = left.enumerate_images()?;
+    let right = xr_session.create_swapchain(&info)?;
+    let _ = right.enumerate_images()?;
 
-    [left, right]
+    Ok([left, right])
+}
+
+fn create_lobby_swapchain_pair(
+    xr_session: &xr::Session<xr::OpenGlEs>,
+    resolution: UVec2,
+    format: u32,
+    prefer_static: bool,
+) -> ([xr::Swapchain<xr::OpenGlEs>; 2], LobbySwapchainMode) {
+    if prefer_static {
+        match create_swapchain_pair(
+            xr_session,
+            resolution,
+            format,
+            xr::SwapchainCreateFlags::STATIC_IMAGE,
+        ) {
+            Ok(pair) => return (pair, LobbySwapchainMode::StaticImage),
+            Err(err) => {
+                warn!(
+                    "Huawei OpenXR static lobby swapchain creation failed ({err}); falling back to per-frame lobby rendering"
+                );
+            }
+        }
+    }
+
+    let pair = create_swapchain_pair(
+        xr_session,
+        resolution,
+        format,
+        xr::SwapchainCreateFlags::EMPTY,
+    )
+    .unwrap();
+    (pair, LobbySwapchainMode::PerFrame)
+}
+
+fn render_lobby_swapchains(
+    swapchains: &mut [xr::Swapchain<xr::OpenGlEs>; 2],
+    lobby_renderer: &HuaweiFramebufferRenderer,
+) -> xr::Result<()> {
+    for (eye, swapchain) in swapchains.iter_mut().enumerate() {
+        swapchain.acquire_image()?;
+        swapchain.wait_image(xr::Duration::INFINITE)?;
+        lobby_renderer.render_view(eye);
+        swapchain.release_image()?;
+    }
+    lobby_renderer.flush();
+    Ok(())
 }
 
 /// Self-contained OpenXR session loop for Huawei VR Glass using `alvr_huawei_graphics` directly.
@@ -155,10 +276,13 @@ pub fn run(native_window: *mut c_void) {
         .create_reference_space(xr::ReferenceSpaceType::LOCAL, xr::Posef::IDENTITY)
         .unwrap();
 
-    let mut swapchains = create_swapchain_pair(&xr_session, default_view_resolution, GL_RGBA8);
+    let lobby_resolution = UVec2::splat(HUAWEI_LOBBY_TEXTURE_SIDE as u32);
+    let (mut swapchains, initial_lobby_mode) =
+        create_lobby_swapchain_pair(&xr_session, lobby_resolution, GL_RGBA8, true);
+    let mut lobby_state = HuaweiLobbyState::new(initial_lobby_mode);
     let lobby_renderer = HuaweiFramebufferRenderer::new(
         Rc::clone(&egl_context),
-        default_view_resolution,
+        lobby_resolution,
         "正在搜索电脑串流端…",
     );
 
@@ -192,6 +316,9 @@ pub fn run(native_window: *mut c_void) {
                             .begin(xr::ViewConfigurationType::PRIMARY_STEREO)
                             .unwrap();
                         session_running = true;
+                        if stream_renderer.is_none() {
+                            lobby_state.mark_dirty();
+                        }
                         core_ctx.resume();
                     }
                     xr::SessionState::STOPPING => {
@@ -232,7 +359,9 @@ pub fn run(native_window: *mut c_void) {
         while let Some(event) = core_ctx.poll_event() {
             match event {
                 ClientCoreEvent::UpdateHudMessage(message) => {
-                    lobby_renderer.update_hud_message(&message);
+                    if lobby_renderer.update_hud_message(&message) {
+                        lobby_state.mark_dirty();
+                    }
                 }
                 ClientCoreEvent::StreamingStarted(config) => {
                     let parsed = ParsedStreamConfig::new(&config);
@@ -240,7 +369,13 @@ pub fn run(native_window: *mut c_void) {
                         parsed.view_resolution,
                         &parsed.upscaling,
                     );
-                    swapchains = create_swapchain_pair(&xr_session, resolution, GL_RGBA8);
+                    swapchains = create_swapchain_pair(
+                        &xr_session,
+                        resolution,
+                        GL_RGBA8,
+                        xr::SwapchainCreateFlags::EMPTY,
+                    )
+                    .unwrap();
                     stream_renderer = Some(HuaweiStreamRenderer::new(
                         Rc::clone(&egl_context),
                         parsed.view_resolution,
@@ -266,8 +401,14 @@ pub fn run(native_window: *mut c_void) {
                     controller_velocity_estimators = [input::HuaweiVelocityEstimator::default(); 2];
                     last_poll_timestamp = None;
                     frame_telemetry.reset();
-                    swapchains =
-                        create_swapchain_pair(&xr_session, default_view_resolution, GL_RGBA8);
+                    let (lobby_swapchains, lobby_mode) = create_lobby_swapchain_pair(
+                        &xr_session,
+                        lobby_resolution,
+                        GL_RGBA8,
+                        lobby_state.prefers_static_swapchain(),
+                    );
+                    swapchains = lobby_swapchains;
+                    lobby_state.on_swapchains_created(lobby_mode);
                 }
                 ClientCoreEvent::Haptics {
                     device_id,
@@ -508,17 +649,51 @@ pub fn run(native_window: *mut c_void) {
         let resolution = stream_config
             .as_ref()
             .map(|c| alvr_graphics::compute_target_view_resolution(c.view_resolution, &c.upscaling))
-            .unwrap_or(default_view_resolution);
+            .unwrap_or(lobby_resolution);
 
-        for (eye, swapchain) in swapchains.iter_mut().enumerate() {
-            swapchain.acquire_image().unwrap();
-            swapchain.wait_image(xr::Duration::INFINITE).unwrap();
-            if let Some(renderer) = &stream_renderer {
+        if let Some(renderer) = &stream_renderer {
+            for (eye, swapchain) in swapchains.iter_mut().enumerate() {
+                swapchain.acquire_image().unwrap();
+                swapchain.wait_image(xr::Duration::INFINITE).unwrap();
                 unsafe { renderer.render_view(hardware_buffer, eye) };
-            } else {
-                lobby_renderer.render_view(eye);
+                swapchain.release_image().unwrap();
             }
-            swapchain.release_image().unwrap();
+            renderer.flush();
+        } else {
+            let action = lobby_state.frame_action();
+            if action == LobbyFrameAction::RecreateAndRender {
+                let (lobby_swapchains, lobby_mode) = create_lobby_swapchain_pair(
+                    &xr_session,
+                    lobby_resolution,
+                    GL_RGBA8,
+                    lobby_state.prefers_static_swapchain(),
+                );
+                swapchains = lobby_swapchains;
+                lobby_state.on_swapchains_created(lobby_mode);
+            }
+
+            if action != LobbyFrameAction::ReuseExisting {
+                if let Err(err) = render_lobby_swapchains(&mut swapchains, &lobby_renderer) {
+                    if lobby_state.prefers_static_swapchain() {
+                        warn!(
+                            "Huawei OpenXR static lobby render failed ({err}); falling back to per-frame lobby rendering"
+                        );
+                        lobby_state.fallback_to_per_frame();
+                        swapchains = create_swapchain_pair(
+                            &xr_session,
+                            lobby_resolution,
+                            GL_RGBA8,
+                            xr::SwapchainCreateFlags::EMPTY,
+                        )
+                        .unwrap();
+                        render_lobby_swapchains(&mut swapchains, &lobby_renderer).unwrap();
+                    } else {
+                        error!("Huawei OpenXR lobby swapchain render failed: {err}");
+                        break;
+                    }
+                }
+                lobby_state.mark_rendered();
+            }
         }
 
         let rect = xr::Rect2Di {
@@ -558,6 +733,25 @@ pub fn run(native_window: *mut c_void) {
             xr::EnvironmentBlendMode::OPAQUE,
             &[&layer],
         ) {
+            if stream_renderer.is_none() && lobby_state.prefers_static_swapchain() {
+                warn!(
+                    "Huawei OpenXR static lobby submission failed ({err}); falling back to per-frame lobby rendering"
+                );
+                lobby_state.fallback_to_per_frame();
+                swapchains = create_swapchain_pair(
+                    &xr_session,
+                    lobby_resolution,
+                    GL_RGBA8,
+                    xr::SwapchainCreateFlags::EMPTY,
+                )
+                .unwrap();
+                let _ = xr_frame_stream.end(
+                    frame_state.predicted_display_time,
+                    xr::EnvironmentBlendMode::OPAQUE,
+                    &[],
+                );
+                continue;
+            }
             error!("Huawei OpenXR frame end failed: {err}");
             break;
         }
@@ -576,5 +770,66 @@ pub fn run(native_window: *mut c_void) {
     if session_running {
         core_ctx.pause();
         let _ = xr_session.end();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn static_lobby_renders_once_then_reuses_until_dirty() {
+        let mut state = HuaweiLobbyState::new(LobbySwapchainMode::StaticImage);
+        assert!(state.prefers_static_swapchain());
+        assert_eq!(
+            state.frame_action(),
+            LobbyFrameAction::RenderCurrentSwapchains
+        );
+
+        state.mark_rendered();
+        assert_eq!(state.frame_action(), LobbyFrameAction::ReuseExisting);
+        assert_eq!(state.frame_action(), LobbyFrameAction::ReuseExisting);
+
+        // HUD message change requires recreating STATIC_IMAGE swapchains before re-acquiring.
+        state.mark_dirty();
+        assert_eq!(state.frame_action(), LobbyFrameAction::RecreateAndRender);
+
+        state.on_swapchains_created(LobbySwapchainMode::StaticImage);
+        assert_eq!(
+            state.frame_action(),
+            LobbyFrameAction::RenderCurrentSwapchains
+        );
+
+        state.mark_rendered();
+        assert_eq!(state.frame_action(), LobbyFrameAction::ReuseExisting);
+    }
+
+    #[test]
+    fn streaming_stopped_and_fallback_transitions() {
+        let mut state = HuaweiLobbyState::new(LobbySwapchainMode::StaticImage);
+        state.mark_rendered();
+        assert_eq!(state.frame_action(), LobbyFrameAction::ReuseExisting);
+
+        // Returning to lobby after StreamingStopped marks newly created swapchains for redraw.
+        state.on_swapchains_created(LobbySwapchainMode::StaticImage);
+        assert_eq!(
+            state.frame_action(),
+            LobbyFrameAction::RenderCurrentSwapchains
+        );
+        state.mark_rendered();
+        assert_eq!(state.frame_action(), LobbyFrameAction::ReuseExisting);
+
+        // Runtime failure switches permanently to per-frame lobby rendering.
+        state.fallback_to_per_frame();
+        assert!(!state.prefers_static_swapchain());
+        assert_eq!(
+            state.frame_action(),
+            LobbyFrameAction::RenderCurrentSwapchains
+        );
+        state.mark_rendered();
+        assert_eq!(
+            state.frame_action(),
+            LobbyFrameAction::RenderCurrentSwapchains
+        );
     }
 }
