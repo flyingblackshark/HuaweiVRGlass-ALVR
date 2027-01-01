@@ -557,10 +557,8 @@ fn handle_direct_client_connection(
         );
 
         if auto_trust {
-            session_manager.update_client_connections(
-                client_hostname.clone(),
-                ClientConnectionsAction::Trust,
-            );
+            session_manager
+                .update_client_connections(client_hostname.clone(), ClientConnectionsAction::Trust);
         }
 
         session_manager
@@ -575,9 +573,7 @@ fn handle_direct_client_connection(
     }
 
     if !can_connect {
-        info!(
-            "Direct client {client_hostname} ({client_ip}) awaiting trust or already active"
-        );
+        info!("Direct client {client_hostname} ({client_ip}) awaiting trust or already active");
         return;
     }
 

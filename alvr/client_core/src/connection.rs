@@ -467,7 +467,8 @@ fn connection_pipeline(
                 // its first IDR (or after packet loss / saturation). Always gate on an IDR frame
                 // after fresh decoder creation, and enforce IDR recovery on Huawei.
                 let must_wait_for_idr = (awaiting_first_idr && !header.is_idr)
-                    || (stream_corrupted && (settings.connection.avoid_video_glitching || is_huawei));
+                    || (stream_corrupted
+                        && (settings.connection.avoid_video_glitching || is_huawei));
 
                 if !must_wait_for_idr {
                     // Metadata must be available before the decoder can return this frame.
