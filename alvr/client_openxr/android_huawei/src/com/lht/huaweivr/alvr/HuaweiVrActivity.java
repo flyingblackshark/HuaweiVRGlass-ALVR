@@ -1,6 +1,8 @@
 package com.lht.huaweivr.alvr;
 
 import android.app.Activity;
+import android.content.Intent;
+import android.content.SharedPreferences;
 import android.content.pm.ActivityInfo;
 import android.os.Bundle;
 import android.os.PowerManager;
@@ -17,15 +19,33 @@ import com.huawei.hvr.LibUpdateClient;
 public final class HuaweiVrActivity extends Activity implements SurfaceHolder.Callback {
     private static final String TAG = "HuaweiVrActivity";
     private static final long NATIVE_STOP_TIMEOUT_MS = 1500L;
+    public static final String PREFS_NAME = "alvr_huawei_prefs";
+    public static final String PREF_MANUAL_SERVER_IP = "manual_server_ip";
+    public static final String EXTRA_MANUAL_SERVER_IP = "manual_server_ip";
 
     private final Object nativeLifecycleLock = new Object();
     private boolean nativeLibraryLoaded;
     private boolean nativeStarted;
     private boolean nativeStopping;
 
+    private native boolean nativeSetManualServerIp(String serverAddress);
     private native boolean nativeStart(Surface surface);
     private native void nativeRequestStop();
     private native boolean nativeStop(long timeoutMs);
+
+    private String resolveManualServerIp() {
+        Intent intent = getIntent();
+        if (intent != null && intent.hasExtra(EXTRA_MANUAL_SERVER_IP)) {
+            String extra = intent.getStringExtra(EXTRA_MANUAL_SERVER_IP);
+            if (extra != null) {
+                return extra.trim();
+            }
+        }
+
+        SharedPreferences prefs = getSharedPreferences(PREFS_NAME, MODE_PRIVATE);
+        String saved = prefs.getString(PREF_MANUAL_SERVER_IP, "");
+        return saved == null ? "" : saved.trim();
+    }
 
     private void stopNativeIfNeeded() {
         synchronized (nativeLifecycleLock) {
@@ -104,6 +124,12 @@ public final class HuaweiVrActivity extends Activity implements SurfaceHolder.Ca
         }
 
         try {
+            System.loadLibrary("xr_loader");
+        } catch (UnsatisfiedLinkError error) {
+            Log.w(TAG, "Optional preload of libxr_loader.so failed; native loader will retry", error);
+        }
+
+        try {
             System.loadLibrary("alvr_client_openxr");
         } catch (UnsatisfiedLinkError error) {
             Log.e(TAG, "Failed to load ALVR native library", error);
@@ -133,6 +159,20 @@ public final class HuaweiVrActivity extends Activity implements SurfaceHolder.Ca
                 return;
             }
             nativeStarted = true;
+        }
+
+        String manualServerIp = resolveManualServerIp();
+        if (!manualServerIp.isEmpty()) {
+            Log.i(TAG, "Applying manual ALVR server IP: " + manualServerIp);
+        } else {
+            Log.i(TAG, "Using automatic ALVR server discovery");
+        }
+        try {
+            if (!nativeSetManualServerIp(manualServerIp)) {
+                Log.w(TAG, "Manual server IP rejected by native layer: " + manualServerIp);
+            }
+        } catch (Throwable error) {
+            Log.w(TAG, "Failed to pass manual server IP to native layer", error);
         }
 
         if (!nativeStart(holder.getSurface())) {
