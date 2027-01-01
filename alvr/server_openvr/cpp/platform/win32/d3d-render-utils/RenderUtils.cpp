@@ -220,13 +220,13 @@ ID3D11Texture2D* GetTextureFromHandle(ID3D11Device* device, HANDLE handle) {
         throw MakeException("D3D11 device is NULL!");
     }
     ID3D11Texture2D* texture = nullptr;
-    HRESULT openHr = device->OpenSharedResource(handle, __uuidof(ID3D11Texture2D), (void**)&texture);
+    HRESULT openHr
+        = device->OpenSharedResource(handle, __uuidof(ID3D11Texture2D), (void**)&texture);
     if (FAILED(openHr)) {
         ComPtr<ID3D11Device1> device1;
         if (SUCCEEDED(QUERY(device, &device1))) {
-            openHr = device1->OpenSharedResource1(
-                handle, __uuidof(ID3D11Texture2D), (void**)&texture
-            );
+            openHr
+                = device1->OpenSharedResource1(handle, __uuidof(ID3D11Texture2D), (void**)&texture);
         }
     }
     OK_OR_THROW(openHr, "[VDispDvr] SyncTexture is NULL!");

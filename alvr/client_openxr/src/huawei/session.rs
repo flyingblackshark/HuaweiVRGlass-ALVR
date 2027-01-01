@@ -328,7 +328,9 @@ fn run_inner(native_window: *mut c_void) -> Result<(), String> {
             (xr::ReferenceSpaceType::LOCAL, local_space)
         }
     };
-    diag_log(&format!("reference spaces ready: stage={stage_space_type:?}"));
+    diag_log(&format!(
+        "reference spaces ready: stage={stage_space_type:?}"
+    ));
 
     let lobby_renderer = HuaweiFramebufferRenderer::new(
         Rc::clone(&egl_context),
@@ -444,7 +446,8 @@ fn run_inner(native_window: *mut c_void) -> Result<(), String> {
                     // Keep lobby swapchains alive (matching v0.5.0) so HxrSwapchain::~HxrSwapchain
                     // is never called while initializing the streaming swapchains.
                     let _ = xr_session.enumerate_swapchain_formats();
-                    stream_swapchains = Some(create_swapchain_pair(&xr_session, resolution, GL_RGBA8)?);
+                    stream_swapchains =
+                        Some(create_swapchain_pair(&xr_session, resolution, GL_RGBA8)?);
                     stream_renderer = Some(HuaweiStreamRenderer::new(
                         Rc::clone(&egl_context),
                         parsed.view_resolution,
@@ -653,16 +656,16 @@ fn run_inner(native_window: *mut c_void) -> Result<(), String> {
         }
 
         let frame_poll_deadline = Instant::now() + frame_interval.mul_f32(0.8);
-        let (frame_timestamp, hardware_buffer, should_report_frame) =
-            if let Some((_, source)) = &mut decoder
-                && let Some(frame) = source.get_frame_until(frame_poll_deadline)
-            {
-                let should_report = frame_telemetry.should_report(frame.timestamp, frame.is_reused)
-                    && !frame.buffer_ptr.is_null();
-                (frame.timestamp, frame.buffer_ptr, should_report)
-            } else {
-                (display_time, ptr::null_mut(), false)
-            };
+        let (frame_timestamp, hardware_buffer, should_report_frame) = if let Some((_, source)) =
+            &mut decoder
+            && let Some(frame) = source.get_frame_until(frame_poll_deadline)
+        {
+            let should_report = frame_telemetry.should_report(frame.timestamp, frame.is_reused)
+                && !frame.buffer_ptr.is_null();
+            (frame.timestamp, frame.buffer_ptr, should_report)
+        } else {
+            (display_time, ptr::null_mut(), false)
+        };
 
         if stream_renderer.is_some() {
             let int_ctx = interaction_context.read();
@@ -861,8 +864,7 @@ fn run_inner(native_window: *mut c_void) -> Result<(), String> {
         } else {
             frame_state.predicted_display_time
         };
-        if let Err(err) =
-            xr_frame_stream.end(end_time, xr::EnvironmentBlendMode::OPAQUE, &[&layer])
+        if let Err(err) = xr_frame_stream.end(end_time, xr::EnvironmentBlendMode::OPAQUE, &[&layer])
         {
             error!("Huawei OpenXR frame end failed: {err}");
             diag_log(&format!("xrEndFrame failed: {err}"));
