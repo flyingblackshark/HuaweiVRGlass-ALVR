@@ -236,7 +236,7 @@ pub fn run(native_window: *mut c_void) {
                 }
                 ClientCoreEvent::StreamingStarted(config) => {
                     let parsed = ParsedStreamConfig::new(&config);
-                    let resolution = alvr_graphics::compute_target_view_resolution(
+                    let resolution = alvr_session::compute_target_view_resolution(
                         parsed.view_resolution,
                         &parsed.upscaling,
                     );
@@ -407,16 +407,16 @@ pub fn run(native_window: *mut c_void) {
         }
 
         let frame_poll_deadline = Instant::now() + frame_interval.mul_f32(0.8);
-        let (frame_timestamp, hardware_buffer, should_report_frame) =
-            if let Some(source) = &mut decoder_source
-                && let Some(frame) = source.get_frame_until(frame_poll_deadline)
-            {
-                let should_report = frame_telemetry.should_report(frame.timestamp, frame.is_reused)
-                    && !frame.buffer_ptr.is_null();
-                (frame.timestamp, frame.buffer_ptr, should_report)
-            } else {
-                (display_time, ptr::null_mut(), false)
-            };
+        let (frame_timestamp, hardware_buffer, should_report_frame) = if let Some(source) =
+            &mut decoder_source
+            && let Some(frame) = source.get_frame_until(frame_poll_deadline)
+        {
+            let should_report = frame_telemetry.should_report(frame.timestamp, frame.is_reused)
+                && !frame.buffer_ptr.is_null();
+            (frame.timestamp, frame.buffer_ptr, should_report)
+        } else {
+            (display_time, ptr::null_mut(), false)
+        };
 
         if stream_renderer.is_some() {
             let int_ctx = interaction_context.read();
@@ -507,7 +507,7 @@ pub fn run(native_window: *mut c_void) {
 
         let resolution = stream_config
             .as_ref()
-            .map(|c| alvr_graphics::compute_target_view_resolution(c.view_resolution, &c.upscaling))
+            .map(|c| alvr_session::compute_target_view_resolution(c.view_resolution, &c.upscaling))
             .unwrap_or(default_view_resolution);
 
         for (eye, swapchain) in swapchains.iter_mut().enumerate() {

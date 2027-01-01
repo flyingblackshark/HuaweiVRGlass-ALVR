@@ -323,6 +323,8 @@ fn build_android_lib_impl(dir_name: &str, profile: Profile, link_stdcpp: bool, a
     }
     if !link_stdcpp {
         rust_flags.push("--no-default-features");
+        rust_flags.push("--features");
+        rust_flags.push("graphics");
     }
     let rust_flags_ref = &rust_flags;
 
@@ -349,17 +351,33 @@ pub fn build_android_client_openxr_lib(profile: Profile, link_stdcpp: bool) {
     build_android_lib_impl("client_openxr", profile, link_stdcpp, false)
 }
 
-pub fn build_android_client(profile: Profile) {
+pub fn build_android_client(profile: Profile, huawei: bool) {
     let sh = Shell::new().unwrap();
 
+    let profile_name = match (profile, huawei) {
+        (Profile::Distribution, true) => "distribution-huawei",
+        (Profile::Distribution, false) => "distribution",
+        (Profile::Release, _) => "release",
+        (Profile::Debug, _) => "debug",
+    };
+
     let mut flags = vec![];
-    match profile {
-        Profile::Distribution => {
+    match (profile, huawei) {
+        (Profile::Distribution, true) => {
             flags.push("--profile");
-            flags.push("distribution")
+            flags.push("distribution-huawei");
         }
-        Profile::Release => flags.push("--release"),
-        Profile::Debug => (),
+        (Profile::Distribution, false) => {
+            flags.push("--profile");
+            flags.push("distribution");
+        }
+        (Profile::Release, _) => flags.push("--release"),
+        (Profile::Debug, _) => (),
+    }
+    if huawei {
+        flags.push("--target");
+        flags.push("armv7-linux-androideabi");
+        flags.push("--no-default-features");
     }
     let flags_ref = &flags;
 
@@ -372,9 +390,14 @@ pub fn build_android_client(profile: Profile) {
     // Create debug keystore (signing will be overwritten by CI)
     if env::var(format!(
         "CARGO_APK_{}_KEYSTORE",
-        profile.to_string().to_uppercase()
+        profile_name.to_uppercase().replace('-', "_")
     ))
     .is_err()
+        && env::var(format!(
+            "CARGO_APK_{}_KEYSTORE",
+            profile.to_string().to_uppercase()
+        ))
+        .is_err()
         && matches!(profile, Profile::Release | Profile::Distribution)
     {
         let keystore_path = build_dir.join("debug.keystore");
@@ -418,7 +441,7 @@ pub fn build_android_client(profile: Profile) {
 
     sh.copy_file(
         afs::target_dir()
-            .join(profile.to_string())
+            .join(profile_name)
             .join("apk/alvr_client_openxr.apk"),
         build_dir.join(format!("{ARTIFACT_NAME}.apk")),
     )

@@ -3,3 +3,6 @@ xtask = "run -p alvr_xtask --"
 
 [target.x86_64-pc-windows-msvc]
 rustflags = ["-C", "target-feature=+crt-static"]
+
+[target.armv7-linux-androideabi]
+rustflags = ["-C", "target-feature=+neon,+vfp4"]

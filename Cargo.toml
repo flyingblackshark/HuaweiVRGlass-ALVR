@@ -33,3 +33,9 @@ strip = false
 inherits = "release"
 codegen-units = 1
 lto = true
+
+[profile.distribution-huawei]
+inherits = "distribution"
+debug = false
+panic = "abort"
+strip = "symbols"

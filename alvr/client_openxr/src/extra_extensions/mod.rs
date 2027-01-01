@@ -7,7 +7,9 @@ mod facial_simulation_bd;
 mod facial_tracking_htc;
 mod motion_tracking_bd;
 mod multimodal_input;
+#[cfg(feature = "graphics")]
 mod passthrough_fb;
+#[cfg(feature = "graphics")]
 mod passthrough_htc;
 
 pub use body_tracking_bd::*;
@@ -19,7 +21,9 @@ pub use facial_simulation_bd::*;
 pub use facial_tracking_htc::*;
 pub use motion_tracking_bd::*;
 pub use multimodal_input::*;
+#[cfg(feature = "graphics")]
 pub use passthrough_fb::*;
+#[cfg(feature = "graphics")]
 pub use passthrough_htc::*;
 
 use openxr::{self as xr, sys};

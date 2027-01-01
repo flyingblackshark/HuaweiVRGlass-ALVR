@@ -9,7 +9,6 @@ use alvr_common::{
     glam::{Quat, Vec3},
     *,
 };
-use alvr_graphics::HandData;
 use alvr_packets::{ButtonEntry, ButtonValue, ClientStreamConfig, FaceData, FaceExpressions};
 use alvr_session::{BodyTrackingBDConfig, BodyTrackingSourcesConfig, FaceTrackingSourcesConfig};
 use openxr as xr;

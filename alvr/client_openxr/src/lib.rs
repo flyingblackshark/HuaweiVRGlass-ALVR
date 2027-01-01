@@ -1,31 +1,50 @@
+#[cfg(feature = "graphics")]
 mod c_api;
 mod extra_extensions;
+#[cfg(feature = "graphics")]
 mod graphics;
 mod huawei;
 mod interaction;
+#[cfg(feature = "graphics")]
 mod lobby;
+#[cfg(feature = "graphics")]
 mod passthrough;
 mod stream;
 
+#[cfg(feature = "graphics")]
 use crate::stream::ParsedStreamConfig;
+#[cfg(feature = "graphics")]
 use alvr_client_core::{ClientCapabilities, ClientCoreContext, ClientCoreEvent};
+#[cfg(all(target_os = "android", not(feature = "graphics")))]
+use alvr_common::error;
+#[cfg(feature = "graphics")]
+use alvr_common::error;
 use alvr_common::{
-    Fov, HAND_LEFT_ID, Pose, debug, error,
-    glam::{Quat, UVec2, Vec3},
-    info,
-    parking_lot::RwLock,
+    Fov, Pose,
+    glam::{Quat, Vec3},
 };
+#[cfg(feature = "graphics")]
+use alvr_common::{HAND_LEFT_ID, debug, glam::UVec2, info, parking_lot::RwLock};
+#[cfg(feature = "graphics")]
 use alvr_graphics::GraphicsContext;
+#[cfg(feature = "graphics")]
 use alvr_session::{BodyTrackingBDConfig, BodyTrackingSourcesConfig, PerformanceLevel};
 use alvr_system_info::Platform;
+#[cfg(feature = "graphics")]
 use extra_extensions::{
     BD_MOTION_TRACKING_EXTENSION_NAME, META_BODY_TRACKING_FIDELITY_EXTENSION_NAME,
     PICO_CONFIGURATION_EXTENSION_NAME,
 };
+#[cfg(feature = "graphics")]
 use interaction::{InteractionContext, InteractionSourcesConfig};
+#[cfg(feature = "graphics")]
 use lobby::Lobby;
 use openxr as xr;
+#[cfg(feature = "graphics")]
 use passthrough::PassthroughLayer;
+#[cfg(not(feature = "graphics"))]
+use std::time::Duration;
+#[cfg(feature = "graphics")]
 use std::{
     ffi::CStr,
     path::Path,
@@ -34,6 +53,7 @@ use std::{
     thread,
     time::{Duration, Instant},
 };
+#[cfg(feature = "graphics")]
 use stream::StreamContext;
 
 fn from_xr_vec3(v: xr::Vector3f) -> Vec3 {
@@ -101,6 +121,7 @@ fn to_xr_time(timestamp: Duration) -> xr::Time {
     xr::Time::from_nanos(timestamp.as_nanos() as _)
 }
 
+#[cfg(feature = "graphics")]
 fn to_perf_settings_level(level: PerformanceLevel) -> xr::PerfSettingsLevelEXT {
     match level {
         PerformanceLevel::PowerSavings => xr::PerfSettingsLevelEXT::POWER_SAVINGS,
@@ -110,6 +131,7 @@ fn to_perf_settings_level(level: PerformanceLevel) -> xr::PerfSettingsLevelEXT {
     }
 }
 
+#[cfg(feature = "graphics")]
 fn set_performance_level(
     xr_instance: &xr::Instance,
     xr_session: &xr::Session<xr::OpenGlEs>,
@@ -127,6 +149,7 @@ fn set_performance_level(
     }
 }
 
+#[cfg(feature = "graphics")]
 fn default_view() -> xr::View {
     xr::View {
         pose: xr::Posef {
@@ -148,6 +171,7 @@ fn default_view() -> xr::View {
 }
 
 // This exists to circumvent dead-code analysis
+#[cfg(feature = "graphics")]
 fn create_session(
     xr_instance: &xr::Instance,
     xr_system: xr::SystemId,
@@ -165,6 +189,7 @@ fn create_session(
     }
 }
 
+#[cfg(feature = "graphics")]
 pub fn entry_point() {
     alvr_client_core::init_logging();
 
@@ -683,8 +708,6 @@ fn xr_runtime_now(xr_instance: &xr::Instance) -> Option<xr::Time> {
 #[cfg(target_os = "android")]
 #[unsafe(no_mangle)]
 fn android_main(app: android_activity::AndroidApp) {
-    use android_activity::{InputStatus, MainEvent, PollEvent};
-
     alvr_client_core::init_logging();
     alvr_system_info::configure_vr_window();
 
@@ -693,37 +716,48 @@ fn android_main(app: android_activity::AndroidApp) {
         return;
     }
 
-    let rendering_thread = thread::spawn(|| {
-        // workaround for the Pico runtime
-        let context = ndk_context::android_context();
-        let vm = unsafe { jni::JavaVM::from_raw(context.vm().cast()) };
-        vm.attach_current_thread(|_env| {
-            alvr_system_info::set_current_thread_priority(
-                "alvr-render",
-                alvr_system_info::AndroidThreadPriority::UrgentDisplay,
-            );
-            entry_point();
+    #[cfg(feature = "graphics")]
+    {
+        use android_activity::{InputStatus, MainEvent, PollEvent};
 
-            jni::errors::Result::Ok(())
-        })
-        .unwrap();
-    });
+        let rendering_thread = thread::spawn(|| {
+            // workaround for the Pico runtime
+            let context = ndk_context::android_context();
+            let vm = unsafe { jni::JavaVM::from_raw(context.vm().cast()) };
+            vm.attach_current_thread(|_env| {
+                alvr_system_info::set_current_thread_priority(
+                    "alvr-render",
+                    alvr_system_info::AndroidThreadPriority::UrgentDisplay,
+                );
+                entry_point();
 
-    let mut should_quit = false;
-    while !should_quit {
-        app.poll_events(Some(Duration::from_millis(100)), |event| match event {
-            PollEvent::Main(MainEvent::Destroy) => {
-                should_quit = true;
-            }
-            PollEvent::Main(MainEvent::InputAvailable) => {
-                if let Ok(mut iter) = app.input_events_iter() {
-                    while iter.next(|_| InputStatus::Unhandled) {}
-                }
-            }
-            _ => (),
+                jni::errors::Result::Ok(())
+            })
+            .unwrap();
         });
+
+        let mut should_quit = false;
+        while !should_quit {
+            app.poll_events(Some(Duration::from_millis(100)), |event| match event {
+                PollEvent::Main(MainEvent::Destroy) => {
+                    should_quit = true;
+                }
+                PollEvent::Main(MainEvent::InputAvailable) => {
+                    if let Ok(mut iter) = app.input_events_iter() {
+                        while iter.next(|_| InputStatus::Unhandled) {}
+                    }
+                }
+                _ => (),
+            });
+        }
+
+        // Note: the quit event is sent from OpenXR too, this will return rather quicly.
+        rendering_thread.join().unwrap();
     }
 
-    // Note: the quit event is sent from OpenXR too, this will return rather quicly.
-    rendering_thread.join().unwrap();
+    #[cfg(not(feature = "graphics"))]
+    {
+        let _ = app;
+        error!("Non-Huawei OpenXR renderer is unavailable (built without `graphics` feature)");
+    }
 }
