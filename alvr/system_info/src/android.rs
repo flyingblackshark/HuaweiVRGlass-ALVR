@@ -332,39 +332,41 @@ impl WifiLockOps for JniMulticastLockOps<'_, '_> {
 // Code inspired from https://github.com/Meumeu/WiVRn/blob/master/client/application.cpp
 pub fn set_wifi_lock(enabled: bool) {
     if let Err(err) = vm().attach_current_thread(|env| -> JniResult<()> {
-        {
-            let mut slot = WIFI_LOCK.lock();
-            let mut ops = JniWifiLockOps { env };
-            match slot.set(enabled, &mut ops) {
-                Ok(WifiLockOutcome::Acquired | WifiLockOutcome::Released | WifiLockOutcome::NoOp) => {
-                }
-                Ok(WifiLockOutcome::Mismatch { expected, actual }) => {
-                    warn!("Failed to set wifi lock: expected {expected}, got {actual}");
-                }
-                Err(err) => {
-                    warn!("Failed to set wifi lock ({enabled}): {err}");
-                }
+        let mut slot = WIFI_LOCK.lock();
+        let mut ops = JniWifiLockOps { env };
+        match slot.set(enabled, &mut ops) {
+            Ok(WifiLockOutcome::Acquired | WifiLockOutcome::Released | WifiLockOutcome::NoOp) => {}
+            Ok(WifiLockOutcome::Mismatch { expected, actual }) => {
+                warn!("Failed to set wifi lock: expected {expected}, got {actual}");
             }
-        }
-
-        {
-            let mut slot = MULTICAST_LOCK.lock();
-            let mut ops = JniMulticastLockOps { env };
-            match slot.set(enabled, &mut ops) {
-                Ok(WifiLockOutcome::Acquired | WifiLockOutcome::Released | WifiLockOutcome::NoOp) => {
-                }
-                Ok(WifiLockOutcome::Mismatch { expected, actual }) => {
-                    warn!("Failed to set multicast lock: expected {expected}, got {actual}");
-                }
-                Err(err) => {
-                    warn!("Failed to set multicast lock ({enabled}): {err}");
-                }
+            Err(err) => {
+                warn!("Failed to set wifi lock ({enabled}): {err}");
             }
         }
 
         Ok(())
     }) {
         warn!("Failed to attach thread for wifi lock: {err}");
+    }
+}
+
+pub fn set_multicast_lock(enabled: bool) {
+    if let Err(err) = vm().attach_current_thread(|env| -> JniResult<()> {
+        let mut slot = MULTICAST_LOCK.lock();
+        let mut ops = JniMulticastLockOps { env };
+        match slot.set(enabled, &mut ops) {
+            Ok(WifiLockOutcome::Acquired | WifiLockOutcome::Released | WifiLockOutcome::NoOp) => {}
+            Ok(WifiLockOutcome::Mismatch { expected, actual }) => {
+                warn!("Failed to set multicast lock: expected {expected}, got {actual}");
+            }
+            Err(err) => {
+                warn!("Failed to set multicast lock ({enabled}): {err}");
+            }
+        }
+
+        Ok(())
+    }) {
+        warn!("Failed to attach thread for multicast lock: {err}");
     }
 }
 

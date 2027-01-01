@@ -106,7 +106,6 @@ impl ClientCoreContext {
             let mut permissions = additional_permissions;
             permissions.push(alvr_system_info::MICROPHONE_PERMISSION);
             alvr_system_info::try_get_permissions(&permissions);
-            alvr_system_info::set_wifi_lock(true);
         }
 
         let platform = capabilities.platform;
@@ -156,6 +155,14 @@ impl ClientCoreContext {
                 &self.connection_context.disconnected_notif,
                 &mut connection_state_lock,
             );
+        }
+
+        drop(connection_state_lock);
+
+        #[cfg(target_os = "android")]
+        {
+            alvr_system_info::set_multicast_lock(false);
+            alvr_system_info::set_wifi_lock(false);
         }
     }
 
@@ -367,6 +374,9 @@ impl Drop for ClientCoreContext {
         }
 
         #[cfg(target_os = "android")]
-        alvr_system_info::set_wifi_lock(false);
+        {
+            alvr_system_info::set_multicast_lock(false);
+            alvr_system_info::set_wifi_lock(false);
+        }
     }
 }

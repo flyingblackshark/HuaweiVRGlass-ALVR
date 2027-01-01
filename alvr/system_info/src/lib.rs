@@ -430,6 +430,54 @@ mod tests {
     }
 
     #[test]
+    fn wifi_and_multicast_lock_slots_transition_independently() {
+        let mut wifi_slot = WifiLockSlot::default();
+        let mut multicast_slot = WifiLockSlot::default();
+        let mut wifi_ops = FakeWifiLockOps::new();
+        let mut multicast_ops = FakeWifiLockOps::new();
+
+        // Idle: neither lock is acquired.
+        assert_eq!(wifi_ops.created_count, 0);
+        assert_eq!(multicast_ops.created_count, 0);
+
+        // Discovery: only MulticastLock is acquired; WifiLock remains untouched.
+        assert_eq!(
+            multicast_slot.set(true, &mut multicast_ops),
+            Ok(WifiLockOutcome::Acquired)
+        );
+        assert_eq!(multicast_ops.locks_held, vec![true]);
+        assert_eq!(wifi_ops.created_count, 0);
+
+        // Handshake/streaming: MulticastLock is released and WifiLock is acquired.
+        assert_eq!(
+            multicast_slot.set(false, &mut multicast_ops),
+            Ok(WifiLockOutcome::Released)
+        );
+        assert_eq!(
+            wifi_slot.set(true, &mut wifi_ops),
+            Ok(WifiLockOutcome::Acquired)
+        );
+        assert_eq!(multicast_ops.locks_held, vec![false]);
+        assert_eq!(wifi_ops.locks_held, vec![true]);
+
+        // Pause/Drop: releasing both leaves both released and repeated releases are no-ops.
+        assert_eq!(
+            multicast_slot.set(false, &mut multicast_ops),
+            Ok(WifiLockOutcome::NoOp)
+        );
+        assert_eq!(
+            wifi_slot.set(false, &mut wifi_ops),
+            Ok(WifiLockOutcome::Released)
+        );
+        assert_eq!(
+            wifi_slot.set(false, &mut wifi_ops),
+            Ok(WifiLockOutcome::NoOp)
+        );
+        assert_eq!(multicast_ops.locks_held, vec![false]);
+        assert_eq!(wifi_ops.locks_held, vec![false]);
+    }
+
+    #[test]
     fn thermal_status_mapping_and_ordering() {
         assert_eq!(
             ThermalStatus::from_android_status(0),

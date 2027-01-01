@@ -109,6 +109,53 @@ impl VideoParseErrorTracker {
     }
 }
 
+struct ScopedLockGuard<F: FnOnce()> {
+    on_drop: Option<F>,
+}
+
+impl<F: FnOnce()> ScopedLockGuard<F> {
+    fn new(on_acquire: impl FnOnce(), on_drop: F) -> Self {
+        on_acquire();
+        Self {
+            on_drop: Some(on_drop),
+        }
+    }
+}
+
+impl<F: FnOnce()> Drop for ScopedLockGuard<F> {
+    fn drop(&mut self) {
+        if let Some(on_drop) = self.on_drop.take() {
+            on_drop();
+        }
+    }
+}
+
+fn acquire_multicast_lock_guard() -> ScopedLockGuard<fn()> {
+    ScopedLockGuard::new(
+        || {
+            #[cfg(target_os = "android")]
+            alvr_system_info::set_multicast_lock(true);
+        },
+        || {
+            #[cfg(target_os = "android")]
+            alvr_system_info::set_multicast_lock(false);
+        },
+    )
+}
+
+fn acquire_wifi_lock_guard() -> ScopedLockGuard<fn()> {
+    ScopedLockGuard::new(
+        || {
+            #[cfg(target_os = "android")]
+            alvr_system_info::set_wifi_lock(true);
+        },
+        || {
+            #[cfg(target_os = "android")]
+            alvr_system_info::set_wifi_lock(false);
+        },
+    )
+}
+
 pub type DecoderCallback = dyn FnMut(Duration, &[u8]) -> bool + Send;
 
 #[derive(Default)]
@@ -186,8 +233,9 @@ fn connection_pipeline(
     dbg_connection!("connection_pipeline: Begin");
 
     let (mut handshake_connection, server_ip) = {
+        let _multicast_lock_guard = acquire_multicast_lock_guard();
         let config = Config::load();
-        let announcer_socket = AnnouncerSocket::new(&config.hostname).to_con()?;
+        let mut announcer_socket = AnnouncerSocket::new(&config.hostname).to_con()?;
         let listener_socket =
             alvr_sockets::get_server_listener(HANDSHAKE_ACTION_TIMEOUT).to_con()?;
 
@@ -207,6 +255,8 @@ fn connection_pipeline(
             }
         }
     };
+
+    let _wifi_lock_guard = acquire_wifi_lock_guard();
 
     let mut connection_state_lock = ctx.state.write();
     let disconnect_notif = Arc::new(Condvar::new());
@@ -732,4 +782,48 @@ fn connection_pipeline(
     dbg_connection!("connection_pipeline: End");
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::ScopedLockGuard;
+    use std::cell::RefCell;
+
+    #[test]
+    fn scoped_lock_guard_releases_on_normal_exit_and_early_error() {
+        let events = RefCell::new(Vec::new());
+
+        {
+            let _multicast_guard = ScopedLockGuard::new(
+                || events.borrow_mut().push("multicast:acquire"),
+                || events.borrow_mut().push("multicast:release"),
+            );
+            events.borrow_mut().push("discovery");
+        }
+
+        fn run_failing_handshake(events: &RefCell<Vec<&'static str>>) -> Result<(), &'static str> {
+            let _wifi_guard = ScopedLockGuard::new(
+                || events.borrow_mut().push("wifi:acquire"),
+                || events.borrow_mut().push("wifi:release"),
+            );
+            events.borrow_mut().push("handshake");
+            Err("handshake failed")?;
+            Ok(())
+        }
+
+        let result = run_failing_handshake(&events);
+
+        assert_eq!(result, Err("handshake failed"));
+        assert_eq!(
+            *events.borrow(),
+            vec![
+                "multicast:acquire",
+                "discovery",
+                "multicast:release",
+                "wifi:acquire",
+                "handshake",
+                "wifi:release",
+            ]
+        );
+    }
 }
