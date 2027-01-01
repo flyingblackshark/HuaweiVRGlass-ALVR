@@ -7,14 +7,15 @@ use alvr_common::{ConResult, HandleTryAgain, ToCon, anyhow::Result, con_bail, pa
 use socket2::Socket;
 use std::{
     collections::HashMap,
-    io::Write,
-    mem::{self, MaybeUninit},
+    io::{self, Read, Write},
+    mem,
     net::{IpAddr, SocketAddr, TcpListener, TcpStream},
     sync::Arc,
     time::Duration,
 };
 
 pub const SHARD_PREFIX_SIZE: usize = SHARD_COMMON_PREFIX_SIZE + mem::size_of::<u32>(); // shard size
+const READ_BUFFER_CAPACITY: usize = 64 * 1024;
 
 pub fn bind(timeout: Duration, port: u16) -> Result<TcpListener> {
     let socket: Socket = TcpListener::bind((LOCAL_IP, port))?.into();
@@ -101,28 +102,90 @@ impl MultiplexedSocketWriter for MultiplexedTcpWriter {
     }
 }
 
-struct RecvState {
+struct TcpReadBuffer {
+    inner: Arc<Socket>,
+    buffer: Box<[u8]>,
+    pos: usize,
+    len: usize,
+}
+
+impl TcpReadBuffer {
+    fn new(inner: Arc<Socket>, capacity: usize) -> Self {
+        Self {
+            inner,
+            buffer: vec![0; capacity].into_boxed_slice(),
+            pos: 0,
+            len: 0,
+        }
+    }
+
+    fn fill(&mut self) -> ConResult {
+        let size = loop {
+            match self.inner.as_ref().read(&mut self.buffer) {
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                res => break res.handle_try_again()?,
+            }
+        };
+
+        if size == 0 {
+            con_bail!("Connection closed by peer");
+        }
+
+        self.pos = 0;
+        self.len = size;
+
+        Ok(())
+    }
+
+    fn next_chunk(&mut self, max_len: usize) -> ConResult<&[u8]> {
+        if self.pos == self.len {
+            self.fill()?;
+        }
+
+        let to_take = max_len.min(self.len - self.pos);
+        let start = self.pos;
+        self.pos += to_take;
+
+        Ok(&self.buffer[start..start + to_take])
+    }
+}
+
+struct PayloadRecvState {
     prefix: ShardPrefix,
-    shard_length: usize,  // contains prefix length itself
-    packet_cursor: usize, // counts also the prefix bytes
-    overwritten_data_backup: Option<[MaybeUninit<u8>; SHARD_PREFIX_SIZE]>,
+    shard_payload_size: usize,
+    payload_cursor: usize,
     should_discard: bool,
+}
+
+enum ShardRecvState {
+    ReadingHeader {
+        bytes: [u8; SHARD_PREFIX_SIZE],
+        cursor: usize,
+    },
+    ReadingPayload(PayloadRecvState),
+}
+
+impl ShardRecvState {
+    fn reading_header() -> Self {
+        Self::ReadingHeader {
+            bytes: [0; SHARD_PREFIX_SIZE],
+            cursor: 0,
+        }
+    }
 }
 
 struct InProgressPacket {
     packet_index: u32,
-    buffer: Vec<u8>,    // contains the prefix
-    buffer_size: usize, // size of the packet counting prefix
+    buffer: Vec<u8>, // contains the prefix
     shards_count: usize,
     received_shards_count: usize,
 }
 
 pub struct MultiplexedTcpReader {
-    inner: Arc<Socket>,
+    read_buf: TcpReadBuffer,
     max_packet_size: usize,
-    shard_recv_state: Option<RecvState>,
+    shard_recv_state: ShardRecvState,
     in_progress_packets: HashMap<u16, InProgressPacket>,
-    discarded_shards_sink: Vec<u8>,
     used_buffers_poll_timeout: Duration,
 }
 
@@ -134,28 +197,16 @@ impl MultiplexedSocketReader for MultiplexedTcpReader {
     fn recv(&mut self, stream_queues: &HashMap<u16, StreamRecvQueues>) -> ConResult {
         let max_shard_data_size = self.max_packet_size - SHARD_PREFIX_SIZE;
 
-        let shard_recv_state_mut = if let Some(state) = &mut self.shard_recv_state {
-            state
-        } else {
-            let mut prefix_bytes = [0u8; SHARD_PREFIX_SIZE];
-
-            loop {
-                let count = self
-                    .inner
-                    .peek(unsafe {
-                        &mut *(&mut prefix_bytes as *mut [u8] as *mut [MaybeUninit<u8>])
-                    })
-                    .handle_try_again()?;
-                if count == SHARD_PREFIX_SIZE {
-                    break;
-                } else if count == 0 {
-                    con_bail!("Connection closed by peer");
-                }
+        if let ShardRecvState::ReadingHeader { bytes, cursor } = &mut self.shard_recv_state {
+            while *cursor < SHARD_PREFIX_SIZE {
+                let chunk = self.read_buf.next_chunk(SHARD_PREFIX_SIZE - *cursor)?;
+                bytes[*cursor..*cursor + chunk.len()].copy_from_slice(chunk);
+                *cursor += chunk.len();
             }
 
-            let prefix = ShardPrefix::read(&prefix_bytes);
+            let prefix = ShardPrefix::read(bytes);
             let shard_payload_size = u32::from_le_bytes(
-                prefix_bytes[SHARD_COMMON_PREFIX_SIZE..SHARD_PREFIX_SIZE]
+                bytes[SHARD_COMMON_PREFIX_SIZE..SHARD_PREFIX_SIZE]
                     .try_into()
                     .unwrap(),
             ) as usize;
@@ -169,13 +220,17 @@ impl MultiplexedSocketReader for MultiplexedTcpReader {
                 );
             }
 
-            self.shard_recv_state.insert(RecvState {
+            self.shard_recv_state = ShardRecvState::ReadingPayload(PayloadRecvState {
                 prefix,
-                shard_length: SHARD_PREFIX_SIZE + shard_payload_size,
-                packet_cursor: 0,
-                overwritten_data_backup: None,
+                shard_payload_size,
+                payload_cursor: 0,
                 should_discard: false,
-            })
+            });
+        }
+
+        let ShardRecvState::ReadingPayload(shard_recv_state_mut) = &mut self.shard_recv_state
+        else {
+            unreachable!();
         };
 
         let stream_id = shard_recv_state_mut.prefix.stream_id;
@@ -205,13 +260,13 @@ impl MultiplexedSocketReader for MultiplexedTcpReader {
                     let shards_count = shard_recv_state_mut.prefix.shards_count;
                     buffer.clear();
                     buffer.reserve(SHARD_PREFIX_SIZE + max_shard_data_size * shards_count);
+                    buffer.resize(SHARD_PREFIX_SIZE, 0);
 
                     if let Some(stale_packet) = self.in_progress_packets.insert(
                         stream_id,
                         InProgressPacket {
                             packet_index,
                             buffer,
-                            buffer_size: 0,
                             shards_count,
                             received_shards_count: 0,
                         },
@@ -224,81 +279,49 @@ impl MultiplexedSocketReader for MultiplexedTcpReader {
             }
         }
 
-        let (buffer, packet_start_index) = if shard_recv_state_mut.should_discard {
-            self.discarded_shards_sink
-                .reserve(shard_recv_state_mut.shard_length);
-
-            (&mut self.discarded_shards_sink, 0)
-        } else {
-            let Some(packet) = self.in_progress_packets.get_mut(&stream_id) else {
-                con_bail!("Missing in-progress packet for stream {stream_id}");
-            };
-            if packet.received_shards_count != shard_index {
-                con_bail!(
-                    "Out of order shard {shard_index} for stream {stream_id}, expected {}",
-                    packet.received_shards_count
-                );
+        if shard_recv_state_mut.should_discard {
+            while shard_recv_state_mut.payload_cursor < shard_recv_state_mut.shard_payload_size {
+                let chunk = self.read_buf.next_chunk(
+                    shard_recv_state_mut.shard_payload_size - shard_recv_state_mut.payload_cursor,
+                )?;
+                shard_recv_state_mut.payload_cursor += chunk.len();
             }
 
-            // Note: there is no prefix offset, since we want to write the prefix too.
-            let packet_start_index = packet.buffer_size.saturating_sub(SHARD_PREFIX_SIZE);
-
-            (&mut packet.buffer, packet_start_index)
-        };
-
-        // Note: this is a MaybeUninit slice
-        let sub_buffer = &mut buffer.spare_capacity_mut()[packet_start_index..]
-            [..shard_recv_state_mut.shard_length];
-
-        // Backup the small section of bytes that will be overwritten by reading from socket.
-        if shard_recv_state_mut.overwritten_data_backup.is_none() {
-            shard_recv_state_mut.overwritten_data_backup =
-                Some(sub_buffer[..SHARD_PREFIX_SIZE].try_into().unwrap());
-        }
-
-        // This loop may bail out at any time if a timeout is reached. This is correctly handled
-        // by the previous code.
-        while shard_recv_state_mut.packet_cursor < shard_recv_state_mut.shard_length {
-            let size = self
-                .inner
-                .recv(&mut sub_buffer[shard_recv_state_mut.packet_cursor..])
-                .handle_try_again()?;
-            if size == 0 {
-                con_bail!("Connection closed by peer");
-            }
-
-            shard_recv_state_mut.packet_cursor += size;
-        }
-
-        // Restore backed up bytes
-        if let Some(backup) = shard_recv_state_mut.overwritten_data_backup.take() {
-            sub_buffer[..SHARD_PREFIX_SIZE].copy_from_slice(&backup);
-        }
-
-        let shard_end_index = packet_start_index + shard_recv_state_mut.shard_length;
-        let should_discard = shard_recv_state_mut.should_discard;
-
-        // Mark current shard as read and allow for a new shard to be read
-        self.shard_recv_state = None;
-
-        if should_discard {
+            // Mark current shard as read and allow for a new shard to be read
+            self.shard_recv_state = ShardRecvState::reading_header();
             return Ok(());
         }
 
         let Some(packet) = self.in_progress_packets.get_mut(&stream_id) else {
             con_bail!("Missing in-progress packet for stream {stream_id}");
         };
-        packet.buffer_size = usize::max(packet.buffer_size, shard_end_index);
+        if packet.received_shards_count != shard_index {
+            con_bail!(
+                "Out of order shard {shard_index} for stream {stream_id}, expected {}",
+                packet.received_shards_count
+            );
+        }
+
+        // This loop may bail out at any time if a timeout is reached. Partial progress is
+        // preserved in `shard_recv_state` and `packet.buffer` and resumed on the next `recv` call.
+        while shard_recv_state_mut.payload_cursor < shard_recv_state_mut.shard_payload_size {
+            let chunk = self.read_buf.next_chunk(
+                shard_recv_state_mut.shard_payload_size - shard_recv_state_mut.payload_cursor,
+            )?;
+            packet.buffer.extend_from_slice(chunk);
+            shard_recv_state_mut.payload_cursor += chunk.len();
+        }
+
+        // Mark current shard as read and allow for a new shard to be read
+        self.shard_recv_state = ShardRecvState::reading_header();
+
         packet.received_shards_count += 1;
 
         // Check if packet is complete and send
         if packet.received_shards_count == packet.shards_count
-            && let Some(mut packet) = self.in_progress_packets.remove(&stream_id)
+            && let Some(packet) = self.in_progress_packets.remove(&stream_id)
             && let Some(queues) = stream_queues.get(&stream_id)
         {
-            // All writing was done to uninit capacity, here we set the final buffer length
-            unsafe { packet.buffer.set_len(packet.buffer_size) };
-
             queues
                 .packet_queue
                 .send(ReconstructedPacket {
@@ -325,13 +348,297 @@ pub fn split_multiplexed(
     };
 
     let reader = MultiplexedTcpReader {
-        inner: socket,
+        read_buf: TcpReadBuffer::new(socket, READ_BUFFER_CAPACITY),
         max_packet_size: config.max_packet_size,
-        shard_recv_state: None,
+        shard_recv_state: ShardRecvState::reading_header(),
         in_progress_packets: HashMap::new(),
-        discarded_shards_sink: vec![],
         used_buffers_poll_timeout: config.timeout,
     };
 
     Ok((writer, reader))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use alvr_common::ConnectionError;
+    use alvr_session::SocketBufferConfig;
+    use std::{
+        io::Write,
+        net::{Ipv4Addr, TcpListener, TcpStream},
+        sync::mpsc,
+        thread,
+        time::Duration,
+    };
+
+    fn unwrap_con<T>(res: ConResult<T>) -> T {
+        res.unwrap_or_else(|e| panic!("unexpected connection error: {e}"))
+    }
+
+    fn test_config(max_packet_size: usize, timeout: Duration) -> SocketConnectionConfig {
+        SocketConnectionConfig {
+            timeout,
+            buffer_config: SocketBufferConfig::default(),
+            max_packet_size,
+            dscp: None,
+            enable_udp: false,
+        }
+    }
+
+    fn tcp_pair(
+        max_packet_size: usize,
+        timeout: Duration,
+    ) -> (TcpStream, MultiplexedTcpReader, MultiplexedTcpWriter) {
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let addr = listener.local_addr().unwrap();
+        let client = TcpStream::connect(addr).unwrap();
+        let (server, _) = listener.accept().unwrap();
+        client.set_nodelay(true).unwrap();
+        server.set_nodelay(true).unwrap();
+
+        let (writer, reader) =
+            split_multiplexed(server, &test_config(max_packet_size, timeout)).unwrap();
+        (client, reader, writer)
+    }
+
+    fn make_stream_queues(
+        stream_id: u16,
+        buffer_count: usize,
+    ) -> (
+        HashMap<u16, StreamRecvQueues>,
+        mpsc::Receiver<ReconstructedPacket>,
+        mpsc::Sender<Vec<u8>>,
+    ) {
+        let (packet_tx, packet_rx) = mpsc::channel();
+        let (used_tx, used_rx) = mpsc::channel();
+        for _ in 0..buffer_count {
+            used_tx.send(vec![]).unwrap();
+        }
+
+        let mut map = HashMap::new();
+        map.insert(
+            stream_id,
+            StreamRecvQueues {
+                used_buffer_sender: used_tx.clone(),
+                used_buffer_receiver: used_rx,
+                packet_queue: packet_tx,
+            },
+        );
+        (map, packet_rx, used_tx)
+    }
+
+    fn encode_shard(
+        stream_id: u16,
+        packet_index: u32,
+        shards_count: usize,
+        shard_index: usize,
+        payload: &[u8],
+    ) -> Vec<u8> {
+        let mut out = vec![0u8; SHARD_PREFIX_SIZE + payload.len()];
+        ShardPrefix {
+            stream_id,
+            packet_index,
+            shards_count,
+            shard_index,
+        }
+        .write(&mut out);
+        out[SHARD_COMMON_PREFIX_SIZE..SHARD_PREFIX_SIZE]
+            .copy_from_slice(&(payload.len() as u32).to_le_bytes());
+        out[SHARD_PREFIX_SIZE..].copy_from_slice(payload);
+        out
+    }
+
+    #[test]
+    fn recv_reconstructs_packets_from_single_byte_and_split_header_chunks() {
+        let max_packet_size = 64;
+        let max_shard_payload = max_packet_size - SHARD_PREFIX_SIZE; // 46 bytes
+        let (mut sender, mut reader, _writer) = tcp_pair(max_packet_size, Duration::from_secs(2));
+        let (queues, packet_rx, _used_tx) = make_stream_queues(7, 4);
+
+        // Multi-shard packet (3 shards: 46 + 46 + 19 = 111 bytes)
+        let payload: Vec<u8> = (0u8..111)
+            .map(|i| i.wrapping_mul(3).wrapping_add(1))
+            .collect();
+        let mut wire_bytes = Vec::new();
+        wire_bytes.extend_from_slice(&encode_shard(7, 42, 3, 0, &payload[..max_shard_payload]));
+        wire_bytes.extend_from_slice(&encode_shard(
+            7,
+            42,
+            3,
+            1,
+            &payload[max_shard_payload..max_shard_payload * 2],
+        ));
+        wire_bytes.extend_from_slice(&encode_shard(
+            7,
+            42,
+            3,
+            2,
+            &payload[max_shard_payload * 2..],
+        ));
+
+        // Second single-shard packet sent with split header chunks
+        let payload2 = b"split-header-second-packet".to_vec();
+        let wire_bytes2 = encode_shard(7, 43, 1, 0, &payload2);
+
+        let writer_thread = thread::spawn(move || {
+            // Feed first packet 1 byte at a time
+            for byte in wire_bytes {
+                sender.write_all(&[byte]).unwrap();
+                sender.flush().unwrap();
+            }
+            // Feed second packet in awkward split-header chunks: 1, 6, 11, 5, rest
+            let split_sizes = [1, 6, 11, 5];
+            let mut offset = 0;
+            for size in split_sizes {
+                sender
+                    .write_all(&wire_bytes2[offset..offset + size])
+                    .unwrap();
+                sender.flush().unwrap();
+                offset += size;
+            }
+            sender.write_all(&wire_bytes2[offset..]).unwrap();
+            sender.flush().unwrap();
+        });
+
+        // 3 shards for packet 42 + 1 shard for packet 43 = 4 recv calls
+        for _ in 0..4 {
+            unwrap_con(reader.recv(&queues));
+        }
+        writer_thread.join().unwrap();
+
+        let pkt1 = packet_rx.recv_timeout(Duration::from_secs(1)).unwrap();
+        assert_eq!(pkt1.index, 42);
+        assert_eq!(&pkt1.buffer[SHARD_PREFIX_SIZE..], payload.as_slice());
+
+        let pkt2 = packet_rx.recv_timeout(Duration::from_secs(1)).unwrap();
+        assert_eq!(pkt2.index, 43);
+        assert_eq!(&pkt2.buffer[SHARD_PREFIX_SIZE..], payload2.as_slice());
+    }
+
+    #[test]
+    fn recv_resumes_cleanly_after_mid_header_and_mid_payload_timeouts() {
+        let (mut sender, mut reader, _writer) = tcp_pair(128, Duration::from_millis(30));
+        let (queues, packet_rx, _used_tx) = make_stream_queues(3, 2);
+
+        let payload = b"resumable-timeout-payload-data-0123456789".to_vec();
+        let shard = encode_shard(3, 9, 1, 0, &payload);
+
+        // 1. Send only 5 bytes of the 18-byte header -> must time out with TryAgain
+        sender.write_all(&shard[..5]).unwrap();
+        sender.flush().unwrap();
+        assert!(matches!(
+            reader.recv(&queues),
+            Err(ConnectionError::TryAgain(_))
+        ));
+
+        // 2. Send remaining 13 header bytes + first 10 bytes of payload -> must time out with TryAgain
+        sender.write_all(&shard[5..SHARD_PREFIX_SIZE + 10]).unwrap();
+        sender.flush().unwrap();
+        assert!(matches!(
+            reader.recv(&queues),
+            Err(ConnectionError::TryAgain(_))
+        ));
+
+        // 3. Send remaining payload bytes -> must complete cleanly
+        sender.write_all(&shard[SHARD_PREFIX_SIZE + 10..]).unwrap();
+        sender.flush().unwrap();
+        unwrap_con(reader.recv(&queues));
+
+        let pkt = packet_rx.recv_timeout(Duration::from_secs(1)).unwrap();
+        assert_eq!(pkt.index, 9);
+        assert_eq!(&pkt.buffer[SHARD_PREFIX_SIZE..], payload.as_slice());
+    }
+
+    #[test]
+    fn recv_discards_unsubscribed_stream_and_preserves_following_packet() {
+        let (mut sender, mut reader, _writer) = tcp_pair(128, Duration::from_millis(30));
+        let (queues, packet_rx, _used_tx) = make_stream_queues(10, 2);
+
+        let discarded = encode_shard(99, 0, 1, 0, b"unsubscribed-stream-data");
+        let kept_payload = b"subscribed-stream-data";
+        let kept = encode_shard(10, 1, 1, 0, kept_payload);
+
+        // Split the discarded shard across a timeout too
+        sender
+            .write_all(&discarded[..SHARD_PREFIX_SIZE + 5])
+            .unwrap();
+        sender.flush().unwrap();
+        assert!(matches!(
+            reader.recv(&queues),
+            Err(ConnectionError::TryAgain(_))
+        ));
+
+        sender
+            .write_all(&discarded[SHARD_PREFIX_SIZE + 5..])
+            .unwrap();
+        sender.write_all(&kept).unwrap();
+        sender.flush().unwrap();
+
+        // Completes discarded shard, then reads kept shard
+        unwrap_con(reader.recv(&queues));
+        unwrap_con(reader.recv(&queues));
+
+        let pkt = packet_rx.recv_timeout(Duration::from_secs(1)).unwrap();
+        assert_eq!(pkt.index, 1);
+        assert_eq!(&pkt.buffer[SHARD_PREFIX_SIZE..], kept_payload);
+    }
+
+    #[test]
+    fn recv_rejects_invalid_shard_bounds() {
+        let max_packet_size = 64;
+        let max_shard_payload = max_packet_size - SHARD_PREFIX_SIZE;
+
+        // Case 1: shard_index >= shards_count
+        let (mut sender, mut reader, _writer) = tcp_pair(max_packet_size, Duration::from_secs(1));
+        let (queues, _packet_rx, _used_tx) = make_stream_queues(1, 2);
+        let bad_index = encode_shard(1, 0, 2, 2, b"abc");
+        sender.write_all(&bad_index).unwrap();
+        sender.flush().unwrap();
+        assert!(matches!(
+            reader.recv(&queues),
+            Err(ConnectionError::Other(_))
+        ));
+
+        // Case 2: shard_payload_size > max_shard_data_size
+        let (mut sender, mut reader, _writer) = tcp_pair(max_packet_size, Duration::from_secs(1));
+        let (queues, _packet_rx, _used_tx) = make_stream_queues(1, 2);
+        let oversized = encode_shard(1, 0, 1, 0, &vec![0xAA; max_shard_payload + 1]);
+        sender.write_all(&oversized).unwrap();
+        sender.flush().unwrap();
+        assert!(matches!(
+            reader.recv(&queues),
+            Err(ConnectionError::Other(_))
+        ));
+    }
+
+    #[test]
+    fn recv_handles_zero_byte_payload_and_interleaved_streams() {
+        let (mut sender, mut reader, _writer) = tcp_pair(64, Duration::from_secs(1));
+        let (mut queues, rx1, _used1) = make_stream_queues(1, 2);
+        let (queues2, rx2, _used2) = make_stream_queues(2, 2);
+        queues.extend(queues2);
+
+        let mut wire = Vec::new();
+        // Stream 1 shard 0 of 2
+        wire.extend_from_slice(&encode_shard(1, 5, 2, 0, b"hello "));
+        // Stream 2 single shard with 0-byte payload
+        wire.extend_from_slice(&encode_shard(2, 0, 1, 0, b""));
+        // Stream 1 shard 1 of 2
+        wire.extend_from_slice(&encode_shard(1, 5, 2, 1, b"world"));
+
+        sender.write_all(&wire).unwrap();
+        sender.flush().unwrap();
+
+        for _ in 0..3 {
+            unwrap_con(reader.recv(&queues));
+        }
+
+        let pkt2 = rx2.recv_timeout(Duration::from_secs(1)).unwrap();
+        assert_eq!(pkt2.index, 0);
+        assert_eq!(&pkt2.buffer[SHARD_PREFIX_SIZE..], b"");
+
+        let pkt1 = rx1.recv_timeout(Duration::from_secs(1)).unwrap();
+        assert_eq!(pkt1.index, 5);
+        assert_eq!(&pkt1.buffer[SHARD_PREFIX_SIZE..], b"hello world");
+    }
 }
