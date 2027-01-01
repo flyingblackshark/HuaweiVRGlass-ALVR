@@ -425,11 +425,7 @@ pub fn configure_vr_window() {
         {
             Ok(supported) => supported,
             Err(err) => {
-                let msg = jni_err(
-                    env,
-                    "PowerManager.isSustainedPerformanceModeSupported",
-                    err,
-                );
+                let msg = jni_err(env, "PowerManager.isSustainedPerformanceModeSupported", err);
                 warn!("Failed to query sustained performance mode support: {msg}");
                 return Ok(());
             }

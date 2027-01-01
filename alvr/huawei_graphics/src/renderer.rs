@@ -286,7 +286,9 @@ impl HuaweiStreamRenderer {
                 let resources = resources.as_ref().unwrap();
 
                 let mut bound = self.imported_image.get().is_some();
-                if !bound && let Some(image) = self.context.create_hardware_buffer_image(hardware_buffer) {
+                if !bound
+                    && let Some(image) = self.context.create_hardware_buffer_image(hardware_buffer)
+                {
                     self.context
                         .bind_hardware_buffer_image_to_texture(image, resources.surface_texture);
                     self.imported_image.set(Some(image));
