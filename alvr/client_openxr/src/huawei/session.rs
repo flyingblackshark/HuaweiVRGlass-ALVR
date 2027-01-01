@@ -1,4 +1,7 @@
-use super::{HUAWEI_REFRESH_RATE_HZ, activity, input, orthogonal_views_preserving_fov, runtime};
+use super::{
+    HUAWEI_REFRESH_RATE_HZ, HuaweiSwapchainRenderState, ReusedFrameAction, activity,
+    compute_frame_poll_deadline, input, orthogonal_views_preserving_fov, runtime,
+};
 use crate::{
     interaction::{self, InteractionContext, InteractionSourcesConfig},
     stream::{FrameTelemetryState, ParsedStreamConfig, compute_vsync_queue},
@@ -9,7 +12,7 @@ use alvr_client_core::{
 };
 use alvr_common::{
     HAND_LEFT_ID, HAND_RIGHT_ID, HEAD_ID, Pose, ViewParams, error, glam::UVec2, info,
-    parking_lot::RwLock,
+    parking_lot::RwLock, warn,
 };
 use alvr_huawei_graphics::{HuaweiEglContext, HuaweiFramebufferRenderer, HuaweiStreamRenderer};
 use alvr_packets::TrackingData;
@@ -50,6 +53,20 @@ fn create_swapchain_pair(
     let _ = right.enumerate_images().unwrap();
 
     [left, right]
+}
+
+fn render_stereo_stream(
+    swapchains: &mut [xr::Swapchain<xr::OpenGlEs>; 2],
+    renderer: &HuaweiStreamRenderer,
+    hardware_buffer: *mut c_void,
+) {
+    for (eye, swapchain) in swapchains.iter_mut().enumerate() {
+        swapchain.acquire_image().unwrap();
+        swapchain.wait_image(xr::Duration::INFINITE).unwrap();
+        unsafe { renderer.render_view(hardware_buffer, eye) };
+        swapchain.release_image().unwrap();
+    }
+    renderer.flush();
 }
 
 /// Self-contained OpenXR session loop for Huawei VR Glass using `alvr_huawei_graphics` directly.
@@ -173,6 +190,7 @@ pub fn run(native_window: *mut c_void) {
     let mut head_velocity_estimator = input::HuaweiVelocityEstimator::default();
     let mut last_poll_timestamp: Option<Duration> = None;
     let mut frame_telemetry = FrameTelemetryState::default();
+    let mut swapchain_render_state = HuaweiSwapchainRenderState::from_env();
     let mut last_palm_poses = [Pose::default(); 2];
     let mut raw_left_stick = (0.5_f32, 0.5_f32);
     let mut raw_right_stick = (0.5_f32, 0.5_f32);
@@ -257,6 +275,7 @@ pub fn run(native_window: *mut c_void) {
                     controller_velocity_estimators = [input::HuaweiVelocityEstimator::default(); 2];
                     last_poll_timestamp = None;
                     frame_telemetry.reset();
+                    swapchain_render_state.reset();
                 }
                 ClientCoreEvent::StreamingStopped => {
                     decoder_source = None;
@@ -266,6 +285,7 @@ pub fn run(native_window: *mut c_void) {
                     controller_velocity_estimators = [input::HuaweiVelocityEstimator::default(); 2];
                     last_poll_timestamp = None;
                     frame_telemetry.reset();
+                    swapchain_render_state.reset();
                     swapchains =
                         create_swapchain_pair(&xr_session, default_view_resolution, GL_RGBA8);
                 }
@@ -296,6 +316,7 @@ pub fn run(native_window: *mut c_void) {
                         renderer.clear_hardware_buffer_cache();
                     }
                     frame_telemetry.reset();
+                    swapchain_render_state.reset();
                     if let Some(cfg) = &stream_config {
                         match video_decoder::create_decoder(
                             VideoDecoderConfig {
@@ -406,18 +427,6 @@ pub fn run(native_window: *mut c_void) {
             }
         }
 
-        let frame_poll_deadline = Instant::now() + frame_interval.mul_f32(0.8);
-        let (frame_timestamp, hardware_buffer, should_report_frame) =
-            if let Some(source) = &mut decoder_source
-                && let Some(frame) = source.get_frame_until(frame_poll_deadline)
-            {
-                let should_report = frame_telemetry.should_report(frame.timestamp, frame.is_reused)
-                    && !frame.buffer_ptr.is_null();
-                (frame.timestamp, frame.buffer_ptr, should_report)
-            } else {
-                (display_time, ptr::null_mut(), false)
-            };
-
         if stream_renderer.is_some() {
             let int_ctx = interaction_context.read();
             let _ = xr_session.sync_actions(&[(&int_ctx.action_set).into()]);
@@ -505,20 +514,47 @@ pub fn run(native_window: *mut c_void) {
             });
         }
 
+        let frame_poll_deadline =
+            compute_frame_poll_deadline(frame_wait_end, Instant::now(), frame_interval);
+        let (frame_timestamp, hardware_buffer, frame_is_reused, should_report_frame) =
+            if let Some(source) = &mut decoder_source
+                && let Some(frame) = source.get_frame_until(frame_poll_deadline)
+            {
+                let should_report = frame_telemetry.should_report(frame.timestamp, frame.is_reused)
+                    && !frame.buffer_ptr.is_null();
+                (
+                    frame.timestamp,
+                    frame.buffer_ptr,
+                    frame.is_reused,
+                    should_report,
+                )
+            } else {
+                (display_time, ptr::null_mut(), false, false)
+            };
+
         let resolution = stream_config
             .as_ref()
             .map(|c| alvr_graphics::compute_target_view_resolution(c.view_resolution, &c.upscaling))
             .unwrap_or(default_view_resolution);
 
-        for (eye, swapchain) in swapchains.iter_mut().enumerate() {
-            swapchain.acquire_image().unwrap();
-            swapchain.wait_image(xr::Duration::INFINITE).unwrap();
-            if let Some(renderer) = &stream_renderer {
-                unsafe { renderer.render_view(hardware_buffer, eye) };
-            } else {
-                lobby_renderer.render_view(eye);
+        let mut skipped_reused_frame = false;
+        if let Some(renderer) = &stream_renderer {
+            match swapchain_render_state.action_for_frame(frame_is_reused, hardware_buffer) {
+                ReusedFrameAction::Render => {
+                    render_stereo_stream(&mut swapchains, renderer, hardware_buffer);
+                    swapchain_render_state.record_rendered_frame(hardware_buffer);
+                }
+                ReusedFrameAction::SkipAcquireAndRender => {
+                    skipped_reused_frame = true;
+                }
             }
-            swapchain.release_image().unwrap();
+        } else {
+            for (eye, swapchain) in swapchains.iter_mut().enumerate() {
+                swapchain.acquire_image().unwrap();
+                swapchain.wait_image(xr::Duration::INFINITE).unwrap();
+                lobby_renderer.render_view(eye);
+                swapchain.release_image().unwrap();
+            }
         }
 
         let rect = xr::Rect2Di {
@@ -528,38 +564,57 @@ pub fn run(native_window: *mut c_void) {
                 height: resolution.y as i32,
             },
         };
-        let projection_views = [
-            xr::CompositionLayerProjectionView::new()
-                .pose(crate::to_xr_pose(last_view_params[0].pose))
-                .fov(crate::to_xr_fov(last_view_params[0].fov))
-                .sub_image(
-                    xr::SwapchainSubImage::new()
-                        .swapchain(&swapchains[0])
-                        .image_rect(rect),
-                ),
-            xr::CompositionLayerProjectionView::new()
-                .pose(crate::to_xr_pose(last_view_params[1].pose))
-                .fov(crate::to_xr_fov(last_view_params[1].fov))
-                .sub_image(
-                    xr::SwapchainSubImage::new()
-                        .swapchain(&swapchains[1])
-                        .image_rect(rect),
-                ),
-        ];
-        let layer = xr::CompositionLayerProjection::new()
-            .space(&stage_space)
-            .views(&projection_views);
+        let submit_frame =
+            |xr_frame_stream: &mut xr::FrameStream<xr::OpenGlEs>,
+             swapchains: &[xr::Swapchain<xr::OpenGlEs>; 2]| {
+                let projection_views = [
+                    xr::CompositionLayerProjectionView::new()
+                        .pose(crate::to_xr_pose(last_view_params[0].pose))
+                        .fov(crate::to_xr_fov(last_view_params[0].fov))
+                        .sub_image(
+                            xr::SwapchainSubImage::new()
+                                .swapchain(&swapchains[0])
+                                .image_rect(rect),
+                        ),
+                    xr::CompositionLayerProjectionView::new()
+                        .pose(crate::to_xr_pose(last_view_params[1].pose))
+                        .fov(crate::to_xr_fov(last_view_params[1].fov))
+                        .sub_image(
+                            xr::SwapchainSubImage::new()
+                                .swapchain(&swapchains[1])
+                                .image_rect(rect),
+                        ),
+                ];
+                let layer = xr::CompositionLayerProjection::new()
+                    .space(&stage_space)
+                    .views(&projection_views);
+
+                xr_frame_stream.end(
+                    frame_state.predicted_display_time,
+                    xr::EnvironmentBlendMode::OPAQUE,
+                    &[&layer],
+                )
+            };
 
         if should_report_frame {
             core_ctx.report_compositor_start(frame_timestamp);
         }
-        if let Err(err) = xr_frame_stream.end(
-            frame_state.predicted_display_time,
-            xr::EnvironmentBlendMode::OPAQUE,
-            &[&layer],
-        ) {
-            error!("Huawei OpenXR frame end failed: {err}");
-            break;
+        if let Err(err) = submit_frame(&mut xr_frame_stream, &swapchains) {
+            if skipped_reused_frame && let Some(renderer) = &stream_renderer {
+                warn!(
+                    "Huawei OpenXR frame end failed after skipping reused frame ({err}); falling back to acquire/release on reused frames"
+                );
+                swapchain_render_state.disable_reused_frame_skip();
+                render_stereo_stream(&mut swapchains, renderer, hardware_buffer);
+                swapchain_render_state.record_rendered_frame(hardware_buffer);
+                if let Err(retry_err) = submit_frame(&mut xr_frame_stream, &swapchains) {
+                    error!("Huawei OpenXR frame end failed after fallback render: {retry_err}");
+                    break;
+                }
+            } else {
+                error!("Huawei OpenXR frame end failed: {err}");
+                break;
+            }
         }
         if should_report_frame {
             let vsync_queue = compute_vsync_queue(

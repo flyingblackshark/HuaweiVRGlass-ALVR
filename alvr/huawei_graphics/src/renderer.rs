@@ -337,8 +337,12 @@ impl HuaweiStreamRenderer {
                     gl.clear(gl::COLOR_BUFFER_BIT);
                 }
             }
+        }
+    }
 
-            gl.flush();
+    pub fn flush(&self) {
+        unsafe {
+            self.context.gl_context.flush();
         }
     }
 }
