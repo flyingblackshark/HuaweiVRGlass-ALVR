@@ -810,6 +810,7 @@ void VideoEncoderVPL::CopyToEncoderSurface(
         srcBox.back = 1;
         context->CopySubresourceRegion(dstTex, 0, 0, 0, 0, srcYuvTex, 0, &srcBox);
     }
+    context->Flush();
 }
 
 void VideoEncoderVPL::Transmit(

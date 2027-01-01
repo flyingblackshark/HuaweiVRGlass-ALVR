@@ -1,12 +1,13 @@
 use crate::{
     GL_TEXTURE_EXTERNAL_OES, HUAWEI_LOBBY_FRAGMENT_SHADER, HUAWEI_LOBBY_VERTEX_SHADER,
-    HUAWEI_STREAM_VERTEX_SHADER, HardwareBufferImageCache, HuaweiEglContext, ck, create_program,
+    HUAWEI_STREAM_VERTEX_SHADER, HuaweiEglContext, ck, create_program,
     ffe::build_huawei_stream_fragment_shader,
     lobby_texture::{HUAWEI_LOBBY_TEXTURE_SIDE, render_huawei_lobby_texture},
     post_draw_invalidation_attachments, pre_draw_invalidation_attachments,
 };
 use alvr_common::{AlvrFoveatedEncodingParams, glam::UVec2};
 use glow::{self as gl, HasContext};
+use khronos_egl as egl;
 use std::{
     cell::{Cell, RefCell},
     ffi::c_void,
@@ -22,16 +23,6 @@ unsafe fn resolve_is_default_fbo(gl: &gl::Context, cache: &Cell<Option<bool>>) -
             cache.set(Some(is_default));
             is_default
         }
-    }
-}
-
-unsafe fn clear_stream_fallback(gl: &gl::Context, is_default_fbo: bool) {
-    unsafe {
-        let depth_stencil = post_draw_invalidation_attachments(is_default_fbo);
-        ck!(gl.invalidate_framebuffer(gl::DRAW_FRAMEBUFFER, &depth_stencil));
-        gl.clear_color(0.02, 0.24, 0.32, 1.0);
-        gl.clear(gl::COLOR_BUFFER_BIT);
-        ck!(gl.invalidate_framebuffer(gl::DRAW_FRAMEBUFFER, &depth_stencil));
     }
 }
 
@@ -195,7 +186,9 @@ impl HuaweiFramebufferRenderer {
 
     pub fn flush(&self) {
         unsafe {
-            self.context.gl_context.flush();
+            if self.context.has_current_egl_context() {
+                self.context.gl_context.flush();
+            }
         }
     }
 }
@@ -220,8 +213,11 @@ struct HuaweiStreamResources {
     surface_texture: gl::Texture,
 }
 
-/// Stream renderer for Huawei's legacy framebuffer-on-acquire path with LRU `EGLImageKHR`
-/// pooling, framebuffer invalidation, and single-pass GLES FFE inverse-UV remapping.
+/// Stream renderer for Huawei's legacy framebuffer-on-acquire path.
+///
+/// Matches the proven per-frame `EGLImageKHR` import/release lifecycle (avoiding `AHardwareBuffer`
+/// pinning against HiSilicon's tight OMX buffer pool and avoiding `glInvalidateFramebuffer` on
+/// Huawei's shared-buffer FBO), with single-pass GLES FFE inverse-UV remapping.
 pub struct HuaweiStreamRenderer {
     context: Rc<HuaweiEglContext>,
     base_view_resolution: UVec2,
@@ -229,8 +225,7 @@ pub struct HuaweiStreamRenderer {
     foveated_encoding: Option<AlvrFoveatedEncodingParams>,
     fix_limited_range: bool,
     resources: RefCell<Option<HuaweiStreamResources>>,
-    image_cache: RefCell<HardwareBufferImageCache>,
-    cached_is_default_fbo: Cell<Option<bool>>,
+    imported_image: Cell<Option<egl::EGLImage>>,
 }
 
 impl HuaweiStreamRenderer {
@@ -241,7 +236,6 @@ impl HuaweiStreamRenderer {
         foveated_encoding: Option<AlvrFoveatedEncodingParams>,
         fix_limited_range: bool,
     ) -> Self {
-        let image_cache = HardwareBufferImageCache::new(Rc::clone(&context));
         Self {
             context,
             base_view_resolution,
@@ -249,14 +243,15 @@ impl HuaweiStreamRenderer {
             foveated_encoding,
             fix_limited_range,
             resources: RefCell::new(None),
-            image_cache: RefCell::new(image_cache),
-            cached_is_default_fbo: Cell::new(None),
+            imported_image: Cell::new(None),
         }
     }
 
     pub fn clear_hardware_buffer_cache(&self) {
-        unsafe {
-            self.image_cache.borrow_mut().clear();
+        if let Some(image) = self.imported_image.take() {
+            unsafe {
+                self.context.destroy_hardware_buffer_image(image);
+            }
         }
     }
 
@@ -319,8 +314,6 @@ impl HuaweiStreamRenderer {
         let gl = &self.context.gl_context;
 
         unsafe {
-            let is_default_fbo = resolve_is_default_fbo(gl, &self.cached_is_default_fbo);
-
             gl.disable(gl::SCISSOR_TEST);
             gl.disable(gl::STENCIL_TEST);
             gl.disable(gl::DEPTH_TEST);
@@ -334,47 +327,44 @@ impl HuaweiStreamRenderer {
             );
             gl.color_mask(true, true, true, true);
 
+            if eye == 0 {
+                self.clear_hardware_buffer_cache();
+            }
+
             if hardware_buffer.is_null() {
-                clear_stream_fallback(gl, is_default_fbo);
+                gl.clear_color(0.02, 0.24, 0.32, 1.0);
+                gl.clear(gl::COLOR_BUFFER_BIT);
             } else {
                 self.ensure_resources();
                 let resources = self.resources.borrow();
                 let resources = resources.as_ref().unwrap();
 
-                let bound = {
-                    let mut cache = self.image_cache.borrow_mut();
-                    if eye == 0 || !cache.is_bound(hardware_buffer) {
-                        cache.bind_to_texture(hardware_buffer, resources.surface_texture)
-                    } else {
-                        true
-                    }
-                };
+                let mut bound = self.imported_image.get().is_some();
+                if !bound && let Some(image) = self.context.create_hardware_buffer_image(hardware_buffer) {
+                    self.context
+                        .bind_hardware_buffer_image_to_texture(image, resources.surface_texture);
+                    self.imported_image.set(Some(image));
+                    bound = true;
+                }
 
                 if bound {
-                    ck!(gl.invalidate_framebuffer(
-                        gl::DRAW_FRAMEBUFFER,
-                        &pre_draw_invalidation_attachments(is_default_fbo),
-                    ));
                     ck!(gl.use_program(Some(resources.program)));
                     ck!(gl.active_texture(gl::TEXTURE0));
                     ck!(gl.bind_texture(GL_TEXTURE_EXTERNAL_OES, Some(resources.surface_texture)));
                     ck!(gl.bind_sampler(0, None));
                     ck!(gl.uniform_1_i32(Some(&resources.view_idx_uloc), eye as i32));
                     ck!(gl.draw_arrays(gl::TRIANGLE_STRIP, 0, 4));
-                    ck!(gl.invalidate_framebuffer(
-                        gl::DRAW_FRAMEBUFFER,
-                        &post_draw_invalidation_attachments(is_default_fbo),
-                    ));
                 } else {
-                    clear_stream_fallback(gl, is_default_fbo);
+                    gl.clear_color(0.02, 0.24, 0.32, 1.0);
+                    gl.clear(gl::COLOR_BUFFER_BIT);
                 }
             }
-        }
-    }
 
-    pub fn flush(&self) {
-        unsafe {
-            self.context.gl_context.flush();
+            gl.flush();
+
+            if eye == 1 {
+                self.clear_hardware_buffer_cache();
+            }
         }
     }
 }
@@ -389,7 +379,7 @@ impl Drop for HuaweiStreamRenderer {
                 gl.delete_program(resources.program);
                 gl.delete_texture(resources.surface_texture);
             }
-            self.image_cache.borrow_mut().clear();
+            self.clear_hardware_buffer_cache();
         }
     }
 }

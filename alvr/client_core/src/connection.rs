@@ -27,7 +27,11 @@ use alvr_sockets::{
 };
 use std::{
     collections::VecDeque,
-    sync::{Arc, mpsc},
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+        mpsc,
+    },
     thread,
     time::{Duration, Instant},
 };
@@ -51,6 +55,8 @@ const VIDEO_PARSE_ERROR_MESSAGE: &str =
     "Failed to parse video packet.\nPlease check streamer and client version compatibility.";
 
 const SOCKET_INIT_RETRY_INTERVAL: Duration = Duration::from_millis(500);
+const DIRECT_CONNECT_TIMEOUT: Duration = Duration::from_millis(250);
+const DIRECT_CONNECT_RETRY_INTERVAL: Duration = Duration::from_secs(1);
 const CONNECTION_RETRY_INTERVAL: Duration = Duration::from_secs(1);
 const HANDSHAKE_ACTION_TIMEOUT: Duration = Duration::from_secs(2);
 const STREAMING_RECV_TIMEOUT: Duration = Duration::from_millis(500);
@@ -120,17 +126,25 @@ pub struct ConnectionContext {
     pub statistics_sender: Mutex<Option<StreamSender<ClientStatistics>>>,
     pub statistics_manager: Mutex<Option<StatisticsManager>>,
     pub decoder_callback: Mutex<Option<Box<DecoderCallback>>>,
+    pub awaiting_decoder_idr: AtomicBool,
     pub video_frame_metadata_queue: Mutex<VecDeque<(Duration, VideoFrameMetadata)>>,
     pub max_prediction: RwLock<Duration>,
     pub thermal_monitor: Mutex<ThermalMonitor>,
 }
 
 fn set_hud_message(event_queue: &Mutex<VecDeque<ClientCoreEvent>>, message: &str) {
+    let manual_target = crate::get_manual_server_address();
+    let local_ip = manual_target
+        .map(crate::sockets::resolve_local_ip_for)
+        .unwrap_or_else(alvr_system_info::local_ip);
+    let target_line = manual_target
+        .map(|addr| format!("\nTarget PC: {}", crate::format_manual_server_addr(addr)))
+        .unwrap_or_default();
     let message = format!(
-        "ALVR v{}\nhostname: {}\nIP: {}\n\n{message}",
+        "ALVR v{}\nhostname: {}\nIP: {}{target_line}\n\n{message}",
         *ALVR_VERSION,
         Config::load().hostname,
-        alvr_system_info::local_ip(),
+        local_ip,
     );
 
     event_queue
@@ -187,23 +201,91 @@ fn connection_pipeline(
 
     let (mut handshake_connection, server_ip) = {
         let config = Config::load();
-        let announcer_socket = AnnouncerSocket::new(&config.hostname).to_con()?;
+        let announcer_socket = AnnouncerSocket::new(&config.hostname)
+            .inspect_err(|e| warn!("Failed to initialize mDNS announcer: {e}"))
+            .ok();
         let listener_socket =
             alvr_sockets::get_server_listener(HANDSHAKE_ACTION_TIMEOUT).to_con()?;
+
+        if let Some(target_addr) = crate::get_manual_server_address() {
+            let target_display = crate::format_manual_server_addr(target_addr);
+            set_hud_message(
+                &event_queue,
+                &format!(
+                    "Connecting to {target_display}...\n\
+                    Open ALVR on your PC then click \"Trust\"\n\
+                    next to the device entry"
+                ),
+            );
+        }
+
+        let mut last_direct_attempt = Instant::now() - DIRECT_CONNECT_RETRY_INTERVAL;
 
         loop {
             if *lifecycle_state.write() != LifecycleState::Resumed {
                 return Ok(());
             }
 
-            announcer_socket.announce().ok();
+            if let Some(target_addr) = crate::get_manual_server_address() {
+                if let Err(e) =
+                    crate::sockets::announce_unicast_mdns(target_addr.ip(), &config.hostname)
+                {
+                    debug!("Unicast mDNS announce to {target_addr} failed: {e}");
+                }
+                if let Some(announcer) = &announcer_socket {
+                    announcer.announce().ok();
+                }
 
-            if let Ok(pair) = HandshakeConnection::connect_to(
-                SOCKET_INIT_RETRY_INTERVAL,
-                PeerType::Server(&listener_socket),
-            ) {
-                set_hud_message(&event_queue, SUCCESS_CONNECT_MESSAGE);
-                break pair;
+                if last_direct_attempt.elapsed() >= DIRECT_CONNECT_RETRY_INTERVAL {
+                    last_direct_attempt = Instant::now();
+                    if let Ok((mut direct_conn, server_ip)) = HandshakeConnection::connect_direct(
+                        DIRECT_CONNECT_TIMEOUT,
+                        HANDSHAKE_ACTION_TIMEOUT,
+                        target_addr,
+                    ) && direct_conn.send(&config.hostname).is_ok()
+                    {
+                        match direct_conn.recv::<bool>(HANDSHAKE_ACTION_TIMEOUT) {
+                            Ok(true) => {
+                                set_hud_message(&event_queue, SUCCESS_CONNECT_MESSAGE);
+                                break (direct_conn, server_ip);
+                            }
+                            Ok(false) => {
+                                let target_display = crate::format_manual_server_addr(target_addr);
+                                set_hud_message(
+                                    &event_queue,
+                                    &format!(
+                                        "Connected to {target_display}!\n\
+                                        Open ALVR on your PC then click \"Trust\"\n\
+                                        next to the device entry"
+                                    ),
+                                );
+                            }
+                            Err(e) => {
+                                debug!("Direct handshake with {target_addr} incomplete: {e}");
+                            }
+                        }
+                    }
+                }
+
+                if let Ok(pair) = HandshakeConnection::connect_to(
+                    SOCKET_INIT_RETRY_INTERVAL,
+                    PeerType::SpecificServer(&listener_socket, target_addr.ip()),
+                ) {
+                    set_hud_message(&event_queue, SUCCESS_CONNECT_MESSAGE);
+                    break pair;
+                }
+            } else {
+                if let Some(announcer) = &announcer_socket {
+                    announcer.announce().ok();
+                }
+
+                if let Ok(pair) = HandshakeConnection::connect_to(
+                    SOCKET_INIT_RETRY_INTERVAL,
+                    PeerType::Server(&listener_socket),
+                ) {
+                    set_hud_message(&event_queue, SUCCESS_CONNECT_MESSAGE);
+                    break pair;
+                }
             }
         }
     };
@@ -298,6 +380,9 @@ fn connection_pipeline(
         let event_queue = Arc::clone(&event_queue);
 
         ctx.video_frame_metadata_queue.lock().clear();
+        *ctx.decoder_callback.lock() = None;
+        ctx.awaiting_decoder_idr.store(true, Ordering::Release);
+        let is_huawei = capabilities.platform.is_huawei();
 
         let mut video_receiver = socket.subscribe_to_stream::<VideoPacketHeader>(
             VIDEO,
@@ -352,6 +437,20 @@ fn connection_pipeline(
                     stats.report_video_packet_received(header.timestamp);
                 }
 
+                // Wait until the video decoder has actually been created before submitting packets.
+                // On reconnect, the server only re-sends DecoderConfig in response to RequestIdr,
+                // so still request an IDR (rate-limited) while waiting for DecoderConfig.
+                let mut decoder_cb_lock = ctx.decoder_callback.lock();
+                if decoder_cb_lock.is_none() {
+                    if idr_request_cooldown.should_request(Instant::now())
+                        && let Some(sender) = &mut *ctx.control_sender.lock()
+                    {
+                        sender.send_header(&ClientControlPacket::RequestIdr).ok();
+                    }
+                    continue;
+                }
+
+                let awaiting_first_idr = ctx.awaiting_decoder_idr.load(Ordering::Acquire);
                 if header.is_idr {
                     stream_corrupted = false;
                 } else if data.had_packet_loss() {
@@ -364,7 +463,13 @@ fn connection_pipeline(
                     warn!("Network dropped video packet");
                 }
 
-                if !stream_corrupted || !settings.connection.avoid_video_glitching {
+                // HiSilicon's OMX AVC decoder can stall permanently if fed orphan P-frames before
+                // its first IDR (or after packet loss / saturation). Always gate on an IDR frame
+                // after fresh decoder creation, and enforce IDR recovery on Huawei.
+                let must_wait_for_idr = (awaiting_first_idr && !header.is_idr)
+                    || (stream_corrupted && (settings.connection.avoid_video_glitching || is_huawei));
+
+                if !must_wait_for_idr {
                     // Metadata must be available before the decoder can return this frame.
                     {
                         let queue_mut = &mut *ctx.video_frame_metadata_queue.lock();
@@ -381,14 +486,13 @@ fn connection_pipeline(
                         }
                     }
 
-                    let submitted = ctx
-                        .decoder_callback
-                        .lock()
+                    let submitted = decoder_cb_lock
                         .as_mut()
                         .is_some_and(|callback| callback(header.timestamp, nal));
 
                     if submitted {
                         if header.is_idr {
+                            ctx.awaiting_decoder_idr.store(false, Ordering::Release);
                             idr_request_cooldown.reset();
                         }
                     } else {
@@ -695,6 +799,11 @@ fn connection_pipeline(
         .lock()
         .push_back(ClientCoreEvent::StreamingStarted(Box::new(stream_config)));
 
+    // Prompt the server to immediately send cached DecoderConfig + an IDR on reconnect.
+    if let Some(sender) = &mut *ctx.control_sender.lock() {
+        sender.send_header(&ClientControlPacket::RequestIdr).ok();
+    }
+
     *connection_state_lock = ConnectionState::Streaming;
 
     dbg_connection!("connection_pipeline: Unlock streams");
@@ -707,6 +816,8 @@ fn connection_pipeline(
     *ctx.control_sender.lock() = None;
     *ctx.tracking_sender.lock() = None;
     *ctx.statistics_sender.lock() = None;
+    *ctx.decoder_callback.lock() = None;
+    ctx.awaiting_decoder_idr.store(true, Ordering::Release);
     *LOG_CHANNEL_SENDER.lock() = None;
 
     event_queue
