@@ -31,7 +31,7 @@ $values = @(
     },
     @{
         path = New-AlvrPath @('session_settings', 'video', 'preferred_fps')
-        value = 72.0
+        value = 70.0
     },
     @{
         path = New-AlvrPath @('session_settings', 'video', 'bitrate', 'mode', 'variant')
@@ -103,6 +103,6 @@ catch {
 
 Write-Host '已应用 Huawei VR Glass Runtime 比例配置：'
 Write-Host '  串流：Runtime 推荐分辨率 1.0x（当前实际对齐为 1536x1536/眼），H.264，14 Mbps'
-Write-Host '  显示目标：Runtime 推荐分辨率 1.0x，首选 72 Hz，固定注视点编码关闭'
+Write-Host '  显示目标：Runtime 推荐分辨率 1.0x，首选 70 Hz，固定注视点编码关闭'
 Write-Host '  延迟：客户端缓冲 1 帧，PC 待发送队列 1 帧，TCP'
 Write-Host '请在 Dashboard 中重启 SteamVR，使分辨率和刷新率生效。'
