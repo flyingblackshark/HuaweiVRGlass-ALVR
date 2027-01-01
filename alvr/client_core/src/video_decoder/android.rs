@@ -1,4 +1,8 @@
-use super::VideoDecoderConfig;
+use super::{
+    DEFAULT_OUTPUT_DEQUEUE_TIMEOUT, DecodedFrame, DecoderStartupNotifier, QueuedFrame,
+    SOFTWARE_FALLBACK_IMAGE_READER_MAX_IMAGES, StartupFailureGuard, VideoDecoderConfig,
+    dequeue_frame_from_queue, hisi,
+};
 use alvr_common::{
     RelaxedAtomic, ToAny,
     anyhow::{Context, Result, anyhow, bail},
@@ -6,7 +10,7 @@ use alvr_common::{
     parking_lot::{Condvar, Mutex},
     warn,
 };
-use alvr_session::{CodecType, MediacodecPropType};
+use alvr_session::{CodecType, MediacodecPropType, MediacodecProperty};
 use ndk::{
     hardware_buffer::HardwareBufferUsage,
     media::{
@@ -19,15 +23,13 @@ use ndk::{
 };
 use std::{
     collections::VecDeque,
-    ffi::c_void,
+    mem,
     ops::Deref,
     ptr,
     sync::{Arc, Weak},
     thread::{self, JoinHandle},
-    time::Duration,
+    time::{Duration, Instant},
 };
-
-mod hisi;
 
 struct FakeThreadSafe<T>(T);
 unsafe impl<T> Send for FakeThreadSafe<T> {}
@@ -45,6 +47,7 @@ type SharedMediaCodec = Arc<FakeThreadSafe<MediaCodec>>;
 
 pub struct VideoDecoderSink {
     inner: Arc<Mutex<Option<SharedMediaCodec>>>,
+    input_dequeue_timeout: Duration,
 }
 
 unsafe impl Send for VideoDecoderSink {}
@@ -57,8 +60,17 @@ impl VideoDecoderSink {
             return Ok(false);
         };
 
-        match decoder.dequeue_input_buffer(Duration::ZERO) {
+        match decoder.dequeue_input_buffer(self.input_dequeue_timeout) {
             Ok(DequeuedInputBufferResult::Buffer(mut buffer)) => {
+                let buffer_capacity = buffer.buffer_mut().len();
+                if data.len() > buffer_capacity {
+                    bail!(
+                        "NAL unit length {} exceeds MediaCodec input buffer capacity {}",
+                        data.len(),
+                        buffer_capacity
+                    );
+                }
+
                 unsafe {
                     ptr::copy_nonoverlapping(
                         data.as_ptr(),
@@ -80,88 +92,62 @@ impl VideoDecoderSink {
     }
 }
 
-struct QueuedImage {
-    timestamp: Duration,
-    image: Image,
-    in_use: bool,
-}
-unsafe impl Send for QueuedImage {}
+type QueuedImage = QueuedFrame<FakeThreadSafe<Image>>;
 
 // Access the image queue synchronously.
 pub struct VideoDecoderSource {
     running: Arc<RelaxedAtomic>,
     dequeue_thread: Option<JoinHandle<()>>,
     image_queue: Arc<Mutex<VecDeque<QueuedImage>>>,
+    frame_available_notifier: Arc<Condvar>,
     config: VideoDecoderConfig,
     buffering_running_average: f32,
     huawei_profile: hisi::HuaweiDecoderProfile,
     retained_frame: Option<QueuedImage>,
+    logged_retained_frame_reuse: bool,
 }
 
 unsafe impl Send for VideoDecoderSource {}
 
 impl VideoDecoderSource {
+    fn dequeue_frame_inner(&mut self, deadline: Option<Instant>) -> Option<DecodedFrame> {
+        dequeue_frame_from_queue(
+            &self.image_queue,
+            &self.frame_available_notifier,
+            &self.running,
+            &self.config,
+            self.huawei_profile.enabled,
+            &mut self.buffering_running_average,
+            &mut self.retained_frame,
+            &mut self.logged_retained_frame_reuse,
+            deadline,
+            |image| image.hardware_buffer().unwrap().as_ptr().cast(),
+        )
+        .map(|(timestamp, buffer_ptr, is_reused)| DecodedFrame {
+            timestamp,
+            buffer_ptr,
+            is_reused,
+        })
+    }
+
     // The application MUST finish using the returned buffer before calling this function again
-    pub fn dequeue_frame(&mut self) -> Option<(Duration, *mut c_void)> {
-        let mut image_queue_lock = self.image_queue.lock();
+    pub fn dequeue_frame(&mut self) -> Option<DecodedFrame> {
+        self.dequeue_frame_inner(None)
+    }
 
-        if self.huawei_profile.enabled {
-            self.buffering_running_average = self.buffering_running_average
-                * self.config.buffering_history_weight
-                + image_queue_lock.len() as f32 * (1. - self.config.buffering_history_weight);
-
-            if let Some(mut newest_frame) = image_queue_lock.pop_back() {
-                newest_frame.in_use = true;
-                image_queue_lock.clear();
-                self.retained_frame = Some(newest_frame);
-            }
-
-            return self.retained_frame.as_mut().map(|frame| {
-                (
-                    frame.timestamp,
-                    frame.image.hardware_buffer().unwrap().as_ptr().cast(),
-                )
-            });
-        }
-
-        if let Some(queued_image) = image_queue_lock.front()
-            && queued_image.in_use
-        {
-            // image is released and ready to be reused by the decoder
-            image_queue_lock.pop_front();
-        }
-
-        // use running average to give more weight to recent samples
-        self.buffering_running_average = self.buffering_running_average
-            * self.config.buffering_history_weight
-            + image_queue_lock.len() as f32 * (1. - self.config.buffering_history_weight);
-        if self.buffering_running_average > self.config.max_buffering_frames as f32 {
-            image_queue_lock.pop_front();
-        }
-
-        if let Some(queued_image) = image_queue_lock.front_mut() {
-            queued_image.in_use = true;
-
-            Some((
-                queued_image.timestamp,
-                queued_image
-                    .image
-                    .hardware_buffer()
-                    .unwrap()
-                    .as_ptr()
-                    .cast(),
-            ))
-        } else {
-            // TODO: add back when implementing proper phase sync
-            //warn!("Video frame queue underflow!");
-            None
-        }
+    // Wait on a condvar until a fresh frame arrives or `deadline` expires.
+    pub fn dequeue_frame_until(&mut self, deadline: Instant) -> Option<DecodedFrame> {
+        self.dequeue_frame_inner(Some(deadline))
     }
 }
 
 impl Drop for VideoDecoderSource {
     fn drop(&mut self) {
-        self.running.set(false);
+        {
+            let _lock = self.image_queue.lock();
+            self.running.set(false);
+        }
+        self.frame_available_notifier.notify_all();
 
         // Destruction of decoder, buffered images and ImageReader
         self.dequeue_thread.take().map(|t| t.join());
@@ -174,6 +160,42 @@ fn mime_for_codec(codec: CodecType) -> &'static str {
         CodecType::Hevc => "video/hevc",
         CodecType::AV1 => "video/av01",
     }
+}
+
+fn apply_mediacodec_option(
+    format: &mut MediaFormat,
+    key: &str,
+    prop: &MediacodecProperty,
+) -> Result<()> {
+    match prop.ty {
+        MediacodecPropType::Float => prop
+            .value
+            .parse()
+            .map(|value| format.set_f32(key, value))
+            .to_any(),
+        MediacodecPropType::Int32 => prop
+            .value
+            .parse()
+            .map(|value| format.set_i32(key, value))
+            .to_any(),
+        MediacodecPropType::Int64 => prop
+            .value
+            .parse()
+            .map(|value| format.set_i64(key, value))
+            .to_any(),
+        MediacodecPropType::String => Ok(format.set_str(key, &prop.value)),
+    }
+}
+
+fn create_image_reader(max_images: usize) -> Result<ImageReader> {
+    ImageReader::new_with_usage(
+        1,
+        1,
+        ImageFormat::PRIVATE,
+        HardwareBufferUsage::GPU_SAMPLED_IMAGE,
+        max_images as i32,
+    )
+    .map_err(|e| anyhow!("{e}"))
 }
 
 // Attempts to create a MediaCodec, and then configure and start it.
@@ -189,49 +211,126 @@ fn decoder_setup(
             CodecType::Hevc => "OMX.google.hevc.decoder",
             CodecType::AV1 => bail!("AV1 is not supported for software decoding"),
         };
-        MediaCodec::from_codec_name(&sw_codec_name)
-            .ok_or(anyhow!("no such codec: {}", &sw_codec_name))?
+        MediaCodec::from_codec_name(sw_codec_name)
+            .ok_or_else(|| anyhow!("no such codec: {sw_codec_name}"))?
     } else {
         let mime = mime_for_codec(codec_type);
-        MediaCodec::from_decoder_type(&mime)
-            .ok_or(anyhow!("unable to find decoder for mime type: {}", &mime))?
+        MediaCodec::from_decoder_type(mime)
+            .ok_or_else(|| anyhow!("unable to find decoder for mime type: {mime}"))?
     };
     decoder
         .configure(
-            &format,
+            format,
             Some(&image_reader.window()?),
             MediaCodecDirection::Decoder,
         )
-        .with_context(|| format!("failed to configure decoder"))?;
+        .with_context(|| "failed to configure decoder")?;
 
     decoder
         .start()
-        .with_context(|| format!("failed to start decoder"))?;
+        .with_context(|| "failed to start decoder")?;
 
     Ok(decoder)
 }
 
 // Since we leak the ImageReader, and we pass frame_result_callback to it which contains a reference
 // to ClientCoreContext, to avoid circular references we need to use a Weak reference.
+#[allow(clippy::too_many_arguments)]
 fn decoder_lifecycle(
     config: VideoDecoderConfig,
     csd_0: Vec<u8>,
     frame_result_callback: Weak<impl Fn(Result<Duration>) + Send + Sync + 'static>,
     running: Arc<RelaxedAtomic>,
     decoder_sink: Arc<Mutex<Option<SharedMediaCodec>>>,
-    decoder_ready_notifier: Arc<Condvar>,
+    startup_notifier: Arc<DecoderStartupNotifier>,
     image_queue: Arc<Mutex<VecDeque<QueuedImage>>>,
+    frame_available_notifier: Arc<Condvar>,
     image_reader: &mut ImageReader,
 ) -> Result<()> {
     let huawei_profile =
         hisi::HuaweiDecoderProfile::detect(config.codec, config.force_software_decoder);
-    // 2x: keep the target buffering in the middle of the max amount of queuable frames
-    let available_buffering_frames =
-        huawei_profile.queue_capacity((2. * config.max_buffering_frames).ceil() as usize);
+    let mime = mime_for_codec(config.codec);
+
+    let mut format = MediaFormat::new();
+    format.set_str("mime", mime);
+    // Given https://github.com/alvr-org/ALVR/pull/1933#discussion_r1431902906 - change at own risk.
+    // It might be harmless, it might not be, but it's definitely a risk.
+    format.set_i32("width", 512);
+    format.set_i32("height", 1024);
+    format.set_buffer("csd-0", &csd_0);
+
+    if huawei_profile.use_hisi_decoder {
+        for (key, prop) in &config.options {
+            match hisi::filter_mediacodec_option(key, prop) {
+                hisi::OptionDecision::Apply => {
+                    if let Err(e) = apply_mediacodec_option(&mut format, key, prop) {
+                        error!("Failed to set property {key} to {}: {e}", prop.value);
+                    }
+                }
+                hisi::OptionDecision::Skip(reason) => {
+                    info!(
+                        "[HVR-HISI] Skipped MediaCodec option {key} = {} ({reason})",
+                        prop.value
+                    );
+                }
+            }
+        }
+    } else {
+        for (key, prop) in &config.options {
+            if let Err(e) = apply_mediacodec_option(&mut format, key, prop) {
+                error!("Failed to set property {key} to {}: {e}", prop.value);
+            }
+        }
+    }
+
+    info!("Using AMediaCodec format:{} ", format);
+
+    let (decoder, used_software_fallback) = if config.force_software_decoder {
+        (decoder_setup(config.codec, true, &format, image_reader)?, true)
+    } else if huawei_profile.use_hisi_decoder {
+        match hisi::create_hisi_decoder(config.codec, &format, image_reader) {
+            Ok(d) => (d, false),
+            Err(e) => {
+                error!("Attempting software fallback after HiSilicon decoder failed: {e:#}");
+                let fallback_reader = create_image_reader(SOFTWARE_FALLBACK_IMAGE_READER_MAX_IMAGES)
+                    .context("Failed to create software fallback ImageReader")?;
+                let previous_reader = mem::replace(image_reader, fallback_reader);
+                error!("FIXME: Leaking replaced HiSilicon ImageReader!");
+                Box::leak(Box::new(previous_reader));
+
+                (decoder_setup(config.codec, true, &format, image_reader)?, true)
+            }
+        }
+    } else {
+        // Hardware decoders sometimes fail at the CSD-0.
+        // May as well fall back if this occurs.
+        match decoder_setup(config.codec, false, &format, image_reader) {
+            Ok(d) => (d, false),
+            Err(e) => {
+                // would be "warn!" but this is a severe caveat and a pretty major error.
+                error!("Attempting software fallback due to error in default decoder: {e:#}");
+
+                (decoder_setup(config.codec, true, &format, image_reader)?, true)
+            }
+        }
+    };
+
+    let render_immediately = huawei_profile.enabled && !used_software_fallback;
+    let output_dequeue_timeout = if used_software_fallback {
+        DEFAULT_OUTPUT_DEQUEUE_TIMEOUT
+    } else {
+        huawei_profile.dequeue_timeout()
+    };
+    let available_buffering_frames = if used_software_fallback {
+        (2. * config.max_buffering_frames).ceil() as usize
+    } else {
+        huawei_profile.queue_capacity((2. * config.max_buffering_frames).ceil() as usize)
+    };
     let immediate_timestamps = hisi::ImmediateTimestampTracker::default();
 
     image_reader.set_image_listener(Box::new({
         let image_queue = Arc::clone(&image_queue);
+        let frame_available_notifier = Arc::clone(&frame_available_notifier);
         let immediate_timestamps = immediate_timestamps.clone();
         move |image_reader| {
             let mut image_queue_lock = image_queue.lock();
@@ -249,7 +348,7 @@ fn decoder_lifecycle(
             match acquire_result {
                 Ok(AcquireResult::Image(image)) => {
                     let surface_timestamp = Duration::from_nanos(image.timestamp().unwrap() as u64);
-                    let timestamp = if huawei_profile.enabled {
+                    let timestamp = if render_immediately {
                         immediate_timestamps.resolve(surface_timestamp)
                     } else {
                         surface_timestamp
@@ -261,9 +360,10 @@ fn decoder_lifecycle(
 
                     image_queue_lock.push_back(QueuedImage {
                         timestamp,
-                        image,
+                        image: FakeThreadSafe(image),
                         in_use: false,
                     });
+                    frame_available_notifier.notify_one();
                 }
                 Ok(e) => {
                     error!("ImageReader error: {e:?}");
@@ -283,87 +383,22 @@ fn decoder_lifecycle(
     // todo: find out how to use it and avoid leaking the ImageReader
     image_reader.set_buffer_removed_listener(Box::new(|_, _| ()))?;
 
-    let mime = mime_for_codec(config.codec);
-
-    let mut format = MediaFormat::new();
-    format.set_str("mime", mime);
-    // Given https://github.com/alvr-org/ALVR/pull/1933#discussion_r1431902906 - change at own risk.
-    // It might be harmless, it might not be, but it's definitely a risk.
-    format.set_i32("width", 512);
-    format.set_i32("height", 1024);
-    format.set_buffer("csd-0", &csd_0);
-
-    if !huawei_profile.use_hisi_decoder {
-        for (key, prop) in &config.options {
-            let maybe_error = match prop.ty {
-                MediacodecPropType::Float => prop
-                    .value
-                    .parse()
-                    .map(|value| format.set_f32(key, value))
-                    .to_any(),
-                MediacodecPropType::Int32 => prop
-                    .value
-                    .parse()
-                    .map(|value| format.set_i32(key, value))
-                    .to_any(),
-                MediacodecPropType::Int64 => prop
-                    .value
-                    .parse()
-                    .map(|value| format.set_i64(key, value))
-                    .to_any(),
-                MediacodecPropType::String => Ok(format.set_str(key, &prop.value)),
-            };
-
-            if let Err(e) = maybe_error {
-                error!("Failed to set property {key} to {}: {e}", prop.value);
-            }
-        }
-    }
-
-    info!("Using AMediaCodec format:{} ", format);
-
-    let decoder = if config.force_software_decoder {
-        decoder_setup(config.codec, true, &format, &image_reader)?
-    } else if huawei_profile.use_hisi_decoder {
-        match hisi::create_hisi_decoder(&format, &image_reader) {
-            Ok(d) => d,
-            Err(e) => {
-                error!("Attempting software fallback after HiSilicon decoder failed: {e:#}");
-                decoder_setup(config.codec, true, &format, &image_reader)?
-            }
-        }
-    } else {
-        // Hardware decoders sometimes fail at the CSD-0.
-        // May as well fall back if this occurs.
-        match decoder_setup(config.codec, false, &format, &image_reader) {
-            Ok(d) => d,
-            Err(e) => {
-                // would be "warn!" but this is a severe caveat and a pretty major error.
-                error!("Attempting software fallback due to error in default decoder: {e:#}");
-
-                decoder_setup(config.codec, true, &format, &image_reader)?
-            }
-        }
-    };
-
     let decoder = Arc::new(FakeThreadSafe(decoder));
 
     {
         let mut decoder_lock = decoder_sink.lock();
-
         *decoder_lock = Some(Arc::clone(&decoder));
-
-        decoder_ready_notifier.notify_one();
     }
+    startup_notifier.mark_ready();
 
     let mut error_counter = 0;
     while running.value() {
-        match decoder.dequeue_output_buffer(huawei_profile.dequeue_timeout()) {
+        match decoder.dequeue_output_buffer(output_dequeue_timeout) {
             Ok(DequeuedOutputBufferInfoResult::Buffer(buffer)) => {
                 // The buffer timestamp is actually nanoseconds
                 let presentation_time_ns = buffer.info().presentation_time_us();
 
-                let release_result = if huawei_profile.enabled {
+                let release_result = if render_immediately {
                     immediate_timestamps.push(presentation_time_ns);
                     let res = decoder.release_output_buffer(buffer, true);
                     if res.is_err() {
@@ -413,29 +448,30 @@ pub fn video_decoder_split(
 ) -> Result<(VideoDecoderSink, VideoDecoderSource)> {
     let running = Arc::new(RelaxedAtomic::new(true));
     let decoder_sink = Arc::new(Mutex::new(None::<SharedMediaCodec>));
-    let decoder_ready_notifier = Arc::new(Condvar::new());
+    let startup_notifier = Arc::new(DecoderStartupNotifier::new());
     let image_queue = Arc::new(Mutex::new(VecDeque::<QueuedImage>::new()));
+    let frame_available_notifier = Arc::new(Condvar::new());
+    let huawei_profile =
+        hisi::HuaweiDecoderProfile::detect(config.codec, config.force_software_decoder);
 
     let dequeue_thread = thread::spawn({
         let config = config.clone();
         let running = Arc::clone(&running);
         let decoder_sink = Arc::clone(&decoder_sink);
-        let decoder_ready_notifier = Arc::clone(&decoder_ready_notifier);
+        let startup_notifier = Arc::clone(&startup_notifier);
         let image_queue = Arc::clone(&image_queue);
+        let frame_available_notifier = Arc::clone(&frame_available_notifier);
         move || {
+            let _startup_guard = StartupFailureGuard::new(Arc::clone(&startup_notifier));
+
             const MAX_BUFFERING_FRAMES: usize = 10;
-            let huawei_profile =
-                hisi::HuaweiDecoderProfile::detect(config.codec, config.force_software_decoder);
-            let mut image_reader = match ImageReader::new_with_usage(
-                1,
-                1,
-                ImageFormat::PRIVATE,
-                HardwareBufferUsage::GPU_SAMPLED_IMAGE,
-                huawei_profile.image_reader_max_images(MAX_BUFFERING_FRAMES) as i32,
+            let mut image_reader = match create_image_reader(
+                huawei_profile.image_reader_max_images(MAX_BUFFERING_FRAMES),
             ) {
                 Ok(reader) => reader,
                 Err(e) => {
-                    frame_result_callback(Err(anyhow!("{e}")));
+                    startup_notifier
+                        .mark_failed(format!("Failed to create decoder ImageReader: {e:#}"));
                     return;
                 }
             };
@@ -446,43 +482,48 @@ pub fn video_decoder_split(
                 config,
                 csd_0,
                 Arc::downgrade(&frame_result_callback),
-                running,
+                Arc::clone(&running),
                 decoder_sink,
-                decoder_ready_notifier,
+                Arc::clone(&startup_notifier),
                 Arc::clone(&image_queue),
+                Arc::clone(&frame_available_notifier),
                 &mut image_reader,
-            ) {
+            ) && !startup_notifier.mark_failed(format!("{e:#}"))
+            {
                 frame_result_callback(Err(e));
             }
 
-            image_queue.lock().clear();
+            {
+                let mut image_queue_lock = image_queue.lock();
+                running.set(false);
+                image_queue_lock.clear();
+            }
+            frame_available_notifier.notify_all();
         }
     });
 
     // Make sure the decoder is ready: we don't want to try to enqueue frame and lose them, to avoid
     // image corruption.
-    {
-        let mut decoder_lock = decoder_sink.lock();
-
-        if decoder_lock.is_none() {
-            // No spurious wakeups
-            decoder_ready_notifier.wait(&mut decoder_lock);
-        }
+    if let Err(e) = startup_notifier.wait() {
+        running.set(false);
+        let _ = dequeue_thread.join();
+        return Err(e);
     }
 
     let sink = VideoDecoderSink {
         inner: decoder_sink,
+        input_dequeue_timeout: huawei_profile.input_dequeue_timeout(),
     };
-    let huawei_profile =
-        hisi::HuaweiDecoderProfile::detect(config.codec, config.force_software_decoder);
     let source = VideoDecoderSource {
         running,
         dequeue_thread: Some(dequeue_thread),
         image_queue,
+        frame_available_notifier,
         config,
         buffering_running_average: 0.0,
         huawei_profile,
         retained_frame: None,
+        logged_retained_frame_reuse: false,
     };
 
     Ok((sink, source))

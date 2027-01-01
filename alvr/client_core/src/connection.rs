@@ -53,10 +53,40 @@ const SOCKET_INIT_RETRY_INTERVAL: Duration = Duration::from_millis(500);
 const CONNECTION_RETRY_INTERVAL: Duration = Duration::from_secs(1);
 const HANDSHAKE_ACTION_TIMEOUT: Duration = Duration::from_secs(2);
 const STREAMING_RECV_TIMEOUT: Duration = Duration::from_millis(500);
+const IDR_REQUEST_COOLDOWN: Duration = Duration::from_millis(250);
 
 const MAX_UNREAD_PACKETS: usize = 10; // Applies per stream
 const VIDEO_FRAME_METADATA_HISTORY_SIZE: usize = 128;
 const MAX_CONSECUTIVE_VIDEO_PARSE_ERRORS: usize = 5;
+
+struct IdrRequestCooldown {
+    cooldown: Duration,
+    last_request: Option<Instant>,
+}
+
+impl IdrRequestCooldown {
+    fn new(cooldown: Duration) -> Self {
+        Self {
+            cooldown,
+            last_request: None,
+        }
+    }
+
+    fn should_request(&mut self, now: Instant) -> bool {
+        let allow = match self.last_request {
+            Some(last) => now.saturating_duration_since(last) >= self.cooldown,
+            None => true,
+        };
+        if allow {
+            self.last_request = Some(now);
+        }
+        allow
+    }
+
+    fn reset(&mut self) {
+        self.last_request = None;
+    }
+}
 
 #[derive(Default)]
 struct VideoParseErrorTracker {
@@ -273,6 +303,7 @@ fn connection_pipeline(
         );
         move || {
             let mut stream_corrupted = true;
+            let mut idr_request_cooldown = IdrRequestCooldown::new(IDR_REQUEST_COOLDOWN);
             let mut parse_error_tracker = VideoParseErrorTracker::default();
             while is_streaming(&ctx) {
                 let data = match video_receiver.recv(STREAMING_RECV_TIMEOUT) {
@@ -316,7 +347,9 @@ fn connection_pipeline(
                     stream_corrupted = false;
                 } else if data.had_packet_loss() {
                     stream_corrupted = true;
-                    if let Some(sender) = &mut *ctx.control_sender.lock() {
+                    if idr_request_cooldown.should_request(Instant::now())
+                        && let Some(sender) = &mut *ctx.control_sender.lock()
+                    {
                         sender.send_header(&ClientControlPacket::RequestIdr).ok();
                     }
                     warn!("Network dropped video packet");
@@ -345,15 +378,23 @@ fn connection_pipeline(
                         .as_mut()
                         .is_some_and(|callback| callback(header.timestamp, nal));
 
-                    if !submitted {
+                    if submitted {
+                        if header.is_idr {
+                            idr_request_cooldown.reset();
+                        }
+                    } else {
                         stream_corrupted = true;
-                        if let Some(sender) = &mut *ctx.control_sender.lock() {
+                        if idr_request_cooldown.should_request(Instant::now())
+                            && let Some(sender) = &mut *ctx.control_sender.lock()
+                        {
                             sender.send_header(&ClientControlPacket::RequestIdr).ok();
                         }
                         warn!("Dropped video packet. Reason: Decoder saturation")
                     }
                 } else {
-                    if let Some(sender) = &mut *ctx.control_sender.lock() {
+                    if idr_request_cooldown.should_request(Instant::now())
+                        && let Some(sender) = &mut *ctx.control_sender.lock()
+                    {
                         sender.send_header(&ClientControlPacket::RequestIdr).ok();
                     }
                     warn!("Dropped video packet. Reason: Waiting for IDR frame")

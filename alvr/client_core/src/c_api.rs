@@ -928,22 +928,32 @@ pub extern "C" fn alvr_create_decoder(config: AlvrDecoderConfig) {
         },
     };
 
-    let (mut sink, source) =
-        video_decoder::create_decoder(config, |maybe_timestamp: Result<Duration>| {
-            if let Some(context) = &*CLIENT_CORE_CONTEXT.lock() {
-                match maybe_timestamp {
-                    Ok(timestamp) => context.report_frame_decoded(timestamp),
-                    Err(e) => context.report_fatal_decoder_error(&e.to_string()),
-                }
+    match video_decoder::create_decoder(config, |maybe_timestamp: Result<Duration>| {
+        if let Some(context) = &*CLIENT_CORE_CONTEXT.lock() {
+            match maybe_timestamp {
+                Ok(timestamp) => context.report_frame_decoded(timestamp),
+                Err(e) => context.report_fatal_decoder_error(&e.to_string()),
             }
-        });
+        }
+    }) {
+        Ok((mut sink, source)) => {
+            *DECODER_SOURCE.lock() = Some(source);
 
-    *DECODER_SOURCE.lock() = Some(source);
+            if let Some(context) = &*CLIENT_CORE_CONTEXT.lock() {
+                context.set_decoder_input_callback(Box::new(move |timestamp, buffer| {
+                    sink.push_nal(timestamp, buffer)
+                }));
+            }
+        }
+        Err(e) => {
+            *DECODER_SOURCE.lock() = None;
 
-    if let Some(context) = &*CLIENT_CORE_CONTEXT.lock() {
-        context.set_decoder_input_callback(Box::new(move |timestamp, buffer| {
-            sink.push_nal(timestamp, buffer)
-        }));
+            if let Some(context) = &*CLIENT_CORE_CONTEXT.lock() {
+                context.report_fatal_decoder_error(&format!(
+                    "Failed to initialize video decoder: {e:#}"
+                ));
+            }
+        }
     }
 }
 
@@ -959,11 +969,11 @@ pub extern "C" fn alvr_get_frame(
     out_buffer_ptr: *mut *mut c_void,
 ) -> bool {
     if let Some(source) = &mut *DECODER_SOURCE.lock()
-        && let Some((timestamp, buffer_ptr)) = source.get_frame()
+        && let Some(frame) = source.get_frame()
     {
         unsafe {
-            *out_timestamp_ns = timestamp.as_nanos() as u64;
-            *out_buffer_ptr = buffer_ptr;
+            *out_timestamp_ns = frame.timestamp.as_nanos() as u64;
+            *out_buffer_ptr = frame.buffer_ptr;
         }
 
         true

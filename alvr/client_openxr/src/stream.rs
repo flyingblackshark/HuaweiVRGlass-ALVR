@@ -309,18 +309,27 @@ impl StreamContext {
 
         if let Some(config) = maybe_config {
             self.renderer.clear_hardware_buffer_cache();
-            let (mut sink, source) = video_decoder::create_decoder(config.clone(), {
+            match video_decoder::create_decoder(config.clone(), {
                 let ctx = Arc::clone(&self.core_context);
                 move |maybe_timestamp: Result<Duration>| match maybe_timestamp {
                     Ok(timestamp) => ctx.report_frame_decoded(timestamp),
                     Err(e) => ctx.report_fatal_decoder_error(&e.to_string()),
                 }
-            });
-            self.decoder = Some((config, source));
+            }) {
+                Ok((mut sink, source)) => {
+                    self.decoder = Some((config, source));
 
-            self.core_context.set_decoder_input_callback(Box::new(
-                move |timestamp, buffer| -> bool { sink.push_nal(timestamp, buffer) },
-            ));
+                    self.core_context.set_decoder_input_callback(Box::new(
+                        move |timestamp, buffer| -> bool { sink.push_nal(timestamp, buffer) },
+                    ));
+                }
+                Err(e) => {
+                    self.decoder = None;
+                    self.core_context.report_fatal_decoder_error(&format!(
+                        "Failed to initialize video decoder: {e:#}"
+                    ));
+                }
+            }
         }
     }
 
@@ -339,17 +348,21 @@ impl StreamContext {
             + Duration::from_secs_f32(
                 frame_interval.as_secs_f32() * DECODER_MAX_TIMEOUT_MULTIPLIER,
             );
-        let mut frame_result = None;
-        if let Some((_, source)) = &mut self.decoder {
-            while frame_result.is_none() && Instant::now() < frame_poll_deadline {
-                frame_result = source.get_frame();
-                thread::sleep(Duration::from_micros(500));
-            }
-        }
+        let frame_result = if let Some((_, source)) = &mut self.decoder {
+            source.get_frame_until(frame_poll_deadline)
+        } else {
+            None
+        };
 
-        let (timestamp, frame_metadata, buffer_ptr) =
-            if let Some((timestamp, buffer_ptr)) = frame_result {
-                if let Some(metadata) = self.core_context.report_compositor_start(timestamp) {
+        let (timestamp, frame_metadata, buffer_ptr, is_fresh_frame) =
+            if let Some(frame) = frame_result {
+                let maybe_metadata = if frame.is_reused {
+                    self.core_context
+                        .video_frame_metadata_for_timestamp(frame.timestamp)
+                } else {
+                    self.core_context.report_compositor_start(frame.timestamp)
+                };
+                if let Some(metadata) = maybe_metadata {
                     self.last_good_video_frame_metadata = VideoFrameMetadata {
                         foveation_center_shifts: metadata
                             .foveation_center_shifts
@@ -359,12 +372,18 @@ impl StreamContext {
                 }
 
                 // Keep displaying new images even when their metadata is unavailable.
-                (timestamp, self.last_good_video_frame_metadata, buffer_ptr)
+                (
+                    frame.timestamp,
+                    self.last_good_video_frame_metadata,
+                    frame.buffer_ptr,
+                    !frame.is_reused,
+                )
             } else {
                 (
                     vsync_time,
                     self.last_good_video_frame_metadata,
                     ptr::null_mut(),
+                    false,
                 )
             };
         let view_params = frame_metadata.view_params;
@@ -446,7 +465,8 @@ impl StreamContext {
         self.swapchains[0].release_image().unwrap();
         self.swapchains[1].release_image().unwrap();
 
-        if !buffer_ptr.is_null()
+        if is_fresh_frame
+            && !buffer_ptr.is_null()
             && let Some(xr_now) = crate::xr_runtime_now(self.xr_session.instance())
         {
             self.core_context.report_submit(

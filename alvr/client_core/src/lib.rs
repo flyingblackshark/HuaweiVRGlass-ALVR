@@ -287,15 +287,10 @@ impl ClientCoreContext {
         *self.connection_context.state.write() = ConnectionState::Disconnecting;
     }
 
-    /// Returns metadata matching this decoded frame, if available.
-    /// If no match is found, the caller can display the frame using its previous metadata.
-    pub fn report_compositor_start(&self, timestamp: Duration) -> Option<VideoFrameMetadata> {
-        dbg_client_core!("report_compositor_start");
-
-        if let Some(stats) = &mut *self.connection_context.statistics_manager.lock() {
-            stats.report_compositor_start(timestamp);
-        }
-
+    pub fn video_frame_metadata_for_timestamp(
+        &self,
+        timestamp: Duration,
+    ) -> Option<VideoFrameMetadata> {
         self.connection_context
             .video_frame_metadata_queue
             .lock()
@@ -306,11 +301,25 @@ impl ClientCoreContext {
             })
     }
 
+    /// Returns metadata matching this decoded frame, if available.
+    /// If no match is found, the caller can display the frame using its previous metadata.
+    pub fn report_compositor_start(&self, timestamp: Duration) -> Option<VideoFrameMetadata> {
+        dbg_client_core!("report_compositor_start");
+
+        if let Some(stats) = &mut *self.connection_context.statistics_manager.lock() {
+            stats.report_compositor_start(timestamp);
+        }
+
+        self.video_frame_metadata_for_timestamp(timestamp)
+    }
+
     pub fn report_submit(&self, timestamp: Duration, vsync_queue: Duration) {
         dbg_client_core!("report_submit");
 
         if let Some(stats) = &mut *self.connection_context.statistics_manager.lock() {
-            stats.report_submit(timestamp, vsync_queue);
+            if !stats.report_submit(timestamp, vsync_queue) {
+                return;
+            }
 
             if let Some(sender) = &mut *self.connection_context.statistics_sender.lock() {
                 if let Some(stats) = stats.summary(timestamp) {

@@ -15,7 +15,14 @@ use alvr_huawei_graphics::{HuaweiEglContext, HuaweiFramebufferRenderer, HuaweiSt
 use alvr_packets::TrackingData;
 use alvr_system_info::Platform;
 use openxr as xr;
-use std::{ffi::c_void, ptr, rc::Rc, sync::Arc, thread, time::Duration};
+use std::{
+    ffi::c_void,
+    ptr,
+    rc::Rc,
+    sync::Arc,
+    thread,
+    time::{Duration, Instant},
+};
 
 const GL_RGBA8: u32 = 0x8058;
 
@@ -248,7 +255,7 @@ pub fn run(native_window: *mut c_void) {
                         renderer.clear_hardware_buffer_cache();
                     }
                     if let Some(cfg) = &stream_config {
-                        let (mut sink, source) = video_decoder::create_decoder(
+                        match video_decoder::create_decoder(
                             VideoDecoderConfig {
                                 codec,
                                 force_software_decoder: cfg.force_software_decoder,
@@ -266,11 +273,22 @@ pub fn run(native_window: *mut c_void) {
                                     }
                                 }
                             },
-                        );
-                        core_ctx.set_decoder_input_callback(Box::new(
-                            move |timestamp, buffer| -> bool { sink.push_nal(timestamp, buffer) },
-                        ));
-                        decoder_source = Some(source);
+                        ) {
+                            Ok((mut sink, source)) => {
+                                core_ctx.set_decoder_input_callback(Box::new(
+                                    move |timestamp, buffer| -> bool {
+                                        sink.push_nal(timestamp, buffer)
+                                    },
+                                ));
+                                decoder_source = Some(source);
+                            }
+                            Err(err) => {
+                                decoder_source = None;
+                                core_ctx.report_fatal_decoder_error(&format!(
+                                    "Failed to initialize video decoder: {err:#}"
+                                ));
+                            }
+                        }
                     }
                 }
                 ClientCoreEvent::RealTimeConfig(_) => {}
@@ -325,15 +343,16 @@ pub fn run(native_window: *mut c_void) {
             }
         }
 
-        let mut frame_timestamp = display_time;
-        let hardware_buffer = if let Some(source) = &mut decoder_source
-            && let Some((ts, buffer)) = source.get_frame()
-        {
-            frame_timestamp = ts;
-            buffer
-        } else {
-            ptr::null_mut()
-        };
+        let frame_interval = Duration::from_secs_f32(1.0 / HUAWEI_REFRESH_RATE_HZ);
+        let frame_poll_deadline = Instant::now() + frame_interval.mul_f32(0.8);
+        let (frame_timestamp, hardware_buffer, is_fresh_frame) =
+            if let Some(source) = &mut decoder_source
+                && let Some(frame) = source.get_frame_until(frame_poll_deadline)
+            {
+                (frame.timestamp, frame.buffer_ptr, !frame.is_reused)
+            } else {
+                (display_time, ptr::null_mut(), false)
+            };
 
         if stream_renderer.is_some() {
             let int_ctx = interaction_context.read();
@@ -432,7 +451,9 @@ pub fn run(native_window: *mut c_void) {
             .space(&stage_space)
             .views(&projection_views);
 
-        core_ctx.report_compositor_start(frame_timestamp);
+        if is_fresh_frame && !hardware_buffer.is_null() {
+            core_ctx.report_compositor_start(frame_timestamp);
+        }
         xr_frame_stream
             .end(
                 frame_state.predicted_display_time,
@@ -440,6 +461,8 @@ pub fn run(native_window: *mut c_void) {
                 &[&layer],
             )
             .unwrap();
-        core_ctx.report_submit(frame_timestamp, Duration::ZERO);
+        if is_fresh_frame && !hardware_buffer.is_null() {
+            core_ctx.report_submit(frame_timestamp, Duration::ZERO);
+        }
     }
 }
