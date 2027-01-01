@@ -31,6 +31,8 @@ private:
     void CreateSession(const DXGI_ADAPTER_DESC& adapterDesc, int32_t adapterIndex);
     void InitVideoProcessor();
     void FillEncodeParams(uint64_t bitrateBps, uint32_t framerate);
+    void QueryAndNegotiateEncodeParams();
+    void SyncExtParamPointers();
     void ConfigureBitrateAndVbv(uint64_t bitrateBps, uint32_t framerate);
     void UpdateBitrateAndFramerate(uint64_t bitrateBps, uint32_t framerate);
     ID3D11Texture2D* PrepareYuvTexture(ID3D11Texture2D* pTexture);
@@ -56,8 +58,10 @@ private:
     mfxVideoParam m_encodeParams;
     mfxExtCodingOption m_extCodingOption;
     mfxExtCodingOption2 m_extCodingOption2;
+    mfxExtCodingOption3 m_extCodingOption3;
     mfxExtVideoSignalInfo m_extVideoSignalInfo;
     mfxExtAV1BitstreamParam m_extAv1BitstreamParam;
+    mfxExtAV1TileParam m_extAv1TileParam;
     std::vector<mfxExtBuffer*> m_extBuffers;
 
     std::vector<mfxU8> m_bitstreamBuf;

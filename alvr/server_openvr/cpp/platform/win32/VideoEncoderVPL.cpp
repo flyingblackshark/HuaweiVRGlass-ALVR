@@ -94,6 +94,237 @@ struct SurfaceReleaser {
     }
 };
 
+const char* ExtBufferName(mfxU32 bufferId) {
+    switch (bufferId) {
+    case MFX_EXTBUFF_CODING_OPTION:
+        return "mfxExtCodingOption";
+    case MFX_EXTBUFF_CODING_OPTION2:
+        return "mfxExtCodingOption2";
+    case MFX_EXTBUFF_CODING_OPTION3:
+        return "mfxExtCodingOption3";
+    case MFX_EXTBUFF_VIDEO_SIGNAL_INFO:
+        return "mfxExtVideoSignalInfo";
+    case MFX_EXTBUFF_AV1_BITSTREAM_PARAM:
+        return "mfxExtAV1BitstreamParam";
+    case MFX_EXTBUFF_AV1_TILE_PARAM:
+        return "mfxExtAV1TileParam";
+    default:
+        return "mfxExtBufferUnknown";
+    }
+}
+
+bool IsOptionalExtBuffer(mfxU32 bufferId) {
+    // AV1 requires WriteIVFHeaders = OFF so ParseFrameNals receives raw OBUs.
+    return bufferId != MFX_EXTBUFF_AV1_BITSTREAM_PARAM;
+}
+
+struct ExtBufferSet {
+    mfxExtCodingOption codingOption {};
+    mfxExtCodingOption2 codingOption2 {};
+    mfxExtCodingOption3 codingOption3 {};
+    mfxExtVideoSignalInfo videoSignalInfo {};
+    mfxExtAV1BitstreamParam av1BitstreamParam {};
+    mfxExtAV1TileParam av1TileParam {};
+
+    mfxExtBuffer* GetPtr(mfxU32 bufferId) {
+        switch (bufferId) {
+        case MFX_EXTBUFF_CODING_OPTION:
+            return &codingOption.Header;
+        case MFX_EXTBUFF_CODING_OPTION2:
+            return &codingOption2.Header;
+        case MFX_EXTBUFF_CODING_OPTION3:
+            return &codingOption3.Header;
+        case MFX_EXTBUFF_VIDEO_SIGNAL_INFO:
+            return &videoSignalInfo.Header;
+        case MFX_EXTBUFF_AV1_BITSTREAM_PARAM:
+            return &av1BitstreamParam.Header;
+        case MFX_EXTBUFF_AV1_TILE_PARAM:
+            return &av1TileParam.Header;
+        default:
+            return nullptr;
+        }
+    }
+};
+
+void LogAdjustedEncodeParams(
+    const mfxVideoParam& req,
+    const mfxVideoParam& neg,
+    const ExtBufferSet& reqExt,
+    const ExtBufferSet& negExt,
+    const std::vector<mfxU32>& activeIds
+) {
+    auto logDiffU16 = [](const char* field, mfxU16 before, mfxU16 after) {
+        if (before != after) {
+            Warn(
+                "VideoEncoderVPL: MFXVideoENCODE_Query adjusted %s: %u -> %u\n",
+                field,
+                static_cast<unsigned>(before),
+                static_cast<unsigned>(after)
+            );
+        }
+    };
+    auto logDiffU32 = [](const char* field, mfxU32 before, mfxU32 after) {
+        if (before != after) {
+            Warn(
+                "VideoEncoderVPL: MFXVideoENCODE_Query adjusted %s: %u -> %u\n",
+                field,
+                static_cast<unsigned>(before),
+                static_cast<unsigned>(after)
+            );
+        }
+    };
+
+    logDiffU16("AsyncDepth", req.AsyncDepth, neg.AsyncDepth);
+    logDiffU16("LowPower", req.mfx.LowPower, neg.mfx.LowPower);
+    logDiffU16("TargetUsage", req.mfx.TargetUsage, neg.mfx.TargetUsage);
+    logDiffU16("RateControlMethod", req.mfx.RateControlMethod, neg.mfx.RateControlMethod);
+    logDiffU16("GopPicSize", req.mfx.GopPicSize, neg.mfx.GopPicSize);
+    logDiffU16("GopRefDist", req.mfx.GopRefDist, neg.mfx.GopRefDist);
+    logDiffU16("NumRefFrame", req.mfx.NumRefFrame, neg.mfx.NumRefFrame);
+    logDiffU16("IdrInterval", req.mfx.IdrInterval, neg.mfx.IdrInterval);
+    logDiffU16("CodecProfile", req.mfx.CodecProfile, neg.mfx.CodecProfile);
+    logDiffU16("BRCParamMultiplier", req.mfx.BRCParamMultiplier, neg.mfx.BRCParamMultiplier);
+    logDiffU16("TargetKbps", req.mfx.TargetKbps, neg.mfx.TargetKbps);
+    logDiffU16("MaxKbps", req.mfx.MaxKbps, neg.mfx.MaxKbps);
+    logDiffU16("BufferSizeInKB", req.mfx.BufferSizeInKB, neg.mfx.BufferSizeInKB);
+    logDiffU16("InitialDelayInKB", req.mfx.InitialDelayInKB, neg.mfx.InitialDelayInKB);
+    logDiffU16("FrameInfo.Width", req.mfx.FrameInfo.Width, neg.mfx.FrameInfo.Width);
+    logDiffU16("FrameInfo.Height", req.mfx.FrameInfo.Height, neg.mfx.FrameInfo.Height);
+    logDiffU32(
+        "FrameInfo.FrameRateExtN", req.mfx.FrameInfo.FrameRateExtN, neg.mfx.FrameInfo.FrameRateExtN
+    );
+    logDiffU32(
+        "FrameInfo.FrameRateExtD", req.mfx.FrameInfo.FrameRateExtD, neg.mfx.FrameInfo.FrameRateExtD
+    );
+
+    for (mfxU32 id : activeIds) {
+        switch (id) {
+        case MFX_EXTBUFF_CODING_OPTION:
+            logDiffU16(
+                "CodingOption.MaxDecFrameBuffering",
+                reqExt.codingOption.MaxDecFrameBuffering,
+                negExt.codingOption.MaxDecFrameBuffering
+            );
+            logDiffU16(
+                "CodingOption.NalHrdConformance",
+                reqExt.codingOption.NalHrdConformance,
+                negExt.codingOption.NalHrdConformance
+            );
+            logDiffU16(
+                "CodingOption.VuiNalHrdParameters",
+                reqExt.codingOption.VuiNalHrdParameters,
+                negExt.codingOption.VuiNalHrdParameters
+            );
+            logDiffU16(
+                "CodingOption.AUDelimiter",
+                reqExt.codingOption.AUDelimiter,
+                negExt.codingOption.AUDelimiter
+            );
+            logDiffU16(
+                "CodingOption.PicTimingSEI",
+                reqExt.codingOption.PicTimingSEI,
+                negExt.codingOption.PicTimingSEI
+            );
+            logDiffU16("CodingOption.CAVLC", reqExt.codingOption.CAVLC, negExt.codingOption.CAVLC);
+            break;
+        case MFX_EXTBUFF_CODING_OPTION2:
+            logDiffU16(
+                "CodingOption2.RepeatPPS",
+                reqExt.codingOption2.RepeatPPS,
+                negExt.codingOption2.RepeatPPS
+            );
+            logDiffU16(
+                "CodingOption2.LookAheadDepth",
+                reqExt.codingOption2.LookAheadDepth,
+                negExt.codingOption2.LookAheadDepth
+            );
+            logDiffU16(
+                "CodingOption2.BRefType",
+                reqExt.codingOption2.BRefType,
+                negExt.codingOption2.BRefType
+            );
+            logDiffU16(
+                "CodingOption2.MBBRC", reqExt.codingOption2.MBBRC, negExt.codingOption2.MBBRC
+            );
+            logDiffU16(
+                "CodingOption2.ExtBRC", reqExt.codingOption2.ExtBRC, negExt.codingOption2.ExtBRC
+            );
+            logDiffU16(
+                "CodingOption2.SkipFrame",
+                reqExt.codingOption2.SkipFrame,
+                negExt.codingOption2.SkipFrame
+            );
+            logDiffU16(
+                "CodingOption2.IntRefType",
+                reqExt.codingOption2.IntRefType,
+                negExt.codingOption2.IntRefType
+            );
+            logDiffU16(
+                "CodingOption2.IntRefCycleSize",
+                reqExt.codingOption2.IntRefCycleSize,
+                negExt.codingOption2.IntRefCycleSize
+            );
+            break;
+        case MFX_EXTBUFF_CODING_OPTION3:
+            logDiffU16(
+                "CodingOption3.ScenarioInfo",
+                reqExt.codingOption3.ScenarioInfo,
+                negExt.codingOption3.ScenarioInfo
+            );
+            logDiffU16(
+                "CodingOption3.LowDelayBRC",
+                reqExt.codingOption3.LowDelayBRC,
+                negExt.codingOption3.LowDelayBRC
+            );
+            logDiffU16("CodingOption3.GPB", reqExt.codingOption3.GPB, negExt.codingOption3.GPB);
+            break;
+        case MFX_EXTBUFF_AV1_BITSTREAM_PARAM:
+            logDiffU16(
+                "AV1BitstreamParam.WriteIVFHeaders",
+                reqExt.av1BitstreamParam.WriteIVFHeaders,
+                negExt.av1BitstreamParam.WriteIVFHeaders
+            );
+            break;
+        case MFX_EXTBUFF_AV1_TILE_PARAM:
+            logDiffU16(
+                "AV1TileParam.NumTileColumns",
+                reqExt.av1TileParam.NumTileColumns,
+                negExt.av1TileParam.NumTileColumns
+            );
+            logDiffU16(
+                "AV1TileParam.NumTileRows",
+                reqExt.av1TileParam.NumTileRows,
+                negExt.av1TileParam.NumTileRows
+            );
+            break;
+        case MFX_EXTBUFF_VIDEO_SIGNAL_INFO:
+            logDiffU16(
+                "VideoSignalInfo.VideoFullRange",
+                reqExt.videoSignalInfo.VideoFullRange,
+                negExt.videoSignalInfo.VideoFullRange
+            );
+            logDiffU16(
+                "VideoSignalInfo.ColourPrimaries",
+                reqExt.videoSignalInfo.ColourPrimaries,
+                negExt.videoSignalInfo.ColourPrimaries
+            );
+            logDiffU16(
+                "VideoSignalInfo.TransferCharacteristics",
+                reqExt.videoSignalInfo.TransferCharacteristics,
+                negExt.videoSignalInfo.TransferCharacteristics
+            );
+            logDiffU16(
+                "VideoSignalInfo.MatrixCoefficients",
+                reqExt.videoSignalInfo.MatrixCoefficients,
+                negExt.videoSignalInfo.MatrixCoefficients
+            );
+            break;
+        default:
+            break;
+        }
+    }
+}
+
 } // namespace
 
 VideoEncoderVPL::VideoEncoderVPL(std::shared_ptr<CD3DRender> d3dRender, int width, int height)
@@ -114,8 +345,10 @@ VideoEncoderVPL::VideoEncoderVPL(std::shared_ptr<CD3DRender> d3dRender, int widt
     , m_encodeParams {}
     , m_extCodingOption {}
     , m_extCodingOption2 {}
+    , m_extCodingOption3 {}
     , m_extVideoSignalInfo {}
     , m_extAv1BitstreamParam {}
+    , m_extAv1TileParam {}
     , m_bitstream {} { }
 
 VideoEncoderVPL::~VideoEncoderVPL() { Shutdown(); }
@@ -204,12 +437,11 @@ void VideoEncoderVPL::Initialize() {
         }
 
         FillEncodeParams(m_bitrateBps, static_cast<uint32_t>(m_refreshRate));
+        QueryAndNegotiateEncodeParams();
 
         sts = MFXVideoENCODE_Init(m_session, &m_encodeParams);
         if (sts < MFX_ERR_NONE) {
-            throw MakeException(
-                "MFXVideoENCODE_Init failed: %s (%d)", MfxStatusToString(sts), sts
-            );
+            throw MakeException("MFXVideoENCODE_Init failed: %s (%d)", MfxStatusToString(sts), sts);
         }
         if (sts > MFX_ERR_NONE) {
             Warn(
@@ -226,7 +458,8 @@ void VideoEncoderVPL::Initialize() {
         mfxU32 requiredBytes = MIN_BITSTREAM_BUFFER_BYTES;
         if (sts >= MFX_ERR_NONE && actualParams.mfx.BufferSizeInKB > 0) {
             mfxU32 multiplier = std::max<mfxU32>(1, actualParams.mfx.BRCParamMultiplier);
-            mfxU32 vbvBytes = static_cast<mfxU32>(actualParams.mfx.BufferSizeInKB) * multiplier * 1000;
+            mfxU32 vbvBytes
+                = static_cast<mfxU32>(actualParams.mfx.BufferSizeInKB) * multiplier * 1000;
             requiredBytes = std::max<mfxU32>(requiredBytes, vbvBytes * 4);
         }
         m_bitstreamBuf.resize(requiredBytes);
@@ -256,7 +489,8 @@ void VideoEncoderVPL::CreateSession(const DXGI_ADAPTER_DESC& adapterDesc, int32_
     }
 
     auto configureBaseFilters = [this](mfxLoader loader) {
-        mfxStatus sts = AddConfigFilterU32(loader, "mfxImplDescription.Impl", MFX_IMPL_TYPE_HARDWARE);
+        mfxStatus sts
+            = AddConfigFilterU32(loader, "mfxImplDescription.Impl", MFX_IMPL_TYPE_HARDWARE);
         if (sts != MFX_ERR_NONE) {
             throw MakeException(
                 "MFXSetConfigFilterProperty(Impl) failed: %s (%d)", MfxStatusToString(sts), sts
@@ -415,7 +649,9 @@ void VideoEncoderVPL::InitVideoProcessor() {
         throw MakeException("CreateVideoProcessorEnumerator failed (hr=0x%08X)", hr);
     }
 
-    hr = m_videoDevice->CreateVideoProcessor(m_videoProcessorEnumerator.Get(), 0, &m_videoProcessor);
+    hr = m_videoDevice->CreateVideoProcessor(
+        m_videoProcessorEnumerator.Get(), 0, &m_videoProcessor
+    );
     if (FAILED(hr)) {
         throw MakeException("CreateVideoProcessor failed (hr=0x%08X)", hr);
     }
@@ -442,10 +678,7 @@ void VideoEncoderVPL::InitVideoProcessor() {
     inputViewDesc.Texture2D.ArraySlice = 0;
 
     hr = m_videoDevice->CreateVideoProcessorInputView(
-        m_rgbaStagingTexture.Get(),
-        m_videoProcessorEnumerator.Get(),
-        &inputViewDesc,
-        &m_vpInputView
+        m_rgbaStagingTexture.Get(), m_videoProcessorEnumerator.Get(), &inputViewDesc, &m_vpInputView
     );
     if (FAILED(hr)) {
         throw MakeException("CreateVideoProcessorInputView failed (hr=0x%08X)", hr);
@@ -512,34 +745,47 @@ void VideoEncoderVPL::InitVideoProcessor() {
         outputColorSpace.Nominal_Range = m_useFullRange
             ? D3D11_VIDEO_PROCESSOR_NOMINAL_RANGE_0_255
             : D3D11_VIDEO_PROCESSOR_NOMINAL_RANGE_16_235;
-        m_videoContext->VideoProcessorSetOutputColorSpace(m_videoProcessor.Get(), &outputColorSpace);
+        m_videoContext->VideoProcessorSetOutputColorSpace(
+            m_videoProcessor.Get(), &outputColorSpace
+        );
     }
 }
 
 void VideoEncoderVPL::ConfigureBitrateAndVbv(uint64_t bitrateBps, uint32_t framerate) {
     const uint32_t safeFramerate = std::max<uint32_t>(1, framerate);
     const uint64_t bitrateKbps = std::max<uint64_t>(100, (bitrateBps + 500) / 1000);
+    const bool isVbr = (m_encodeParams.mfx.RateControlMethod == MFX_RATECONTROL_VBR);
+    const uint64_t maxBitrateKbps
+        = isVbr ? std::max<uint64_t>(bitrateKbps + 1, (bitrateKbps * 3 + 1) / 2) : bitrateKbps;
     const double frameBytes = (static_cast<double>(bitrateBps) / safeFramerate) / 8.0;
     const uint64_t vbvKB
         = std::max<uint64_t>(32, static_cast<uint64_t>(std::ceil(frameBytes * 1.1 / 1000.0)));
-    const uint64_t initialDelayKB = std::max<uint64_t>(16, vbvKB / 2);
+    const uint64_t initialDelayKB = vbvKB;
 
-    const uint64_t maxParam = std::max({ bitrateKbps, vbvKB, initialDelayKB });
+    const uint64_t maxParam = std::max({ bitrateKbps, maxBitrateKbps, vbvKB, initialDelayKB });
     const mfxU16 multiplier
         = (maxParam > 65535) ? static_cast<mfxU16>((maxParam + 65534) / 65535) : 1;
 
     m_encodeParams.mfx.BRCParamMultiplier = multiplier;
     m_encodeParams.mfx.TargetKbps
         = static_cast<mfxU16>(std::max<uint64_t>(1, bitrateKbps / multiplier));
-    m_encodeParams.mfx.MaxKbps = m_encodeParams.mfx.TargetKbps;
+    m_encodeParams.mfx.MaxKbps = isVbr
+        ? static_cast<mfxU16>(
+              std::max<uint64_t>(m_encodeParams.mfx.TargetKbps, maxBitrateKbps / multiplier)
+          )
+        : m_encodeParams.mfx.TargetKbps;
     m_encodeParams.mfx.BufferSizeInKB
         = static_cast<mfxU16>(std::max<uint64_t>(1, vbvKB / multiplier));
     m_encodeParams.mfx.InitialDelayInKB = static_cast<mfxU16>(std::min<uint64_t>(
-        m_encodeParams.mfx.BufferSizeInKB,
-        std::max<uint64_t>(1, initialDelayKB / multiplier)
+        m_encodeParams.mfx.BufferSizeInKB, std::max<uint64_t>(1, initialDelayKB / multiplier)
     ));
     m_encodeParams.mfx.FrameInfo.FrameRateExtN = safeFramerate;
     m_encodeParams.mfx.FrameInfo.FrameRateExtD = 1;
+}
+
+void VideoEncoderVPL::SyncExtParamPointers() {
+    m_encodeParams.ExtParam = m_extBuffers.empty() ? nullptr : m_extBuffers.data();
+    m_encodeParams.NumExtParam = static_cast<mfxU16>(m_extBuffers.size());
 }
 
 void VideoEncoderVPL::FillEncodeParams(uint64_t bitrateBps, uint32_t framerate) {
@@ -548,8 +794,10 @@ void VideoEncoderVPL::FillEncodeParams(uint64_t bitrateBps, uint32_t framerate) 
     m_encodeParams = {};
     m_extCodingOption = {};
     m_extCodingOption2 = {};
+    m_extCodingOption3 = {};
     m_extVideoSignalInfo = {};
     m_extAv1BitstreamParam = {};
+    m_extAv1TileParam = {};
     m_extBuffers.clear();
 
     m_encodeParams.IOPattern = MFX_IOPATTERN_IN_VIDEO_MEMORY;
@@ -648,12 +896,18 @@ void VideoEncoderVPL::FillEncodeParams(uint64_t bitrateBps, uint32_t framerate) 
 
     // Extension buffers for AVC / HEVC
     if (m_codec == ALVR_CODEC_H264 || m_codec == ALVR_CODEC_HEVC) {
+        const bool enableCbrFiller = (m_encodeParams.mfx.RateControlMethod == MFX_RATECONTROL_CBR)
+            && settings->m_fillerData;
+
         m_extCodingOption.Header.BufferId = MFX_EXTBUFF_CODING_OPTION;
         m_extCodingOption.Header.BufferSz = sizeof(mfxExtCodingOption);
         m_extCodingOption.AUDelimiter = MFX_CODINGOPTION_OFF;
         m_extCodingOption.PicTimingSEI = MFX_CODINGOPTION_OFF;
-        m_extCodingOption.NalHrdConformance = MFX_CODINGOPTION_OFF;
-        m_extCodingOption.VuiNalHrdParameters = MFX_CODINGOPTION_OFF;
+        m_extCodingOption.MaxDecFrameBuffering = 1;
+        m_extCodingOption.NalHrdConformance
+            = enableCbrFiller ? MFX_CODINGOPTION_ON : MFX_CODINGOPTION_OFF;
+        m_extCodingOption.VuiNalHrdParameters
+            = enableCbrFiller ? MFX_CODINGOPTION_ON : MFX_CODINGOPTION_OFF;
         if (m_codec == ALVR_CODEC_H264) {
             m_extCodingOption.CAVLC = (settings->m_entropyCoding == ALVR_CAVLC)
                 ? MFX_CODINGOPTION_ON
@@ -666,6 +920,9 @@ void VideoEncoderVPL::FillEncodeParams(uint64_t bitrateBps, uint32_t framerate) 
         m_extCodingOption2.RepeatPPS = MFX_CODINGOPTION_ON;
         m_extCodingOption2.LookAheadDepth = 0;
         m_extCodingOption2.BRefType = MFX_B_REF_OFF;
+        m_extCodingOption2.MBBRC = MFX_CODINGOPTION_OFF;
+        m_extCodingOption2.ExtBRC = MFX_CODINGOPTION_OFF;
+        m_extCodingOption2.SkipFrame = MFX_SKIPFRAME_NO_SKIP;
         if (settings->m_intelEnableIntraRefresh) {
             m_extCodingOption2.IntRefType = MFX_REFRESH_VERTICAL;
             m_extCodingOption2.IntRefCycleSize = static_cast<mfxU16>(
@@ -679,7 +936,24 @@ void VideoEncoderVPL::FillEncodeParams(uint64_t bitrateBps, uint32_t framerate) 
         m_extAv1BitstreamParam.Header.BufferSz = sizeof(mfxExtAV1BitstreamParam);
         m_extAv1BitstreamParam.WriteIVFHeaders = MFX_CODINGOPTION_OFF;
         m_extBuffers.push_back(&m_extAv1BitstreamParam.Header);
+
+        // Stereo side-by-side tiling for parallel AV1 encoding/decoding (2 columns x 1 row).
+        m_extAv1TileParam.Header.BufferId = MFX_EXTBUFF_AV1_TILE_PARAM;
+        m_extAv1TileParam.Header.BufferSz = sizeof(mfxExtAV1TileParam);
+        m_extAv1TileParam.NumTileColumns = 2;
+        m_extAv1TileParam.NumTileRows = 1;
+        m_extBuffers.push_back(&m_extAv1TileParam.Header);
     }
+
+    // Low-latency game-streaming rate control hints (optional; validated via Query).
+    m_extCodingOption3.Header.BufferId = MFX_EXTBUFF_CODING_OPTION3;
+    m_extCodingOption3.Header.BufferSz = sizeof(mfxExtCodingOption3);
+    m_extCodingOption3.ScenarioInfo = MFX_SCENARIO_GAME_STREAMING;
+    m_extCodingOption3.LowDelayBRC = MFX_CODINGOPTION_ON;
+    if (m_codec == ALVR_CODEC_HEVC) {
+        m_extCodingOption3.GPB = MFX_CODINGOPTION_OFF;
+    }
+    m_extBuffers.push_back(&m_extCodingOption3.Header);
 
     // VUI color metadata: BT.709 for SDR, BT.2020 for HDR.
     const VideoColorSignalInfo colorInfo
@@ -694,8 +968,217 @@ void VideoEncoderVPL::FillEncodeParams(uint64_t bitrateBps, uint32_t framerate) 
     m_extVideoSignalInfo.MatrixCoefficients = colorInfo.matrixCoefficients;
     m_extBuffers.push_back(&m_extVideoSignalInfo.Header);
 
-    m_encodeParams.ExtParam = m_extBuffers.data();
-    m_encodeParams.NumExtParam = static_cast<mfxU16>(m_extBuffers.size());
+    SyncExtParamPointers();
+}
+
+void VideoEncoderVPL::QueryAndNegotiateEncodeParams() {
+    std::vector<mfxU32> configuredIds;
+    configuredIds.reserve(m_extBuffers.size());
+    for (mfxExtBuffer* ext : m_extBuffers) {
+        if (ext) {
+            configuredIds.push_back(ext->BufferId);
+        }
+    }
+
+    const mfxVideoParam baseParams = m_encodeParams;
+    ExtBufferSet baseExt {};
+    baseExt.codingOption = m_extCodingOption;
+    baseExt.codingOption2 = m_extCodingOption2;
+    baseExt.codingOption3 = m_extCodingOption3;
+    baseExt.videoSignalInfo = m_extVideoSignalInfo;
+    baseExt.av1BitstreamParam = m_extAv1BitstreamParam;
+    baseExt.av1TileParam = m_extAv1TileParam;
+
+    auto getMemberPtr = [this](mfxU32 bufferId) -> mfxExtBuffer* {
+        switch (bufferId) {
+        case MFX_EXTBUFF_CODING_OPTION:
+            return &m_extCodingOption.Header;
+        case MFX_EXTBUFF_CODING_OPTION2:
+            return &m_extCodingOption2.Header;
+        case MFX_EXTBUFF_CODING_OPTION3:
+            return &m_extCodingOption3.Header;
+        case MFX_EXTBUFF_VIDEO_SIGNAL_INFO:
+            return &m_extVideoSignalInfo.Header;
+        case MFX_EXTBUFF_AV1_BITSTREAM_PARAM:
+            return &m_extAv1BitstreamParam.Header;
+        case MFX_EXTBUFF_AV1_TILE_PARAM:
+            return &m_extAv1TileParam.Header;
+        default:
+            return nullptr;
+        }
+    };
+
+    auto tryQuery = [&](const std::vector<mfxU32>& ids,
+                        mfxVideoParam& outParams,
+                        ExtBufferSet& outExt,
+                        mfxStatus& outStatus) -> bool {
+        mfxVideoParam inParams = baseParams;
+        outParams = baseParams;
+        ExtBufferSet inExt = baseExt;
+        outExt = baseExt;
+
+        std::vector<mfxExtBuffer*> inPtrs;
+        std::vector<mfxExtBuffer*> outPtrs;
+        inPtrs.reserve(ids.size());
+        outPtrs.reserve(ids.size());
+        for (mfxU32 id : ids) {
+            mfxExtBuffer* inPtr = inExt.GetPtr(id);
+            mfxExtBuffer* outPtr = outExt.GetPtr(id);
+            if (inPtr && outPtr) {
+                inPtrs.push_back(inPtr);
+                outPtrs.push_back(outPtr);
+            }
+        }
+
+        inParams.ExtParam = inPtrs.empty() ? nullptr : inPtrs.data();
+        inParams.NumExtParam = static_cast<mfxU16>(inPtrs.size());
+        outParams.ExtParam = outPtrs.empty() ? nullptr : outPtrs.data();
+        outParams.NumExtParam = static_cast<mfxU16>(outPtrs.size());
+
+        outStatus = MFXVideoENCODE_Query(m_session, &inParams, &outParams);
+        return outStatus >= MFX_ERR_NONE;
+    };
+
+    auto commitResult = [&](const std::vector<mfxU32>& acceptedIds,
+                            const mfxVideoParam& negotiatedParams,
+                            const ExtBufferSet& negotiatedExt,
+                            mfxStatus sts) {
+        if (sts > MFX_ERR_NONE) {
+            Warn(
+                "VideoEncoderVPL: MFXVideoENCODE_Query returned warning: %s (%d)\n",
+                MfxStatusToString(sts),
+                sts
+            );
+        }
+        LogAdjustedEncodeParams(baseParams, negotiatedParams, baseExt, negotiatedExt, acceptedIds);
+
+        m_encodeParams = negotiatedParams;
+        m_encodeParams.AsyncDepth = (negotiatedParams.AsyncDepth == 0)
+            ? baseParams.AsyncDepth
+            : static_cast<mfxU16>(std::clamp<mfxU16>(negotiatedParams.AsyncDepth, 1, 4));
+        m_extCodingOption = negotiatedExt.codingOption;
+        m_extCodingOption2 = negotiatedExt.codingOption2;
+        m_extCodingOption3 = negotiatedExt.codingOption3;
+        m_extVideoSignalInfo = negotiatedExt.videoSignalInfo;
+        m_extAv1BitstreamParam = negotiatedExt.av1BitstreamParam;
+        m_extAv1TileParam = negotiatedExt.av1TileParam;
+
+        m_extBuffers.clear();
+        m_extBuffers.reserve(acceptedIds.size());
+        for (mfxU32 id : acceptedIds) {
+            if (mfxExtBuffer* ptr = getMemberPtr(id)) {
+                m_extBuffers.push_back(ptr);
+            }
+        }
+        SyncExtParamPointers();
+    };
+
+    // Attempt 1: query with all configured extension buffers.
+    mfxVideoParam negotiatedParams = {};
+    ExtBufferSet negotiatedExt {};
+    mfxStatus sts = MFX_ERR_NONE;
+    if (tryQuery(configuredIds, negotiatedParams, negotiatedExt, sts)) {
+        commitResult(configuredIds, negotiatedParams, negotiatedExt, sts);
+        return;
+    }
+
+    Warn(
+        "VideoEncoderVPL: MFXVideoENCODE_Query rejected full extension set: %s (%d); "
+        "probing optional extensions for fallback\n",
+        MfxStatusToString(sts),
+        sts
+    );
+
+    // Pass 1: try dropping a single optional extension (newest/most driver-sensitive first)
+    // so only the unsupported extension is removed.
+    const mfxU32 dropOrder[] = {
+        MFX_EXTBUFF_AV1_TILE_PARAM,    MFX_EXTBUFF_CODING_OPTION3, MFX_EXTBUFF_CODING_OPTION2,
+        MFX_EXTBUFF_VIDEO_SIGNAL_INFO, MFX_EXTBUFF_CODING_OPTION,
+    };
+
+    for (mfxU32 dropId : dropOrder) {
+        if (!IsOptionalExtBuffer(dropId)) {
+            continue;
+        }
+        if (std::find(configuredIds.begin(), configuredIds.end(), dropId) == configuredIds.end()) {
+            continue;
+        }
+
+        std::vector<mfxU32> candidateIds;
+        candidateIds.reserve(configuredIds.size() - 1);
+        for (mfxU32 id : configuredIds) {
+            if (id != dropId) {
+                candidateIds.push_back(id);
+            }
+        }
+
+        if (tryQuery(candidateIds, negotiatedParams, negotiatedExt, sts)) {
+            Warn(
+                "VideoEncoderVPL: Dropped unsupported optional extension %s after "
+                "MFXVideoENCODE_Query failure\n",
+                ExtBufferName(dropId)
+            );
+            commitResult(candidateIds, negotiatedParams, negotiatedExt, sts);
+            return;
+        }
+    }
+
+    // Pass 2: multiple optional extensions were rejected. Start from required-only
+    // extensions and greedily re-add each optional extension that passes Query.
+    std::vector<mfxU32> activeIds;
+    for (mfxU32 id : configuredIds) {
+        if (!IsOptionalExtBuffer(id)) {
+            activeIds.push_back(id);
+        }
+    }
+
+    mfxVideoParam bestParams = {};
+    ExtBufferSet bestExt {};
+    mfxStatus bestStatus = MFX_ERR_NONE;
+    if (!tryQuery(activeIds, bestParams, bestExt, bestStatus)) {
+        Warn(
+            "VideoEncoderVPL: MFXVideoENCODE_Query failed even without optional extensions: "
+            "%s (%d); continuing with required extensions only\n",
+            MfxStatusToString(bestStatus),
+            bestStatus
+        );
+        m_extBuffers.clear();
+        for (mfxU32 id : activeIds) {
+            if (mfxExtBuffer* ptr = getMemberPtr(id)) {
+                m_extBuffers.push_back(ptr);
+            }
+        }
+        SyncExtParamPointers();
+        return;
+    }
+
+    for (mfxU32 id : configuredIds) {
+        if (!IsOptionalExtBuffer(id)) {
+            continue;
+        }
+
+        std::vector<mfxU32> trialIds = activeIds;
+        trialIds.push_back(id);
+
+        mfxVideoParam trialParams = {};
+        ExtBufferSet trialExt {};
+        mfxStatus trialStatus = MFX_ERR_NONE;
+        if (tryQuery(trialIds, trialParams, trialExt, trialStatus)) {
+            activeIds = std::move(trialIds);
+            bestParams = trialParams;
+            bestExt = trialExt;
+            bestStatus = trialStatus;
+        } else {
+            Warn(
+                "VideoEncoderVPL: Dropped unsupported optional extension %s (%s (%d))\n",
+                ExtBufferName(id),
+                MfxStatusToString(trialStatus),
+                trialStatus
+            );
+        }
+    }
+
+    commitResult(activeIds, bestParams, bestExt, bestStatus);
 }
 
 void VideoEncoderVPL::UpdateBitrateAndFramerate(uint64_t bitrateBps, uint32_t framerate) {
@@ -703,6 +1186,7 @@ void VideoEncoderVPL::UpdateBitrateAndFramerate(uint64_t bitrateBps, uint32_t fr
     m_refreshRate = static_cast<int>(std::max<uint32_t>(1, framerate));
 
     ConfigureBitrateAndVbv(m_bitrateBps, static_cast<uint32_t>(m_refreshRate));
+    SyncExtParamPointers();
 
     mfxStatus sts = MFXVideoENCODE_Reset(m_session, &m_encodeParams);
     if (sts >= MFX_ERR_NONE) {
@@ -724,6 +1208,7 @@ void VideoEncoderVPL::UpdateBitrateAndFramerate(uint64_t bitrateBps, uint32_t fr
     MFXVideoENCODE_Close(m_session);
     m_encoderInitialized = false;
 
+    SyncExtParamPointers();
     sts = MFXVideoENCODE_Init(m_session, &m_encodeParams);
     if (sts < MFX_ERR_NONE) {
         Error(
@@ -879,9 +1364,7 @@ void VideoEncoderVPL::Transmit(
         }
         if (sts == MFX_ERR_NOT_ENOUGH_BUFFER) {
             size_t newSize = m_bitstreamBuf.size() * 2;
-            Warn(
-                "VideoEncoderVPL: Bitstream buffer too small, resizing to %zu bytes\n", newSize
-            );
+            Warn("VideoEncoderVPL: Bitstream buffer too small, resizing to %zu bytes\n", newSize);
             m_bitstreamBuf.resize(newSize);
             m_bitstream.Data = m_bitstreamBuf.data();
             m_bitstream.MaxLength = static_cast<mfxU32>(m_bitstreamBuf.size());
@@ -958,4 +1441,5 @@ void VideoEncoderVPL::Shutdown() {
     m_bitstreamBuf.clear();
     m_bitstream = {};
     m_extBuffers.clear();
+    SyncExtParamPointers();
 }
