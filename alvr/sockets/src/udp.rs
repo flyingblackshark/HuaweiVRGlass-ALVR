@@ -8,7 +8,7 @@ use socket2::{MaybeUninitSlice, SockRef, Socket};
 use std::ffi::c_int;
 use std::{
     cmp::Ordering,
-    collections::{HashMap, HashSet},
+    collections::HashMap,
     mem::MaybeUninit,
     net::{IpAddr, UdpSocket},
     ptr,
@@ -122,17 +122,61 @@ impl MultiplexedSocketWriter for MultiplexedUdpWriter {
 // Note: Why do we need to keep space for the prefix in the final buffer?
 // UDP works with discrete packets, reading must be done in a single call. There is no way to
 // preemptively discard the bytes of the prefix.
+#[derive(Default)]
+struct ShardBitset {
+    words: Vec<u64>,
+    received_count: usize,
+}
+
+impl ShardBitset {
+    fn reset(&mut self, shards_count: usize) {
+        let word_count = shards_count.div_ceil(64);
+        self.words.clear();
+        self.words.resize(word_count, 0);
+        self.received_count = 0;
+    }
+
+    fn contains(&self, shard_index: usize) -> bool {
+        let word_idx = shard_index / 64;
+        self.words
+            .get(word_idx)
+            .is_some_and(|word| (*word & (1u64 << (shard_index % 64))) != 0)
+    }
+
+    fn insert(&mut self, shard_index: usize) -> bool {
+        let word_idx = shard_index / 64;
+        if word_idx >= self.words.len() {
+            self.words.resize(word_idx + 1, 0);
+        }
+
+        let bit_mask = 1u64 << (shard_index % 64);
+        let word = &mut self.words[word_idx];
+        if (*word & bit_mask) == 0 {
+            *word |= bit_mask;
+            self.received_count += 1;
+            true
+        } else {
+            false
+        }
+    }
+
+    fn len(&self) -> usize {
+        self.received_count
+    }
+}
+
 struct InProgressPacket {
     buffer: Vec<u8>,    // contains the prefix
     buffer_size: usize, // size of the packet counting prefix
     shards_count: usize,
-    received_shard_indices: HashSet<usize>,
+    received_shard_indices: ShardBitset,
 }
 
 pub struct MultiplexedUdpReader {
     inner: Arc<Socket>,
     max_packet_size: usize,
     in_progress_packets: HashMap<u16, HashMap<u32, InProgressPacket>>,
+    used_bitsets: HashMap<u16, Vec<ShardBitset>>,
 }
 
 impl MultiplexedSocketReader for MultiplexedUdpReader {
@@ -173,6 +217,7 @@ impl MultiplexedSocketReader for MultiplexedUdpReader {
             return discard_and_try_again(&self.inner);
         };
         let in_progress_packets = self.in_progress_packets.entry(stream_id).or_default();
+        let used_bitsets = self.used_bitsets.entry(stream_id).or_default();
 
         let in_progress_packet = if let Some(packet) = in_progress_packets.get_mut(&packet_index) {
             packet
@@ -181,7 +226,9 @@ impl MultiplexedSocketReader for MultiplexedUdpReader {
             // in progress packets, chances are these buffers are "dead" because one of their shards
             // has been dropped by the network.
             let idx = *in_progress_packets.iter().next()?.0;
-            Some(in_progress_packets.remove(&idx).unwrap().buffer)
+            let stale = in_progress_packets.remove(&idx).unwrap();
+            used_bitsets.push(stale.received_shard_indices);
+            Some(stale.buffer)
         }) {
             // The first shard prefix will dictate the actual number of shards of the packet. The
             // reserved capacity is an upper bound: we don't know yet the exact size, the last
@@ -189,14 +236,16 @@ impl MultiplexedSocketReader for MultiplexedUdpReader {
             buffer.clear();
             buffer.reserve(SHARD_PREFIX_SIZE + max_shard_data_size * maybe_shards_count);
 
+            let mut received_shard_indices = used_bitsets.pop().unwrap_or_default();
+            received_shard_indices.reset(maybe_shards_count);
+
             in_progress_packets
                 .entry(packet_index)
                 .or_insert(InProgressPacket {
                     buffer,
                     buffer_size: 0,
                     shards_count: maybe_shards_count,
-                    // todo: find a way to skipping this allocation
-                    received_shard_indices: HashSet::with_capacity(maybe_shards_count),
+                    received_shard_indices,
                 })
         } else {
             // This branch may be hit in case the thread related to the stream hangs for some reason
@@ -206,7 +255,7 @@ impl MultiplexedSocketReader for MultiplexedUdpReader {
         if shard_index >= in_progress_packet.shards_count
             || in_progress_packet
                 .received_shard_indices
-                .contains(&shard_index)
+                .contains(shard_index)
         {
             return discard_and_try_again(&self.inner);
         }
@@ -242,6 +291,7 @@ impl MultiplexedSocketReader for MultiplexedUdpReader {
         // Check if packet is complete (and not dummy) and send
         if in_progress_packet.received_shard_indices.len() == in_progress_packet.shards_count {
             if let Some(mut packet) = in_progress_packets.remove(&packet_index) {
+                used_bitsets.push(packet.received_shard_indices);
                 // All writing was done to uninit capacity, here we set the final buffer length
                 unsafe { packet.buffer.set_len(packet.buffer_size) };
 
@@ -262,8 +312,9 @@ impl MultiplexedSocketReader for MultiplexedUdpReader {
                 let idx = *idx; // fix borrow rule
                 let packet = in_progress_packets.remove(&idx).unwrap();
 
-                // Recycle buffer
+                // Recycle buffer and bitset
                 queues.used_buffer_sender.send(packet.buffer).ok();
+                used_bitsets.push(packet.received_shard_indices);
             }
         }
 
@@ -287,6 +338,7 @@ pub fn split_multiplexed(
         inner: socket,
         max_packet_size: config.max_packet_size,
         in_progress_packets: HashMap::new(),
+        used_bitsets: HashMap::new(),
     };
 
     Ok((writer, reader))

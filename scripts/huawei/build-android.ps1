@@ -1,22 +1,70 @@
-[CmdletBinding()]
+﻿[CmdletBinding()]
 param(
     [ValidateSet('Debug', 'Release')]
     [string]$Configuration = 'Release',
-    [switch]$SkipToolInstall
+    [switch]$SkipToolInstall,
+    [string]$AndroidSdk,
+    [string]$AndroidNdk,
+    [string]$JavaHome
 )
 
 $ErrorActionPreference = 'Stop'
 $PSNativeCommandUseErrorActionPreference = $true
 $repoRoot = (Resolve-Path (Join-Path $PSScriptRoot '..\..')).Path
 $projectRoot = (Resolve-Path (Join-Path $repoRoot '..')).Path
-$androidSdk = 'C:\Users\LHT02\AppData\Local\Android\Sdk'
-$ndkRoot = Join-Path $androidSdk 'ndk\26.1.10909125'
-$javaHome = 'C:\Program Files\Microsoft\jdk-17.0.17.10-hotspot'
 
-foreach ($requiredPath in @($androidSdk, $ndkRoot, $javaHome)) {
-    if (-not (Test-Path -LiteralPath $requiredPath -PathType Container)) {
-        throw "缺少 Android 构建依赖：$requiredPath"
+$androidSdk = if (-not [string]::IsNullOrWhiteSpace($AndroidSdk)) {
+    $AndroidSdk
+} elseif (-not [string]::IsNullOrWhiteSpace($env:ANDROID_HOME)) {
+    $env:ANDROID_HOME
+} elseif (-not [string]::IsNullOrWhiteSpace($env:ANDROID_SDK_ROOT)) {
+    $env:ANDROID_SDK_ROOT
+} elseif (-not [string]::IsNullOrWhiteSpace($env:LOCALAPPDATA)) {
+    $defaultSdk = Join-Path $env:LOCALAPPDATA 'Android\Sdk'
+    if (Test-Path -LiteralPath $defaultSdk -PathType Container) { $defaultSdk } else { $null }
+} else {
+    $null
+}
+
+if ([string]::IsNullOrWhiteSpace($androidSdk) -or -not (Test-Path -LiteralPath $androidSdk -PathType Container)) {
+    throw '找不到 Android SDK；请传入 -AndroidSdk 参数或设置 ANDROID_HOME / ANDROID_SDK_ROOT 环境变量。'
+}
+
+$ndkRoot = if (-not [string]::IsNullOrWhiteSpace($AndroidNdk)) {
+    $AndroidNdk
+} elseif (-not [string]::IsNullOrWhiteSpace($env:ANDROID_NDK_HOME)) {
+    $env:ANDROID_NDK_HOME
+} elseif (-not [string]::IsNullOrWhiteSpace($env:ANDROID_NDK_ROOT)) {
+    $env:ANDROID_NDK_ROOT
+} else {
+    $ndkContainer = Join-Path $androidSdk 'ndk'
+    if (Test-Path -LiteralPath $ndkContainer -PathType Container) {
+        $installedNdks = Get-ChildItem -LiteralPath $ndkContainer -Directory | Sort-Object Name -Descending
+        $installedNdks | Select-Object -First 1 -ExpandProperty FullName
+    } else {
+        $null
     }
+}
+
+if ([string]::IsNullOrWhiteSpace($ndkRoot) -or -not (Test-Path -LiteralPath $ndkRoot -PathType Container)) {
+    throw "找不到 Android NDK；请传入 -AndroidNdk 参数、设置 ANDROID_NDK_HOME / ANDROID_NDK_ROOT 环境变量，或在 $androidSdk\ndk 下安装 NDK。"
+}
+
+$javaHome = if (-not [string]::IsNullOrWhiteSpace($JavaHome)) {
+    $JavaHome
+} elseif (-not [string]::IsNullOrWhiteSpace($env:JAVA_HOME)) {
+    $env:JAVA_HOME
+} else {
+    $javaCmd = Get-Command java -ErrorAction SilentlyContinue
+    if ($null -ne $javaCmd -and -not [string]::IsNullOrWhiteSpace($javaCmd.Source)) {
+        Split-Path (Split-Path $javaCmd.Source -Parent) -Parent
+    } else {
+        $null
+    }
+}
+
+if ([string]::IsNullOrWhiteSpace($javaHome) -or -not (Test-Path -LiteralPath $javaHome -PathType Container)) {
+    throw '找不到 JDK 17；请传入 -JavaHome 参数或设置 JAVA_HOME 环境变量。'
 }
 
 $env:ANDROID_HOME = $androidSdk
@@ -41,7 +89,7 @@ try {
 
     $buildArguments = @('xtask', 'build-client')
     if ($Configuration -eq 'Release') {
-        $buildArguments += '--release'
+        $buildArguments += '--distribution'
     }
     cargo @buildArguments
 
@@ -65,7 +113,8 @@ try {
     }
 
     $keystore = Join-Path $repoRoot 'build\alvr_client_android\debug.keystore'
-    $nativeLibrary = Join-Path $repoRoot 'target\armv7-linux-androideabi\release\libalvr_client_openxr.so'
+    $cargoProfileDir = if ($Configuration -eq 'Release') { 'distribution' } else { 'debug' }
+    $nativeLibrary = Join-Path $repoRoot "target\armv7-linux-androideabi\$cargoProfileDir\libalvr_client_openxr.so"
     $loaderLibrary = Join-Path $repoRoot 'deps\android_openxr\armeabi-v7a\libopenxr_loader_huawei.so'
     & (Join-Path $PSScriptRoot 'package-huawei-activity.ps1') `
         -NativeLibrary $nativeLibrary `
@@ -74,6 +123,7 @@ try {
         -PromptAar $promptAar `
         -OutputApk $sourceApk `
         -AndroidSdk $androidSdk `
+        -NdkRoot $ndkRoot `
         -JavaHome $javaHome `
         -Keystore $keystore
 

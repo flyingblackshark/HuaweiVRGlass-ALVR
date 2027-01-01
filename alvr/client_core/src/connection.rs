@@ -46,6 +46,8 @@ const STREAM_STARTING_MESSAGE: &str = "The stream will begin soon\nPlease wait..
 const SERVER_RESTART_MESSAGE: &str = "The streamer is restarting\nPlease wait...";
 const SERVER_DISCONNECTED_MESSAGE: &str = "The streamer has disconnected.";
 const CONNECTION_TIMEOUT_MESSAGE: &str = "Connection timeout.";
+const VIDEO_PARSE_ERROR_MESSAGE: &str =
+    "Failed to parse video packet.\nPlease check streamer and client version compatibility.";
 
 const SOCKET_INIT_RETRY_INTERVAL: Duration = Duration::from_millis(500);
 const CONNECTION_RETRY_INTERVAL: Duration = Duration::from_secs(1);
@@ -54,6 +56,27 @@ const STREAMING_RECV_TIMEOUT: Duration = Duration::from_millis(500);
 
 const MAX_UNREAD_PACKETS: usize = 10; // Applies per stream
 const VIDEO_FRAME_METADATA_HISTORY_SIZE: usize = 128;
+const MAX_CONSECUTIVE_VIDEO_PARSE_ERRORS: usize = 5;
+
+#[derive(Default)]
+struct VideoParseErrorTracker {
+    consecutive_errors: usize,
+}
+
+impl VideoParseErrorTracker {
+    fn record_success(&mut self) {
+        self.consecutive_errors = 0;
+    }
+
+    fn record_error(&mut self) -> bool {
+        self.consecutive_errors += 1;
+        self.consecutive_errors >= MAX_CONSECUTIVE_VIDEO_PARSE_ERRORS
+    }
+
+    fn consecutive_errors(&self) -> usize {
+        self.consecutive_errors
+    }
+}
 
 pub type DecoderCallback = dyn FnMut(Duration, &[u8]) -> bool + Send;
 
@@ -239,6 +262,7 @@ fn connection_pipeline(
 
     let video_receive_thread = thread::spawn({
         let ctx = Arc::clone(&ctx);
+        let event_queue = Arc::clone(&event_queue);
 
         ctx.video_frame_metadata_queue.lock().clear();
 
@@ -249,14 +273,39 @@ fn connection_pipeline(
         );
         move || {
             let mut stream_corrupted = true;
+            let mut parse_error_tracker = VideoParseErrorTracker::default();
             while is_streaming(&ctx) {
                 let data = match video_receiver.recv(STREAMING_RECV_TIMEOUT) {
                     Ok(data) => data,
                     Err(ConnectionError::TryAgain(_)) => continue,
-                    Err(ConnectionError::Other(_)) => return,
+                    Err(ConnectionError::Other(e)) => {
+                        error!("Video receiver stopped: {e}");
+                        set_hud_message(&event_queue, SERVER_DISCONNECTED_MESSAGE);
+                        *ctx.state.write() = ConnectionState::Disconnecting;
+                        ctx.disconnected_notif.notify_one();
+                        return;
+                    }
                 };
-                let Ok((header, nal)) = data.get() else {
-                    return;
+                let (header, nal) = match data.get() {
+                    Ok(packet) => {
+                        parse_error_tracker.record_success();
+                        packet
+                    }
+                    Err(e) => {
+                        let should_disconnect = parse_error_tracker.record_error();
+                        error!(
+                            "Failed to parse reconstructed video packet ({}/{}): {e}",
+                            parse_error_tracker.consecutive_errors(),
+                            MAX_CONSECUTIVE_VIDEO_PARSE_ERRORS
+                        );
+                        if should_disconnect {
+                            set_hud_message(&event_queue, VIDEO_PARSE_ERROR_MESSAGE);
+                            *ctx.state.write() = ConnectionState::Disconnecting;
+                            ctx.disconnected_notif.notify_one();
+                            return;
+                        }
+                        continue;
+                    }
                 };
 
                 if let Some(stats) = &mut *ctx.statistics_manager.lock() {

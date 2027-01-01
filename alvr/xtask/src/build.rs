@@ -8,7 +8,7 @@ use std::{
 };
 use xshell::{Shell, cmd};
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Profile {
     Debug,
     Release,
