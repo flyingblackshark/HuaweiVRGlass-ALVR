@@ -1,14 +1,9 @@
-use crate::{GL_TEXTURE_EXTERNAL_OES, check_error};
+use crate::GL_TEXTURE_EXTERNAL_OES;
+#[cfg(debug_assertions)]
+use crate::check_error;
 use glow::{self as gl, HasContext};
 use khronos_egl as egl;
-use std::{collections::VecDeque, ffi::c_void, mem, ptr, rc::Rc};
-
-#[cfg(target_os = "android")]
-#[link(name = "android")]
-unsafe extern "C" {
-    fn AHardwareBuffer_acquire(buffer: *const c_void);
-    fn AHardwareBuffer_release(buffer: *const c_void);
-}
+use std::{ffi::c_void, mem, ptr};
 
 #[cfg(target_os = "android")]
 #[link(name = "EGL")]
@@ -27,112 +22,6 @@ type CreateImageFn = unsafe extern "C" fn(
 type DestroyImageFn = unsafe extern "C" fn(egl::EGLDisplay, egl::EGLImage) -> egl::Boolean;
 type GetNativeClientBufferFn = unsafe extern "C" fn(*const c_void) -> egl::EGLClientBuffer;
 type ImageTargetTexture2DFn = unsafe extern "C" fn(egl::Enum, egl::EGLImage);
-
-const HARDWARE_BUFFER_IMAGE_CACHE_CAPACITY: usize = 16;
-
-struct CachedHardwareBufferEntry {
-    buffer: usize,
-    image: egl::EGLImage,
-}
-
-pub(crate) struct HardwareBufferImageCache {
-    context: Rc<HuaweiEglContext>,
-    capacity: usize,
-    entries: VecDeque<CachedHardwareBufferEntry>,
-    bound_buffer: Option<usize>,
-}
-
-impl HardwareBufferImageCache {
-    pub(crate) fn new(context: Rc<HuaweiEglContext>) -> Self {
-        Self {
-            context,
-            capacity: HARDWARE_BUFFER_IMAGE_CACHE_CAPACITY,
-            entries: VecDeque::with_capacity(HARDWARE_BUFFER_IMAGE_CACHE_CAPACITY),
-            bound_buffer: None,
-        }
-    }
-
-    pub(crate) fn is_bound(&self, buffer: *const c_void) -> bool {
-        !buffer.is_null() && self.bound_buffer == Some(buffer as usize)
-    }
-
-    /// # Safety
-    /// `buffer` must be null or point to a valid `AHardwareBuffer`.
-    /// `texture` must be a valid GL texture in the current EGL context.
-    pub(crate) unsafe fn bind_to_texture(
-        &mut self,
-        buffer: *const c_void,
-        texture: gl::Texture,
-    ) -> bool {
-        if buffer.is_null() {
-            return false;
-        }
-
-        let key = buffer as usize;
-        if let Some(index) = self.entries.iter().position(|entry| entry.buffer == key) {
-            let entry = self.entries.remove(index).unwrap();
-            let image = entry.image;
-            self.entries.push_back(entry);
-
-            if self.bound_buffer != Some(key) {
-                unsafe {
-                    self.context
-                        .bind_hardware_buffer_image_to_texture(image, texture);
-                }
-                self.bound_buffer = Some(key);
-            }
-
-            return true;
-        }
-
-        let Some(image) = (unsafe { self.context.create_hardware_buffer_image(buffer) }) else {
-            return false;
-        };
-        unsafe { AHardwareBuffer_acquire(buffer) };
-
-        if self.entries.len() >= self.capacity
-            && let Some(evicted) = self.entries.pop_front()
-        {
-            if self.bound_buffer == Some(evicted.buffer) {
-                self.bound_buffer = None;
-            }
-            unsafe {
-                self.context.destroy_hardware_buffer_image(evicted.image);
-                AHardwareBuffer_release(evicted.buffer as *const c_void);
-            }
-        }
-
-        self.entries
-            .push_back(CachedHardwareBufferEntry { buffer: key, image });
-        unsafe {
-            self.context
-                .bind_hardware_buffer_image_to_texture(image, texture);
-        }
-        self.bound_buffer = Some(key);
-
-        true
-    }
-
-    /// # Safety
-    /// Safe to call without a current EGL context because `eglDestroyImageKHR` only requires display.
-    pub(crate) unsafe fn clear(&mut self) {
-        self.bound_buffer = None;
-        while let Some(entry) = self.entries.pop_front() {
-            unsafe {
-                self.context.destroy_hardware_buffer_image(entry.image);
-                AHardwareBuffer_release(entry.buffer as *const c_void);
-            }
-        }
-    }
-}
-
-impl Drop for HardwareBufferImageCache {
-    fn drop(&mut self) {
-        unsafe {
-            self.clear();
-        }
-    }
-}
 
 /// Direct EGL 1.4 + GLES 3 context matching Huawei HVRSDK 3.5.x's `egl_environment.cpp`.
 ///
