@@ -349,7 +349,9 @@ fn run_inner(native_window: *mut c_void) -> Result<(), String> {
             (xr::ReferenceSpaceType::LOCAL, local_space)
         }
     };
-    diag_log(&format!("reference spaces ready: stage={stage_space_type:?}"));
+    diag_log(&format!(
+        "reference spaces ready: stage={stage_space_type:?}"
+    ));
 
     let lobby_renderer = HuaweiFramebufferRenderer::new(
         Rc::clone(&egl_context),
@@ -465,7 +467,8 @@ fn run_inner(native_window: *mut c_void) -> Result<(), String> {
                     // Keep lobby swapchains alive (matching v0.5.0) so HxrSwapchain::~HxrSwapchain
                     // is never called while initializing the streaming swapchains.
                     let _ = xr_session.enumerate_swapchain_formats();
-                    stream_swapchains = Some(create_swapchain_pair(&xr_session, resolution, GL_RGBA8)?);
+                    stream_swapchains =
+                        Some(create_swapchain_pair(&xr_session, resolution, GL_RGBA8)?);
                     stream_renderer = Some(HuaweiStreamRenderer::new(
                         Rc::clone(&egl_context),
                         parsed.view_resolution,

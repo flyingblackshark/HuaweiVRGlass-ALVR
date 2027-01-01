@@ -207,9 +207,7 @@ void VideoEncoderVPL::Initialize() {
 
         sts = MFXVideoENCODE_Init(m_session, &m_encodeParams);
         if (sts < MFX_ERR_NONE) {
-            throw MakeException(
-                "MFXVideoENCODE_Init failed: %s (%d)", MfxStatusToString(sts), sts
-            );
+            throw MakeException("MFXVideoENCODE_Init failed: %s (%d)", MfxStatusToString(sts), sts);
         }
         if (sts > MFX_ERR_NONE) {
             Warn(
@@ -226,7 +224,8 @@ void VideoEncoderVPL::Initialize() {
         mfxU32 requiredBytes = MIN_BITSTREAM_BUFFER_BYTES;
         if (sts >= MFX_ERR_NONE && actualParams.mfx.BufferSizeInKB > 0) {
             mfxU32 multiplier = std::max<mfxU32>(1, actualParams.mfx.BRCParamMultiplier);
-            mfxU32 vbvBytes = static_cast<mfxU32>(actualParams.mfx.BufferSizeInKB) * multiplier * 1000;
+            mfxU32 vbvBytes
+                = static_cast<mfxU32>(actualParams.mfx.BufferSizeInKB) * multiplier * 1000;
             requiredBytes = std::max<mfxU32>(requiredBytes, vbvBytes * 4);
         }
         m_bitstreamBuf.resize(requiredBytes);
@@ -256,7 +255,8 @@ void VideoEncoderVPL::CreateSession(const DXGI_ADAPTER_DESC& adapterDesc, int32_
     }
 
     auto configureBaseFilters = [this](mfxLoader loader) {
-        mfxStatus sts = AddConfigFilterU32(loader, "mfxImplDescription.Impl", MFX_IMPL_TYPE_HARDWARE);
+        mfxStatus sts
+            = AddConfigFilterU32(loader, "mfxImplDescription.Impl", MFX_IMPL_TYPE_HARDWARE);
         if (sts != MFX_ERR_NONE) {
             throw MakeException(
                 "MFXSetConfigFilterProperty(Impl) failed: %s (%d)", MfxStatusToString(sts), sts
@@ -415,7 +415,9 @@ void VideoEncoderVPL::InitVideoProcessor() {
         throw MakeException("CreateVideoProcessorEnumerator failed (hr=0x%08X)", hr);
     }
 
-    hr = m_videoDevice->CreateVideoProcessor(m_videoProcessorEnumerator.Get(), 0, &m_videoProcessor);
+    hr = m_videoDevice->CreateVideoProcessor(
+        m_videoProcessorEnumerator.Get(), 0, &m_videoProcessor
+    );
     if (FAILED(hr)) {
         throw MakeException("CreateVideoProcessor failed (hr=0x%08X)", hr);
     }
@@ -442,10 +444,7 @@ void VideoEncoderVPL::InitVideoProcessor() {
     inputViewDesc.Texture2D.ArraySlice = 0;
 
     hr = m_videoDevice->CreateVideoProcessorInputView(
-        m_rgbaStagingTexture.Get(),
-        m_videoProcessorEnumerator.Get(),
-        &inputViewDesc,
-        &m_vpInputView
+        m_rgbaStagingTexture.Get(), m_videoProcessorEnumerator.Get(), &inputViewDesc, &m_vpInputView
     );
     if (FAILED(hr)) {
         throw MakeException("CreateVideoProcessorInputView failed (hr=0x%08X)", hr);
@@ -512,7 +511,9 @@ void VideoEncoderVPL::InitVideoProcessor() {
         outputColorSpace.Nominal_Range = m_useFullRange
             ? D3D11_VIDEO_PROCESSOR_NOMINAL_RANGE_0_255
             : D3D11_VIDEO_PROCESSOR_NOMINAL_RANGE_16_235;
-        m_videoContext->VideoProcessorSetOutputColorSpace(m_videoProcessor.Get(), &outputColorSpace);
+        m_videoContext->VideoProcessorSetOutputColorSpace(
+            m_videoProcessor.Get(), &outputColorSpace
+        );
     }
 }
 
@@ -535,8 +536,7 @@ void VideoEncoderVPL::ConfigureBitrateAndVbv(uint64_t bitrateBps, uint32_t frame
     m_encodeParams.mfx.BufferSizeInKB
         = static_cast<mfxU16>(std::max<uint64_t>(1, vbvKB / multiplier));
     m_encodeParams.mfx.InitialDelayInKB = static_cast<mfxU16>(std::min<uint64_t>(
-        m_encodeParams.mfx.BufferSizeInKB,
-        std::max<uint64_t>(1, initialDelayKB / multiplier)
+        m_encodeParams.mfx.BufferSizeInKB, std::max<uint64_t>(1, initialDelayKB / multiplier)
     ));
     m_encodeParams.mfx.FrameInfo.FrameRateExtN = safeFramerate;
     m_encodeParams.mfx.FrameInfo.FrameRateExtD = 1;
@@ -879,9 +879,7 @@ void VideoEncoderVPL::Transmit(
         }
         if (sts == MFX_ERR_NOT_ENOUGH_BUFFER) {
             size_t newSize = m_bitstreamBuf.size() * 2;
-            Warn(
-                "VideoEncoderVPL: Bitstream buffer too small, resizing to %zu bytes\n", newSize
-            );
+            Warn("VideoEncoderVPL: Bitstream buffer too small, resizing to %zu bytes\n", newSize);
             m_bitstreamBuf.resize(newSize);
             m_bitstream.Data = m_bitstreamBuf.data();
             m_bitstream.MaxLength = static_cast<mfxU32>(m_bitstreamBuf.size());

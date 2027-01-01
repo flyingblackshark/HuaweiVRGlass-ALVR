@@ -88,30 +88,130 @@ pub fn build_huawei_stream_fragment_shader(
         let (_, right) = compute_eye_constants(center_size, edge_ratio, right_shift);
 
         writeln!(defines, "#define ENABLE_FFE").unwrap();
-        writeln!(defines, "#define VIEW_WIDTH_RATIO {}", format_glsl_float(view_ratio.x)).unwrap();
-        writeln!(defines, "#define VIEW_HEIGHT_RATIO {}", format_glsl_float(view_ratio.y)).unwrap();
-        writeln!(defines, "#define EDGE_X_RATIO {}", format_glsl_float(edge_ratio.x)).unwrap();
-        writeln!(defines, "#define EDGE_Y_RATIO {}", format_glsl_float(edge_ratio.y)).unwrap();
+        writeln!(
+            defines,
+            "#define VIEW_WIDTH_RATIO {}",
+            format_glsl_float(view_ratio.x)
+        )
+        .unwrap();
+        writeln!(
+            defines,
+            "#define VIEW_HEIGHT_RATIO {}",
+            format_glsl_float(view_ratio.y)
+        )
+        .unwrap();
+        writeln!(
+            defines,
+            "#define EDGE_X_RATIO {}",
+            format_glsl_float(edge_ratio.x)
+        )
+        .unwrap();
+        writeln!(
+            defines,
+            "#define EDGE_Y_RATIO {}",
+            format_glsl_float(edge_ratio.y)
+        )
+        .unwrap();
         writeln!(defines, "#define C2_X {}", format_glsl_float(c2.x)).unwrap();
         writeln!(defines, "#define C2_Y {}", format_glsl_float(c2.y)).unwrap();
 
         for (tag, eye) in [("L", left), ("R", right)] {
-            writeln!(defines, "#define C1_{tag}_X {}", format_glsl_float(eye.c1.x)).unwrap();
-            writeln!(defines, "#define C1_{tag}_Y {}", format_glsl_float(eye.c1.y)).unwrap();
-            writeln!(defines, "#define LO_BOUND_{tag}_X {}", format_glsl_float(eye.lo_bound.x)).unwrap();
-            writeln!(defines, "#define LO_BOUND_{tag}_Y {}", format_glsl_float(eye.lo_bound.y)).unwrap();
-            writeln!(defines, "#define HI_BOUND_{tag}_X {}", format_glsl_float(eye.hi_bound.x)).unwrap();
-            writeln!(defines, "#define HI_BOUND_{tag}_Y {}", format_glsl_float(eye.hi_bound.y)).unwrap();
-            writeln!(defines, "#define A_LEFT_{tag}_X {}", format_glsl_float(eye.a_left.x)).unwrap();
-            writeln!(defines, "#define A_LEFT_{tag}_Y {}", format_glsl_float(eye.a_left.y)).unwrap();
-            writeln!(defines, "#define B_LEFT_{tag}_X {}", format_glsl_float(eye.b_left.x)).unwrap();
-            writeln!(defines, "#define B_LEFT_{tag}_Y {}", format_glsl_float(eye.b_left.y)).unwrap();
-            writeln!(defines, "#define A_RIGHT_{tag}_X {}", format_glsl_float(eye.a_right.x)).unwrap();
-            writeln!(defines, "#define A_RIGHT_{tag}_Y {}", format_glsl_float(eye.a_right.y)).unwrap();
-            writeln!(defines, "#define B_RIGHT_{tag}_X {}", format_glsl_float(eye.b_right.x)).unwrap();
-            writeln!(defines, "#define B_RIGHT_{tag}_Y {}", format_glsl_float(eye.b_right.y)).unwrap();
-            writeln!(defines, "#define C_RIGHT_{tag}_X {}", format_glsl_float(eye.c_right.x)).unwrap();
-            writeln!(defines, "#define C_RIGHT_{tag}_Y {}", format_glsl_float(eye.c_right.y)).unwrap();
+            writeln!(
+                defines,
+                "#define C1_{tag}_X {}",
+                format_glsl_float(eye.c1.x)
+            )
+            .unwrap();
+            writeln!(
+                defines,
+                "#define C1_{tag}_Y {}",
+                format_glsl_float(eye.c1.y)
+            )
+            .unwrap();
+            writeln!(
+                defines,
+                "#define LO_BOUND_{tag}_X {}",
+                format_glsl_float(eye.lo_bound.x)
+            )
+            .unwrap();
+            writeln!(
+                defines,
+                "#define LO_BOUND_{tag}_Y {}",
+                format_glsl_float(eye.lo_bound.y)
+            )
+            .unwrap();
+            writeln!(
+                defines,
+                "#define HI_BOUND_{tag}_X {}",
+                format_glsl_float(eye.hi_bound.x)
+            )
+            .unwrap();
+            writeln!(
+                defines,
+                "#define HI_BOUND_{tag}_Y {}",
+                format_glsl_float(eye.hi_bound.y)
+            )
+            .unwrap();
+            writeln!(
+                defines,
+                "#define A_LEFT_{tag}_X {}",
+                format_glsl_float(eye.a_left.x)
+            )
+            .unwrap();
+            writeln!(
+                defines,
+                "#define A_LEFT_{tag}_Y {}",
+                format_glsl_float(eye.a_left.y)
+            )
+            .unwrap();
+            writeln!(
+                defines,
+                "#define B_LEFT_{tag}_X {}",
+                format_glsl_float(eye.b_left.x)
+            )
+            .unwrap();
+            writeln!(
+                defines,
+                "#define B_LEFT_{tag}_Y {}",
+                format_glsl_float(eye.b_left.y)
+            )
+            .unwrap();
+            writeln!(
+                defines,
+                "#define A_RIGHT_{tag}_X {}",
+                format_glsl_float(eye.a_right.x)
+            )
+            .unwrap();
+            writeln!(
+                defines,
+                "#define A_RIGHT_{tag}_Y {}",
+                format_glsl_float(eye.a_right.y)
+            )
+            .unwrap();
+            writeln!(
+                defines,
+                "#define B_RIGHT_{tag}_X {}",
+                format_glsl_float(eye.b_right.x)
+            )
+            .unwrap();
+            writeln!(
+                defines,
+                "#define B_RIGHT_{tag}_Y {}",
+                format_glsl_float(eye.b_right.y)
+            )
+            .unwrap();
+            writeln!(
+                defines,
+                "#define C_RIGHT_{tag}_X {}",
+                format_glsl_float(eye.c_right.x)
+            )
+            .unwrap();
+            writeln!(
+                defines,
+                "#define C_RIGHT_{tag}_Y {}",
+                format_glsl_float(eye.c_right.y)
+            )
+            .unwrap();
         }
 
         UVec2::from_array(params.encoded_view_resolution)
@@ -126,7 +226,12 @@ pub fn build_huawei_stream_fragment_shader(
     } else {
         0.0
     };
-    writeln!(defines, "#define EYE_X_MIN {}", format_glsl_float(half_texel_x)).unwrap();
+    writeln!(
+        defines,
+        "#define EYE_X_MIN {}",
+        format_glsl_float(half_texel_x)
+    )
+    .unwrap();
     writeln!(
         defines,
         "#define EYE_X_MAX {}",
@@ -161,9 +266,11 @@ mod tests {
         };
 
         let shader = build_huawei_stream_fragment_shader(view_res, Some(params), true);
-        assert!(shader.starts_with(
-            "#version 300 es\n#extension GL_OES_EGL_image_external_essl3 : enable\n"
-        ));
+        assert!(
+            shader.starts_with(
+                "#version 300 es\n#extension GL_OES_EGL_image_external_essl3 : enable\n"
+            )
+        );
         assert!(shader.contains("#define FIX_LIMITED_RANGE"));
         assert!(shader.contains("#define ENABLE_FFE"));
         assert!(shader.contains("#define C1_L_X "));
