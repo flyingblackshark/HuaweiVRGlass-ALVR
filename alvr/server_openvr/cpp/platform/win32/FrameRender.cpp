@@ -32,9 +32,8 @@ static bool CompilePixelShaderFromSource(
         &errorBlob
     );
     if (FAILED(hr)) {
-        const char* errMsg = errorBlob
-            ? static_cast<const char*>(errorBlob->GetBufferPointer())
-            : "unknown error";
+        const char* errMsg
+            = errorBlob ? static_cast<const char*>(errorBlob->GetBufferPointer()) : "unknown error";
         Error(
             "D3DCompile(%s) failed %p %ls: %s\n", entryPoint, hr, GetErrorStr(hr).c_str(), errMsg
         );
