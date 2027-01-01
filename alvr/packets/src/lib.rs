@@ -80,6 +80,20 @@ pub enum ClientConnectionResult {
     ClientStandby,
 }
 
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+pub struct DirectConnectRequest {
+    pub hostname: String,
+    pub pin: String,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+pub enum DirectConnectResponse {
+    Accepted,
+    InvalidPin,
+    AlreadyConnected,
+    InvalidRequest(String),
+}
+
 #[derive(Serialize, Deserialize)]
 pub struct NegotiatedStreamingConfigExt {
     // Nothing for now

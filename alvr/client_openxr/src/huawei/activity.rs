@@ -353,11 +353,44 @@ pub extern "system" fn Java_com_lht_huaweivr_alvr_HuaweiVrActivity_nativeSetManu
                 Ok(JNI_TRUE)
             }
             Ok(None) => {
-                info!("[HVR-DIAG] Manual server address cleared; using auto-discovery");
+                info!("[HVR-DIAG] Manual server address cleared");
                 Ok(JNI_TRUE)
             }
             Err(error) => {
                 error!("[HVR-DIAG] Invalid manual server address '{raw}': {error}");
+                Ok(JNI_FALSE)
+            }
+        }
+    });
+    outcome.resolve::<jni::errors::ThrowRuntimeExAndDefault>()
+}
+
+#[cfg(target_os = "android")]
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_lht_huaweivr_alvr_HuaweiVrActivity_nativeSetPairingPin<'local>(
+    mut unowned_env: EnvUnowned<'local>,
+    _activity: JObject<'local>,
+    pairing_pin: JString<'local>,
+) -> jboolean {
+    alvr_client_core::init_logging();
+    let outcome = unowned_env.with_env(|_env| -> Result<jboolean, jni::errors::Error> {
+        let raw = if pairing_pin.is_null() {
+            String::new()
+        } else {
+            pairing_pin.to_string()
+        };
+
+        match alvr_client_core::set_pairing_pin(Some(&raw)) {
+            Ok(Some(_)) => {
+                info!("[HVR-DIAG] Pairing PIN configured");
+                Ok(JNI_TRUE)
+            }
+            Ok(None) => {
+                info!("[HVR-DIAG] Pairing PIN cleared");
+                Ok(JNI_TRUE)
+            }
+            Err(error) => {
+                error!("[HVR-DIAG] Invalid pairing PIN: {error}");
                 Ok(JNI_FALSE)
             }
         }

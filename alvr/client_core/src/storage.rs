@@ -10,9 +10,15 @@ use std::{
 };
 
 // `None` = not explicitly overridden in memory (read from persisted Config);
-// `Some(None)` = explicitly set to auto-discovery mode;
+// `Some(None)` = explicitly cleared;
 // `Some(Some(addr))` = explicitly set to direct/manual server IP[:port].
 static MANUAL_SERVER_ADDR_OVERRIDE: LazyLock<RwLock<Option<Option<SocketAddr>>>> =
+    LazyLock::new(|| RwLock::new(None));
+
+// `None` = not explicitly overridden in memory (read from persisted Config);
+// `Some(None)` = explicitly cleared;
+// `Some(Some(pin))` = explicitly set to 6-digit pairing PIN.
+static PAIRING_PIN_OVERRIDE: LazyLock<RwLock<Option<Option<String>>>> =
     LazyLock::new(|| RwLock::new(None));
 
 fn config_path() -> PathBuf {
@@ -33,6 +39,8 @@ pub struct Config {
     pub protocol_id: String,
     #[serde(default)]
     pub manual_server_ip: Option<String>,
+    #[serde(default)]
+    pub pairing_pin: Option<String>,
 }
 
 impl Default for Config {
@@ -49,6 +57,7 @@ impl Default for Config {
             ),
             protocol_id: alvr_common::protocol_id(),
             manual_server_ip: None,
+            pairing_pin: None,
         }
     }
 }
@@ -146,18 +155,75 @@ pub fn set_manual_server_address(raw: Option<&str>) -> Result<Option<SocketAddr>
     Ok(parsed)
 }
 
-pub(crate) fn sync_manual_server_override_to_config(config: &mut Config) -> bool {
-    let Some(override_addr) = *MANUAL_SERVER_ADDR_OVERRIDE.read() else {
-        return false;
+pub fn parse_pairing_pin(raw: &str) -> Result<Option<String>, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok(None);
+    }
+
+    alvr_session::normalize_pairing_pin(trimmed).map(Some)
+}
+
+pub fn set_pairing_pin(raw: Option<&str>) -> Result<Option<String>, String> {
+    let parsed = match raw {
+        Some(value) => parse_pairing_pin(value)?,
+        None => None,
     };
 
-    let desired = override_addr.map(format_manual_server_addr);
-    if config.manual_server_ip != desired {
-        config.manual_server_ip = desired;
-        true
-    } else {
-        false
+    *PAIRING_PIN_OVERRIDE.write() = Some(parsed.clone());
+
+    #[cfg(not(target_os = "android"))]
+    if let Ok(root) = app_dirs2::app_root(
+        AppDataType::UserConfig,
+        &AppInfo {
+            name: "ALVR Client",
+            author: "ALVR",
+        },
+    ) {
+        let path = root.join("session.json");
+        let mut config = fs::read_to_string(&path)
+            .ok()
+            .and_then(|s| serde_json::from_str::<Config>(&s).ok())
+            .unwrap_or_default();
+        config.pairing_pin = parsed.clone();
+        if let Ok(serialized) = serde_json::to_string(&config) {
+            let _ = fs::write(path, serialized);
+        }
     }
+
+    Ok(parsed)
+}
+
+pub fn get_pairing_pin() -> Option<String> {
+    if let Some(override_pin) = PAIRING_PIN_OVERRIDE.read().clone() {
+        return override_pin;
+    }
+
+    Config::load()
+        .pairing_pin
+        .as_deref()
+        .and_then(|raw| parse_pairing_pin(raw).ok().flatten())
+}
+
+pub(crate) fn sync_connection_overrides_to_config(config: &mut Config) -> bool {
+    let mut changed = false;
+
+    if let Some(override_addr) = *MANUAL_SERVER_ADDR_OVERRIDE.read() {
+        let desired = override_addr.map(format_manual_server_addr);
+        if config.manual_server_ip != desired {
+            config.manual_server_ip = desired;
+            changed = true;
+        }
+    }
+
+    if let Some(override_pin) = PAIRING_PIN_OVERRIDE.read().clone()
+        && config.pairing_pin != override_pin
+    {
+        config.pairing_pin = override_pin;
+        changed = true;
+    }
+
+    changed
 }
 
 pub fn get_manual_server_address() -> Option<SocketAddr> {
@@ -238,5 +304,16 @@ mod tests {
         let parsed: Config = serde_json::from_str(legacy).unwrap();
         assert_eq!(parsed.hostname, "1234.client.local.");
         assert_eq!(parsed.manual_server_ip, None);
+        assert_eq!(parsed.pairing_pin, None);
+    }
+
+    #[test]
+    fn parses_and_validates_pairing_pin() {
+        assert_eq!(parse_pairing_pin(""), Ok(None));
+        assert_eq!(parse_pairing_pin("   "), Ok(None));
+        assert_eq!(parse_pairing_pin(" 048291 "), Ok(Some("048291".to_owned())));
+        assert!(parse_pairing_pin("12345").is_err());
+        assert!(parse_pairing_pin("1234567").is_err());
+        assert!(parse_pairing_pin("12ab56").is_err());
     }
 }

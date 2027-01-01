@@ -8,6 +8,7 @@ use alvr_common::{
     anyhow::{Result, bail},
     semver::Version,
 };
+use rand::RngExt;
 use serde::{Deserialize, Serialize};
 use serde_json as json;
 use settings_schema::{NumberType, SchemaNode};
@@ -15,6 +16,40 @@ use std::{
     collections::{HashMap, HashSet},
     net::IpAddr,
 };
+
+pub const PAIRING_PIN_LENGTH: usize = 6;
+
+pub fn generate_pairing_pin() -> String {
+    let mut rng = rand::rng();
+    format!("{:06}", rng.random_range(0..1_000_000u32))
+}
+
+pub fn is_valid_pairing_pin(pin: &str) -> bool {
+    pin.len() == PAIRING_PIN_LENGTH && pin.bytes().all(|b| b.is_ascii_digit())
+}
+
+pub fn normalize_pairing_pin(raw: &str) -> std::result::Result<String, String> {
+    let trimmed = raw.trim();
+    if is_valid_pairing_pin(trimmed) {
+        Ok(trimmed.to_owned())
+    } else {
+        Err(format!("PIN 码必须为 {PAIRING_PIN_LENGTH} 位数字"))
+    }
+}
+
+pub fn verify_pairing_pin(expected: &str, provided: &str) -> bool {
+    let expected = expected.trim();
+    let provided = provided.trim();
+    if !is_valid_pairing_pin(expected) || !is_valid_pairing_pin(provided) {
+        return false;
+    }
+
+    let mut diff = 0u8;
+    for (a, b) in expected.bytes().zip(provided.bytes()) {
+        diff |= a ^ b;
+    }
+    diff == 0
+}
 
 // SessionSettings is similar to Settings but it contains every branch, even unused ones. This is
 // the settings representation that the UI uses.
@@ -49,6 +84,8 @@ pub struct SessionConfig {
     pub session_settings: SessionSettings,
     pub restart_settings_hash: u64,
     pub steamvr_hmd_init_config: SteamvrHmdInitConfig,
+    #[serde(default = "generate_pairing_pin")]
+    pub pairing_pin: String,
 }
 
 impl Default for SessionConfig {
@@ -67,6 +104,7 @@ impl Default for SessionConfig {
                 target_eye_resolution_height: 900,
                 refresh_rate: 60,
             },
+            pairing_pin: generate_pairing_pin(),
         }
     }
 }
@@ -82,7 +120,10 @@ impl SessionConfig {
     pub fn merge_from_json(&mut self, json_value: &json::Value) -> Result<()> {
         const SESSION_SETTINGS_STR: &str = "session_settings";
 
-        if let Ok(session_desc) = json::from_value(json_value.clone()) {
+        if let Ok(mut session_desc) = json::from_value::<SessionConfig>(json_value.clone()) {
+            if !is_valid_pairing_pin(&session_desc.pairing_pin) {
+                session_desc.pairing_pin = generate_pairing_pin();
+            }
             *self = session_desc;
             return Ok(());
         }
@@ -132,6 +173,9 @@ impl SessionConfig {
         // Failure to extrapolate other session_desc fields is not notified.
         let mut session_desc_mut =
             json::from_value::<SessionConfig>(json::Value::Object(new_fields)).unwrap_or_default();
+        if !is_valid_pairing_pin(&session_desc_mut.pairing_pin) {
+            session_desc_mut.pairing_pin = generate_pairing_pin();
+        }
 
         match maybe_session_settings_json
             .to_any()
@@ -622,5 +666,41 @@ mod tests {
         let mut with_stats_udp = all_tcp;
         with_stats_udp.statistics = SocketTransport::Udp;
         assert!(with_stats_udp.any_udp());
+    }
+
+    #[test]
+    fn test_pairing_pin_generation_and_verification() {
+        let pin = generate_pairing_pin();
+        assert!(is_valid_pairing_pin(&pin));
+        assert!(verify_pairing_pin(&pin, &pin));
+        assert!(verify_pairing_pin(&pin, &format!("  {pin}\n")));
+        assert!(!verify_pairing_pin(&pin, "00000"));
+        assert!(!verify_pairing_pin(&pin, "abcdef"));
+        assert!(!verify_pairing_pin("badpin", "badpin"));
+        assert_eq!(normalize_pairing_pin(" 012345 "), Ok("012345".to_owned()));
+        assert!(normalize_pairing_pin("12345").is_err());
+        assert!(normalize_pairing_pin("1234567").is_err());
+    }
+
+    #[test]
+    fn test_session_default_disables_mdns_and_has_valid_pin() {
+        let session = SessionConfig::default();
+        assert!(is_valid_pairing_pin(&session.pairing_pin));
+        assert!(
+            session
+                .to_settings()
+                .connection
+                .client_discovery
+                .as_option()
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn test_legacy_session_without_pairing_pin_gets_valid_pin() {
+        let mut value = json::to_value(SessionConfig::default()).unwrap();
+        value.as_object_mut().unwrap().remove("pairing_pin");
+        let parsed: SessionConfig = json::from_value(value).unwrap();
+        assert!(is_valid_pairing_pin(&parsed.pairing_pin));
     }
 }

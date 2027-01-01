@@ -13,7 +13,10 @@ use alvr_common::{
 };
 use alvr_events::EventType;
 use alvr_packets::{ClientConnectionsAction, PathSegment, PathValuePair};
-use alvr_session::{ClientConnectionConfig, SessionConfig, Settings};
+use alvr_session::{
+    ClientConnectionConfig, SessionConfig, Settings, generate_pairing_pin, is_valid_pairing_pin,
+    normalize_pairing_pin,
+};
 use serde_json as json;
 use std::{
     collections::{HashMap, hash_map::Entry},
@@ -92,7 +95,10 @@ impl ServerSessionManager {
         let session_string = fs::read_to_string(session_path).unwrap_or_default();
 
         if session_string.is_empty() {
-            return SessionConfig::default();
+            let session = SessionConfig::default();
+            // Persist immediately so Dashboard and Server share the same generated pairing PIN.
+            save_session(&session, session_path).ok();
+            return session;
         }
 
         let session_json = json::from_str::<json::Value>(&session_string)
@@ -109,30 +115,47 @@ impl ServerSessionManager {
 
         if session_json.is_null() {
             fs::write(config_dir.join("session_invalid.json"), &session_string).ok();
-            return SessionConfig::default();
+            let session = SessionConfig::default();
+            save_session(&session, session_path).ok();
+            return session;
         }
 
-        json::from_value(session_json.clone()).unwrap_or_else(|_| {
-            fs::write(config_dir.join("session_old.json"), &session_string).ok();
-            let mut session_desc = SessionConfig::default();
-            match session_desc.merge_from_json(&session_json) {
-                Ok(_) => info!(
-                    "{} {}",
-                    "Session extrapolated successfully.",
-                    "Old session.json is stored as session_old.json"
-                ),
-                Err(e) => error!(
-                    "{} {} {}",
-                    "Error while extrapolating session.",
-                    "Old session.json is stored as session_old.json.",
-                    e
-                ),
-            }
-            // not essential, but useful to avoid duplicated errors
-            save_session(&session_desc, session_path).ok();
+        let had_valid_pin = session_json
+            .get("pairing_pin")
+            .and_then(json::Value::as_str)
+            .is_some_and(is_valid_pairing_pin);
 
-            session_desc
-        })
+        let mut session_desc = json::from_value::<SessionConfig>(session_json.clone())
+            .unwrap_or_else(|_| {
+                fs::write(config_dir.join("session_old.json"), &session_string).ok();
+                let mut session_desc = SessionConfig::default();
+                match session_desc.merge_from_json(&session_json) {
+                    Ok(_) => info!(
+                        "{} {}",
+                        "Session extrapolated successfully.",
+                        "Old session.json is stored as session_old.json"
+                    ),
+                    Err(e) => error!(
+                        "{} {} {}",
+                        "Error while extrapolating session.",
+                        "Old session.json is stored as session_old.json.",
+                        e
+                    ),
+                }
+                // not essential, but useful to avoid duplicated errors
+                save_session(&session_desc, session_path).ok();
+
+                session_desc
+            });
+
+        if !is_valid_pairing_pin(&session_desc.pairing_pin) {
+            session_desc.pairing_pin = generate_pairing_pin();
+        }
+        if !had_valid_pin {
+            save_session(&session_desc, session_path).ok();
+        }
+
+        session_desc
     }
 
     // prefer settings()
@@ -175,7 +198,10 @@ impl ServerSessionManager {
         }
 
         // session_json has been updated
-        self.session_config = serde_json::from_value(session_json)?;
+        let mut updated_session: SessionConfig = serde_json::from_value(session_json)?;
+        updated_session.pairing_pin = normalize_pairing_pin(&updated_session.pairing_pin)
+            .map_err(alvr_common::anyhow::Error::msg)?;
+        self.session_config = updated_session;
         self.settings = self.session_config.to_settings();
 
         if let Some(session_path) = &self.session_path {
@@ -307,5 +333,56 @@ impl ServerSessionManager {
 impl Debug for ServerSessionManager {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "{:?}", self.session_path)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    fn unique_temp_session_path(label: &str) -> PathBuf {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        std::env::temp_dir()
+            .join(format!("alvr_pin_test_{label}_{nanos}"))
+            .join("session.json")
+    }
+
+    #[test]
+    fn persists_generated_pin_on_first_load_so_dashboard_and_server_match() {
+        let path = unique_temp_session_path("persist");
+        let first = ServerSessionManager::new(Some(path.clone()));
+        let second = ServerSessionManager::new(Some(path.clone()));
+
+        assert!(is_valid_pairing_pin(&first.session().pairing_pin));
+        assert_eq!(first.session().pairing_pin, second.session().pairing_pin);
+
+        let _ = fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn validates_pairing_pin_updates_via_set_session_values() {
+        let mut manager = ServerSessionManager::new(None);
+        let original = manager.session().pairing_pin.clone();
+
+        // Reject invalid PIN
+        let bad = manager.set_session_values(vec![PathValuePair {
+            path: alvr_packets::parse_path("pairing_pin").unwrap(),
+            value: json::Value::String("12ab".to_owned()),
+        }]);
+        assert!(bad.is_err());
+        assert_eq!(manager.session().pairing_pin, original);
+
+        // Accept valid 6-digit PIN
+        manager
+            .set_session_values(vec![PathValuePair {
+                path: alvr_packets::parse_path("pairing_pin").unwrap(),
+                value: json::Value::String(" 654321 ".to_owned()),
+            }])
+            .unwrap();
+        assert_eq!(manager.session().pairing_pin, "654321");
     }
 }

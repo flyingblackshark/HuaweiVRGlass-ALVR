@@ -43,8 +43,8 @@ use storage::Config;
 
 pub use logging_backend::init_logging;
 pub use storage::{
-    format_manual_server_addr, get_manual_server_address, parse_manual_server_addr,
-    set_manual_server_address,
+    format_manual_server_addr, get_manual_server_address, get_pairing_pin,
+    parse_manual_server_addr, parse_pairing_pin, set_manual_server_address, set_pairing_pin,
 };
 
 pub enum ClientCoreEvent {
@@ -102,14 +102,14 @@ impl ClientCoreContext {
     pub fn new(capabilities: ClientCapabilities, additional_permissions: Vec<&str>) -> Self {
         dbg_client_core!("Create");
 
-        // Preserve user configuration (including manual_server_ip) across version updates.
+        // Preserve user configuration (including manual_server_ip and pairing_pin) across version updates.
         let mut config = Config::load();
         let mut config_changed = false;
         if config.protocol_id != alvr_common::protocol_id() {
             config.protocol_id = alvr_common::protocol_id();
             config_changed = true;
         }
-        if storage::sync_manual_server_override_to_config(&mut config) {
+        if storage::sync_connection_overrides_to_config(&mut config) {
             config_changed = true;
         }
         if config_changed {

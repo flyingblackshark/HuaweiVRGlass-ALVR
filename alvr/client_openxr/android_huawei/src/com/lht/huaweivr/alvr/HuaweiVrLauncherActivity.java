@@ -13,6 +13,7 @@ import android.hardware.display.DisplayManager;
 import android.net.wifi.WifiManager;
 import android.os.Build;
 import android.os.Bundle;
+import android.text.InputFilter;
 import android.text.InputType;
 import android.view.Gravity;
 import android.view.View;
@@ -30,6 +31,7 @@ import java.util.Locale;
 /** Phone-side launcher. VR rendering remains in {@link HuaweiVrActivity}. */
 public final class HuaweiVrLauncherActivity extends Activity {
     private static final int STORAGE_PERMISSION_REQUEST = 8477;
+    private static final int PAIRING_PIN_LENGTH = 6;
     private static final int COLOR_BACKGROUND = Color.rgb(7, 20, 30);
     private static final int COLOR_CARD = Color.rgb(17, 42, 56);
     private static final int COLOR_INPUT_BG = Color.rgb(11, 29, 41);
@@ -40,7 +42,8 @@ public final class HuaweiVrLauncherActivity extends Activity {
     private static final int COLOR_SECONDARY = Color.rgb(174, 202, 211);
 
     private EditText serverIpInput;
-    private TextView serverIpStatusView;
+    private EditText pairingPinInput;
+    private TextView connectionStatusView;
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
@@ -99,7 +102,7 @@ public final class HuaweiVrLauncherActivity extends Activity {
         content.addView(title, titleParams);
 
         TextView subtitle = text(
-                "先让电脑端 ALVR Dashboard 和 SteamVR 保持运行，再连接 VR Glass。",
+                "先在电脑端打开 ALVR 和 SteamVR，输入电脑局域网 IP 和 6 位 PIN 码即可直连。",
                 16,
                 COLOR_SECONDARY);
         subtitle.setLineSpacing(0, 1.25f);
@@ -107,8 +110,8 @@ public final class HuaweiVrLauncherActivity extends Activity {
         subtitleParams.topMargin = dp(12);
         content.addView(subtitle, subtitleParams);
 
-        content.addView(createStatusCard(), cardParams(dp(24)));
-        content.addView(createServerIpCard(), cardParams(dp(16)));
+        content.addView(createConnectionCard(), cardParams(dp(24)));
+        content.addView(createStatusCard(), cardParams(dp(16)));
 
         Button enterButton = new Button(this);
         enterButton.setAllCaps(false);
@@ -119,7 +122,7 @@ public final class HuaweiVrLauncherActivity extends Activity {
         enterButton.setMinHeight(dp(54));
         enterButton.setBackground(roundedBackground(COLOR_PRIMARY, 16));
         enterButton.setOnClickListener(view -> {
-            if (commitServerIpInput(false)) {
+            if (commitConnectionInputs(true, false)) {
                 launchHuaweiPrompt();
             }
         });
@@ -134,7 +137,7 @@ public final class HuaweiVrLauncherActivity extends Activity {
         directButton.setTextColor(COLOR_SECONDARY);
         directButton.setBackgroundColor(Color.TRANSPARENT);
         directButton.setOnClickListener(view -> {
-            if (commitServerIpInput(false)) {
+            if (commitConnectionInputs(true, false)) {
                 launchVrActivity();
             }
         });
@@ -175,65 +178,93 @@ public final class HuaweiVrLauncherActivity extends Activity {
         card.addView(deviceStatus, statusParams);
 
         card.addView(step("1", "电脑与手机连接同一局域网"), stepParams());
-        card.addView(step("2", "在电脑端信任这台手机并启动 SteamVR"), stepParams());
-        card.addView(step("3", "连接 VR Glass，完成空间确认后进入应用"), stepParams());
+        card.addView(step("2", "打开电脑端 ALVR 与 SteamVR，查看「设备」页显示的 IP 和 6 位 PIN 码"), stepParams());
+        card.addView(step("3", "输入上方 IP 和 PIN 码后连接 VR Glass，验证通过即自动开始串流"), stepParams());
         return card;
     }
 
-    private View createServerIpCard() {
+    private View createConnectionCard() {
         LinearLayout card = new LinearLayout(this);
         card.setOrientation(LinearLayout.VERTICAL);
         card.setPadding(dp(20), dp(18), dp(20), dp(18));
         card.setBackground(roundedBackground(COLOR_CARD, 18));
 
-        TextView heading = text("指定电脑 IP 连接（可选）", 18, COLOR_TEXT);
+        TextView heading = text("连接电脑（IP + PIN 码）", 18, COLOR_TEXT);
         heading.setTypeface(Typeface.DEFAULT, Typeface.BOLD);
         card.addView(heading);
 
         String savedIp = loadSavedServerIp();
+        String savedPin = loadSavedPairingPin();
 
-        serverIpStatusView = text(formatServerIpStatus(savedIp), 14, COLOR_PRIMARY);
+        connectionStatusView = text(formatConnectionStatus(savedIp, savedPin), 14, COLOR_PRIMARY);
         LinearLayout.LayoutParams statusParams = matchWrapParams();
         statusParams.topMargin = dp(8);
-        card.addView(serverIpStatusView, statusParams);
+        card.addView(connectionStatusView, statusParams);
+
+        TextView ipLabel = text("电脑局域网 IP", 13, COLOR_SECONDARY);
+        LinearLayout.LayoutParams ipLabelParams = matchWrapParams();
+        ipLabelParams.topMargin = dp(14);
+        card.addView(ipLabel, ipLabelParams);
 
         serverIpInput = new EditText(this);
         serverIpInput.setSingleLine(true);
         serverIpInput.setInputType(
                 InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_URI);
-        serverIpInput.setImeOptions(EditorInfo.IME_ACTION_DONE);
-        serverIpInput.setHint("输入电脑 IP，如 192.168.1.100（留空自动搜索）");
+        serverIpInput.setImeOptions(EditorInfo.IME_ACTION_NEXT);
+        serverIpInput.setHint("输入电脑 IP，如 192.168.1.100");
         serverIpInput.setText(savedIp);
         serverIpInput.setTextSize(15);
         serverIpInput.setTextColor(COLOR_TEXT);
         serverIpInput.setHintTextColor(COLOR_SECONDARY);
         serverIpInput.setPadding(dp(14), dp(12), dp(14), dp(12));
         serverIpInput.setBackground(inputBackground());
-        serverIpInput.setOnEditorActionListener((v, actionId, event) -> {
+        LinearLayout.LayoutParams inputParams = matchWrapParams();
+        inputParams.topMargin = dp(6);
+        card.addView(serverIpInput, inputParams);
+
+        TextView pinLabel = text("配对 PIN 码（6 位数字）", 13, COLOR_SECONDARY);
+        LinearLayout.LayoutParams pinLabelParams = matchWrapParams();
+        pinLabelParams.topMargin = dp(12);
+        card.addView(pinLabel, pinLabelParams);
+
+        pairingPinInput = new EditText(this);
+        pairingPinInput.setSingleLine(true);
+        pairingPinInput.setInputType(InputType.TYPE_CLASS_NUMBER);
+        pairingPinInput.setFilters(new InputFilter[] { new InputFilter.LengthFilter(PAIRING_PIN_LENGTH) });
+        pairingPinInput.setImeOptions(EditorInfo.IME_ACTION_DONE);
+        pairingPinInput.setHint("输入电脑端显示的 6 位 PIN 码");
+        pairingPinInput.setText(savedPin);
+        pairingPinInput.setTextSize(17);
+        pairingPinInput.setTypeface(Typeface.MONOSPACE, Typeface.BOLD);
+        pairingPinInput.setTextColor(COLOR_TEXT);
+        pairingPinInput.setHintTextColor(COLOR_SECONDARY);
+        pairingPinInput.setPadding(dp(14), dp(12), dp(14), dp(12));
+        pairingPinInput.setBackground(inputBackground());
+        pairingPinInput.setOnEditorActionListener((v, actionId, event) -> {
             if (actionId == EditorInfo.IME_ACTION_DONE) {
-                commitServerIpInput(true);
+                commitConnectionInputs(false, true);
                 return true;
             }
             return false;
         });
-        LinearLayout.LayoutParams inputParams = matchWrapParams();
-        inputParams.topMargin = dp(12);
-        card.addView(serverIpInput, inputParams);
+        LinearLayout.LayoutParams pinInputParams = matchWrapParams();
+        pinInputParams.topMargin = dp(6);
+        card.addView(pairingPinInput, pinInputParams);
 
         LinearLayout actionsRow = new LinearLayout(this);
         actionsRow.setOrientation(LinearLayout.HORIZONTAL);
         LinearLayout.LayoutParams rowParams = matchWrapParams();
-        rowParams.topMargin = dp(12);
+        rowParams.topMargin = dp(14);
 
         Button saveButton = new Button(this);
         saveButton.setAllCaps(false);
-        saveButton.setText("保存 IP");
+        saveButton.setText("保存配置");
         saveButton.setTextSize(14);
         saveButton.setTextColor(Color.WHITE);
         saveButton.setTypeface(Typeface.DEFAULT, Typeface.BOLD);
         saveButton.setMinHeight(dp(42));
         saveButton.setBackground(roundedBackground(COLOR_PRIMARY, 12));
-        saveButton.setOnClickListener(view -> commitServerIpInput(true));
+        saveButton.setOnClickListener(view -> commitConnectionInputs(false, true));
         LinearLayout.LayoutParams saveParams = new LinearLayout.LayoutParams(
                 0,
                 LinearLayout.LayoutParams.WRAP_CONTENT,
@@ -243,16 +274,17 @@ public final class HuaweiVrLauncherActivity extends Activity {
 
         Button clearButton = new Button(this);
         clearButton.setAllCaps(false);
-        clearButton.setText("清除 / 自动发现");
+        clearButton.setText("清空");
         clearButton.setTextSize(14);
         clearButton.setTextColor(COLOR_TEXT);
         clearButton.setMinHeight(dp(42));
         clearButton.setBackground(roundedBackground(COLOR_SECONDARY_BTN, 12));
         clearButton.setOnClickListener(view -> {
             serverIpInput.setText("");
-            saveServerIp("");
-            serverIpStatusView.setText(formatServerIpStatus(""));
-            Toast.makeText(this, "已清除指定 IP，切换为自动发现模式。", Toast.LENGTH_SHORT).show();
+            pairingPinInput.setText("");
+            saveConnectionConfig("", "");
+            connectionStatusView.setText(formatConnectionStatus("", ""));
+            Toast.makeText(this, "已清空电脑 IP 和 PIN 码。", Toast.LENGTH_SHORT).show();
         });
         LinearLayout.LayoutParams clearParams = new LinearLayout.LayoutParams(
                 0,
@@ -263,7 +295,7 @@ public final class HuaweiVrLauncherActivity extends Activity {
         card.addView(actionsRow, rowParams);
 
         TextView tip = text(
-                "支持 IPv4 / IPv6（可带 :端口，默认 9943）。若自动搜索不到电脑或跨子网/热点连接，请填写电脑局域网 IP。",
+                "支持 IPv4 / IPv6（可带 :端口，默认 TCP 9943）。PIN 码验证通过后电脑会自动信任本设备，无需再手动点击信任。",
                 12,
                 COLOR_SECONDARY);
         tip.setLineSpacing(0, 1.2f);
@@ -280,23 +312,39 @@ public final class HuaweiVrLauncherActivity extends Activity {
         return saved == null ? "" : saved.trim();
     }
 
-    private void saveServerIp(String normalizedIp) {
+    private String loadSavedPairingPin() {
+        SharedPreferences prefs = getSharedPreferences(HuaweiVrActivity.PREFS_NAME, MODE_PRIVATE);
+        String saved = prefs.getString(HuaweiVrActivity.PREF_PAIRING_PIN, "");
+        return saved == null ? "" : saved.trim();
+    }
+
+    private void saveConnectionConfig(String normalizedIp, String normalizedPin) {
         getSharedPreferences(HuaweiVrActivity.PREFS_NAME, MODE_PRIVATE)
                 .edit()
                 .putString(HuaweiVrActivity.PREF_MANUAL_SERVER_IP, normalizedIp)
+                .putString(HuaweiVrActivity.PREF_PAIRING_PIN, normalizedPin)
                 .apply();
     }
 
-    private String formatServerIpStatus(String ip) {
-        if (ip == null || ip.isEmpty()) {
-            return "当前模式：自动发现局域网电脑（mDNS）";
+    private String formatConnectionStatus(String ip, String pin) {
+        if (ip == null || ip.isEmpty() || pin == null || pin.isEmpty()) {
+            return "未完成配置：请填写电脑 IP 与 6 位 PIN 码";
         }
-        return "当前模式：定向连接 " + ip;
+        return "已配置直连：" + ip + "  ·  PIN " + pin;
     }
 
-    private boolean commitServerIpInput(boolean showSuccessToast) {
-        String raw = serverIpInput == null ? "" : serverIpInput.getText().toString().trim();
-        if (!isValidServerAddress(raw)) {
+    private boolean commitConnectionInputs(boolean requireComplete, boolean showSuccessToast) {
+        String rawIp = serverIpInput == null ? "" : serverIpInput.getText().toString().trim();
+        String rawPin = pairingPinInput == null ? "" : pairingPinInput.getText().toString().trim();
+
+        if (requireComplete && rawIp.isEmpty()) {
+            Toast.makeText(this, "请先输入电脑局域网 IP。", Toast.LENGTH_LONG).show();
+            if (serverIpInput != null) {
+                serverIpInput.requestFocus();
+            }
+            return false;
+        }
+        if (!rawIp.isEmpty() && !isValidServerAddress(rawIp)) {
             Toast.makeText(
                     this,
                     "IP 地址格式无效，请输入如 192.168.1.100 或 192.168.1.100:9943",
@@ -307,15 +355,43 @@ public final class HuaweiVrLauncherActivity extends Activity {
             return false;
         }
 
-        saveServerIp(raw);
-        if (serverIpStatusView != null) {
-            serverIpStatusView.setText(formatServerIpStatus(raw));
+        if (requireComplete && rawPin.isEmpty()) {
+            Toast.makeText(this, "请输入电脑端 ALVR 显示的 6 位数字 PIN 码。", Toast.LENGTH_LONG).show();
+            if (pairingPinInput != null) {
+                pairingPinInput.requestFocus();
+            }
+            return false;
+        }
+        if (!rawPin.isEmpty() && !isValidPairingPin(rawPin)) {
+            Toast.makeText(this, "PIN 码必须为 6 位数字。", Toast.LENGTH_LONG).show();
+            if (pairingPinInput != null) {
+                pairingPinInput.requestFocus();
+            }
+            return false;
+        }
+
+        saveConnectionConfig(rawIp, rawPin);
+        if (connectionStatusView != null) {
+            connectionStatusView.setText(formatConnectionStatus(rawIp, rawPin));
         }
         if (showSuccessToast) {
-            String msg = raw.isEmpty()
-                    ? "已切换为自动发现模式。"
-                    : "已保存电脑 IP：" + raw;
+            String msg = (!rawIp.isEmpty() && !rawPin.isEmpty())
+                    ? "已保存：" + rawIp + "（PIN " + rawPin + "）"
+                    : "已保存配置（启动前需同时填写 IP 和 6 位 PIN 码）。";
             Toast.makeText(this, msg, Toast.LENGTH_SHORT).show();
+        }
+        return true;
+    }
+
+    private static boolean isValidPairingPin(String raw) {
+        if (raw == null || raw.length() != PAIRING_PIN_LENGTH) {
+            return false;
+        }
+        for (int i = 0; i < raw.length(); i++) {
+            char c = raw.charAt(i);
+            if (c < '0' || c > '9') {
+                return false;
+            }
         }
         return true;
     }
@@ -502,6 +578,7 @@ public final class HuaweiVrLauncherActivity extends Activity {
     private void launchVrActivity() {
         Intent intent = new Intent(this, HuaweiVrActivity.class);
         intent.putExtra(HuaweiVrActivity.EXTRA_MANUAL_SERVER_IP, loadSavedServerIp());
+        intent.putExtra(HuaweiVrActivity.EXTRA_PAIRING_PIN, loadSavedPairingPin());
         startActivity(intent);
     }
 

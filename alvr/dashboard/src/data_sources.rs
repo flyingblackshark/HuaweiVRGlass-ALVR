@@ -416,6 +416,17 @@ impl DataSources {
                         continue;
                     };
 
+                    // Sync live server session (including pairing PIN and client list) immediately after WS attaches.
+                    let sync_rq: ureq::Agent = ureq::Agent::config_builder()
+                        .timeout_global(Some(LOCAL_REQUEST_TIMEOUT))
+                        .build()
+                        .into();
+                    sync_rq
+                        .get(format!("http://127.0.0.1:{port}/api/session"))
+                        .header("X-ALVR", "true")
+                        .call()
+                        .ok();
+
                     ws.get_mut().set_nonblocking(true).ok();
 
                     while running.value() {

@@ -192,6 +192,126 @@ pub fn local_ip() -> std::net::IpAddr {
     local_ip_address::local_ip().unwrap_or(IpAddr::V4(Ipv4Addr::UNSPECIFIED))
 }
 
+#[cfg(not(any(target_os = "android", target_arch = "wasm32")))]
+pub fn local_lan_ipv4s() -> Vec<std::net::Ipv4Addr> {
+    use std::net::IpAddr;
+
+    let primary = match local_ip_address::local_ip() {
+        Ok(IpAddr::V4(ip)) => Some(ip),
+        _ => None,
+    };
+
+    let interfaces = local_ip_address::list_afinet_netifas()
+        .unwrap_or_default()
+        .into_iter()
+        .filter_map(|(name, ip)| match ip {
+            IpAddr::V4(v4) => Some((name, v4)),
+            IpAddr::V6(_) => None,
+        })
+        .collect::<Vec<_>>();
+
+    rank_lan_ipv4s(primary, &interfaces)
+}
+
+#[cfg(not(any(target_os = "android", target_arch = "wasm32")))]
+fn is_likely_virtual_interface(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    [
+        "vethernet",
+        "wsl",
+        "hyper-v",
+        "virtualbox",
+        "vbox",
+        "vmware",
+        "vmnet",
+        "docker",
+        "br-",
+        "veth",
+        "tailscale",
+        "zerotier",
+        "utun",
+        "tun",
+        "tap",
+        "wg",
+        "loopback",
+    ]
+    .iter()
+    .any(|pattern| lower.contains(pattern))
+}
+
+#[cfg(not(any(target_os = "android", target_arch = "wasm32")))]
+fn is_usable_lan_ipv4(ip: std::net::Ipv4Addr) -> bool {
+    !ip.is_unspecified() && !ip.is_loopback() && !ip.is_link_local() && !ip.is_multicast()
+}
+
+#[cfg(not(any(target_os = "android", target_arch = "wasm32")))]
+fn rank_lan_ipv4s(
+    primary: Option<std::net::Ipv4Addr>,
+    interfaces: &[(String, std::net::Ipv4Addr)],
+) -> Vec<std::net::Ipv4Addr> {
+    let mut ranked: Vec<(u8, std::net::Ipv4Addr)> = Vec::new();
+
+    if let Some(ip) = primary.filter(|ip| is_usable_lan_ipv4(*ip)) {
+        ranked.push((0, ip));
+    }
+
+    for (name, ip) in interfaces {
+        if !is_usable_lan_ipv4(*ip) {
+            continue;
+        }
+        let virtual_if = is_likely_virtual_interface(name);
+        let priority = match (ip.is_private(), virtual_if) {
+            (true, false) => 1,
+            (true, true) => 2,
+            (false, false) => 3,
+            (false, true) => 4,
+        };
+        ranked.push((priority, *ip));
+    }
+
+    ranked.sort_by_key(|(priority, ip)| (*priority, ip.octets()));
+
+    let mut result = Vec::new();
+    for (_, ip) in ranked {
+        if !result.contains(&ip) {
+            result.push(ip);
+        }
+    }
+    result
+}
+
+#[cfg(all(test, not(any(target_os = "android", target_arch = "wasm32"))))]
+mod lan_ip_tests {
+    use super::*;
+    use std::net::Ipv4Addr;
+
+    #[test]
+    fn ranks_primary_and_private_physical_lan_ips_first() {
+        let primary = Some(Ipv4Addr::new(192, 168, 10, 88));
+        let interfaces = vec![
+            ("Loopback".to_owned(), Ipv4Addr::LOCALHOST),
+            ("APIPA".to_owned(), Ipv4Addr::new(169, 254, 12, 34)),
+            (
+                "vEthernet (WSL)".to_owned(),
+                Ipv4Addr::new(172, 24, 16, 1),
+            ),
+            ("Wi-Fi".to_owned(), Ipv4Addr::new(192, 168, 10, 88)),
+            ("Ethernet".to_owned(), Ipv4Addr::new(10, 0, 0, 12)),
+            ("Tailscale".to_owned(), Ipv4Addr::new(100, 64, 0, 5)),
+        ];
+
+        assert_eq!(
+            rank_lan_ipv4s(primary, &interfaces),
+            vec![
+                Ipv4Addr::new(192, 168, 10, 88),
+                Ipv4Addr::new(10, 0, 0, 12),
+                Ipv4Addr::new(172, 24, 16, 1),
+                Ipv4Addr::new(100, 64, 0, 5),
+            ]
+        );
+    }
+}
+
 #[derive(SettingsSchema, Serialize, Deserialize, Clone)]
 pub enum ClientFlavor {
     Store,

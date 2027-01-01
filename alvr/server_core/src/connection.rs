@@ -21,9 +21,9 @@ use alvr_common::{
 use alvr_events::{AdbEvent, ButtonEvent, EventType};
 use alvr_packets::{
     AUDIO, CONTROL, ClientConnectionResult, ClientConnectionsAction, ClientControlPacket,
-    ClientNegotiatedStreamingConfig, ClientStatistics, HAPTICS, NegotiatedStreamingConfigExt,
-    RealTimeConfig, STATISTICS, ServerControlPacket, StreamConfigPacket, TRACKING,
-    ThermalStatePayload, VIDEO, VideoPacketHeader,
+    ClientNegotiatedStreamingConfig, ClientStatistics, DirectConnectRequest, DirectConnectResponse,
+    HAPTICS, NegotiatedStreamingConfigExt, RealTimeConfig, STATISTICS, ServerControlPacket,
+    StreamConfigPacket, TRACKING, ThermalStatePayload, VIDEO, VideoPacketHeader,
 };
 use alvr_session::{
     BodyTrackingSinkConfig, CodecType, ControllersEmulationMode, FrameSize, H264Profile, Settings,
@@ -286,28 +286,30 @@ pub fn compute_restart_settings_hash(
     h.finish()
 }
 
-// Alternate connection trials with manual IPs and clients discovered on the local network
+// Accept direct IP + PIN client connections on SERVER_PORT and optionally handle wired / manual / mDNS clients
 pub fn discovery_loop(ctx: Arc<ConnectionContext>, lifecycle_state: Arc<RwLock<LifecycleState>>) {
     dbg_connection!("discovery_loop: Begin");
 
-    let welcome_socket = match WelcomeSocket::new() {
-        Ok(socket) => socket,
-        Err(e) => {
-            error!("Failed to create discovery socket: {e:?}");
-            return;
-        }
-    };
+    let welcome_socket = WelcomeSocket::new()
+        .inspect_err(|e| warn!("Failed to create optional mDNS discovery socket: {e:?}"))
+        .ok();
 
     let direct_client_listener = alvr_sockets::get_client_listener(DIRECT_ACCEPT_POLL_TIMEOUT)
         .inspect_err(|e| {
-            warn!(
+            error!(
                 "Failed to bind direct client listener on TCP port {}: {e}",
                 alvr_sockets::SERVER_PORT
             );
         })
         .ok();
 
+    if welcome_socket.is_none() && direct_client_listener.is_none() {
+        error!("Neither direct IP+PIN listener nor mDNS discovery socket could be created");
+        return;
+    }
+
     let mut wired_connection = None;
+    let mut last_outbound_attempt = Instant::now() - RETRY_CONNECT_MIN_INTERVAL;
 
     while *lifecycle_state.read() != LifecycleState::ShuttingDown {
         if let Some(listener) = &direct_client_listener
@@ -324,6 +326,14 @@ pub fn discovery_loop(ctx: Arc<ConnectionContext>, lifecycle_state: Arc<RwLock<L
             );
             continue;
         }
+
+        if last_outbound_attempt.elapsed() < RETRY_CONNECT_MIN_INTERVAL {
+            if direct_client_listener.is_none() {
+                thread::sleep(DIRECT_ACCEPT_POLL_TIMEOUT);
+            }
+            continue;
+        }
+        last_outbound_attempt = Instant::now();
 
         dbg_connection!("discovery_loop: Try connect to wired device");
 
@@ -445,21 +455,20 @@ pub fn discovery_loop(ctx: Arc<ConnectionContext>, lifecycle_state: Arc<RwLock<L
             .connection
             .client_discovery
             .clone();
-        if let Switch::Enabled(config) = discovery_config {
+        if let Switch::Enabled(config) = discovery_config
+            && let Some(welcome_socket) = &welcome_socket
+        {
             dbg_connection!("discovery_loop: Discovering clients");
 
             let clients = match welcome_socket.recv_all() {
                 Ok(clients) => clients,
                 Err(e) => {
                     warn!("mDNS listening error: {e:?}");
-
-                    thread::sleep(RETRY_CONNECT_MIN_INTERVAL);
                     continue;
                 }
             };
 
             if clients.is_empty() {
-                thread::sleep(RETRY_CONNECT_MIN_INTERVAL);
                 continue;
             }
 
@@ -503,10 +512,8 @@ pub fn discovery_loop(ctx: Arc<ConnectionContext>, lifecycle_state: Arc<RwLock<L
                 {
                     error!("Could not initiate connection for {client_hostname}: {e}");
                 }
-
-                thread::sleep(RETRY_CONNECT_MIN_INTERVAL);
             }
-        } else {
+        } else if direct_client_listener.is_none() {
             thread::sleep(RETRY_CONNECT_MIN_INTERVAL);
         }
     }
@@ -521,67 +528,121 @@ pub fn discovery_loop(ctx: Arc<ConnectionContext>, lifecycle_state: Arc<RwLock<L
     alvr_common::dbg_connection!("discovery_loop: End");
 }
 
+fn authorize_direct_connect(
+    session_manager: &mut alvr_server_io::ServerSessionManager,
+    request: &DirectConnectRequest,
+    client_ip: IpAddr,
+) -> Result<String, DirectConnectResponse> {
+    let client_hostname = request.hostname.trim();
+    if client_hostname.is_empty() {
+        return Err(DirectConnectResponse::InvalidRequest(
+            "Empty client hostname".to_owned(),
+        ));
+    }
+
+    let expected_pin = session_manager.session().pairing_pin.clone();
+    if !alvr_session::verify_pairing_pin(&expected_pin, &request.pin) {
+        return Err(DirectConnectResponse::InvalidPin);
+    }
+
+    let client_hostname = client_hostname.to_owned();
+    if session_manager
+        .client_list()
+        .get(&client_hostname)
+        .is_some_and(|c| c.connection_state != ConnectionState::Disconnected)
+    {
+        return Err(DirectConnectResponse::AlreadyConnected);
+    }
+
+    session_manager.update_client_connections(
+        client_hostname.clone(),
+        ClientConnectionsAction::AddIfMissing {
+            trusted: true,
+            manual_ips: vec![],
+        },
+    );
+    session_manager
+        .update_client_connections(client_hostname.clone(), ClientConnectionsAction::Trust);
+    session_manager.update_client_connections(
+        client_hostname.clone(),
+        ClientConnectionsAction::UpdateCurrentIp(Some(client_ip)),
+    );
+    session_manager.update_client_connections(
+        client_hostname.clone(),
+        ClientConnectionsAction::SetConnectionState(ConnectionState::Connecting),
+    );
+
+    Ok(client_hostname)
+}
+
 fn handle_direct_client_connection(
     ctx: Arc<ConnectionContext>,
     lifecycle_state: Arc<RwLock<LifecycleState>>,
     mut handshake_connection: HandshakeConnection,
     client_ip: IpAddr,
 ) {
-    let client_hostname = match handshake_connection.recv::<String>(HANDSHAKE_ACTION_TIMEOUT) {
-        Ok(hostname) if !hostname.trim().is_empty() => hostname,
-        Ok(_) => {
-            warn!("Ignoring direct client connection from {client_ip} with empty hostname");
-            return;
-        }
+    let request = match handshake_connection.recv::<DirectConnectRequest>(HANDSHAKE_ACTION_TIMEOUT)
+    {
+        Ok(req) => req,
         Err(e) => {
-            debug!("Direct client handshake from {client_ip} failed reading hostname: {e}");
+            debug!("Direct client handshake from {client_ip} failed reading request: {e}");
             return;
         }
     };
 
-    let can_connect = {
+    let auth_result = {
         let mut session_manager = SESSION_MANAGER.write();
-        let auto_trust = session_manager
-            .settings()
-            .connection
-            .client_discovery
-            .as_option()
-            .is_some_and(|c| c.auto_trust_clients);
-
-        session_manager.update_client_connections(
-            client_hostname.clone(),
-            ClientConnectionsAction::AddIfMissing {
-                trusted: false,
-                manual_ips: vec![client_ip],
-            },
-        );
-
-        if auto_trust {
-            session_manager
-                .update_client_connections(client_hostname.clone(), ClientConnectionsAction::Trust);
-        }
-
-        session_manager
-            .client_list()
-            .get(&client_hostname)
-            .is_some_and(|c| c.trusted && c.connection_state == ConnectionState::Disconnected)
+        authorize_direct_connect(&mut session_manager, &request, client_ip)
     };
 
-    if let Err(e) = handshake_connection.send(&can_connect) {
-        debug!("Failed sending trust state to direct client {client_hostname}: {e}");
+    let client_hostname = match auth_result {
+        Ok(hostname) => hostname,
+        Err(response) => {
+            match &response {
+                DirectConnectResponse::InvalidPin => {
+                    warn!(
+                        "Rejected direct connection from {} ({client_ip}): invalid PIN",
+                        request.hostname.trim()
+                    );
+                }
+                DirectConnectResponse::AlreadyConnected => {
+                    info!(
+                        "Direct client {} ({client_ip}) is already active",
+                        request.hostname.trim()
+                    );
+                }
+                DirectConnectResponse::InvalidRequest(reason) => {
+                    warn!("Rejected direct connection from {client_ip}: {reason}");
+                }
+                DirectConnectResponse::Accepted => unreachable!(),
+            }
+            if let Err(e) = handshake_connection.send(&response) {
+                debug!("Failed sending direct-connect rejection to {client_ip}: {e}");
+            }
+            return;
+        }
+    };
+
+    if let Err(e) = handshake_connection.send(&DirectConnectResponse::Accepted) {
+        debug!("Failed sending direct-connect acceptance to {client_hostname}: {e}");
+        SESSION_MANAGER.write().update_client_connections(
+            client_hostname,
+            ClientConnectionsAction::SetConnectionState(ConnectionState::Disconnected),
+        );
         return;
     }
 
-    if !can_connect {
-        info!("Direct client {client_hostname} ({client_ip}) awaiting trust or already active");
-        return;
-    }
+    info!("Accepted direct IP+PIN connection from {client_hostname} ({client_ip})");
 
     let connection_result =
         match handshake_connection.recv::<ClientConnectionResult>(HANDSHAKE_ACTION_TIMEOUT) {
             Ok(res) => res,
             Err(e) => {
                 error!("Direct client handshake error for {client_hostname}: {e}");
+                SESSION_MANAGER.write().update_client_connections(
+                    client_hostname,
+                    ClientConnectionsAction::SetConnectionState(ConnectionState::Disconnected),
+                );
                 return;
             }
         };
@@ -1697,4 +1758,154 @@ fn connection_pipeline(
     dbg_connection!("connection_pipeline: End");
 
     Ok(())
+}
+
+#[cfg(test)]
+mod direct_pin_tests {
+    use super::*;
+    use alvr_server_io::ServerSessionManager;
+    use std::net::{SocketAddr, TcpListener};
+
+    #[test]
+    fn authorize_direct_connect_validates_pin_and_auto_trusts() {
+        let mut manager = ServerSessionManager::new(None);
+        let pin = manager.session().pairing_pin.clone();
+        let client_ip = IpAddr::V4(Ipv4Addr::new(192, 168, 10, 226));
+
+        // Wrong PIN is rejected without registering the client.
+        let wrong_pin = if pin == "000000" { "111111" } else { "000000" };
+        assert_eq!(
+            authorize_direct_connect(
+                &mut manager,
+                &DirectConnectRequest {
+                    hostname: "1234.client.local.".to_owned(),
+                    pin: wrong_pin.to_owned(),
+                },
+                client_ip,
+            ),
+            Err(DirectConnectResponse::InvalidPin)
+        );
+        assert!(manager.client_list().is_empty());
+
+        // Empty hostname is rejected.
+        assert!(matches!(
+            authorize_direct_connect(
+                &mut manager,
+                &DirectConnectRequest {
+                    hostname: "   ".to_owned(),
+                    pin: pin.clone(),
+                },
+                client_ip,
+            ),
+            Err(DirectConnectResponse::InvalidRequest(_))
+        ));
+
+        // Valid PIN auto-trusts and marks Connecting.
+        assert_eq!(
+            authorize_direct_connect(
+                &mut manager,
+                &DirectConnectRequest {
+                    hostname: "1234.client.local.".to_owned(),
+                    pin: pin.clone(),
+                },
+                client_ip,
+            ),
+            Ok("1234.client.local.".to_owned())
+        );
+        let entry = manager.client_list().get("1234.client.local.").unwrap();
+        assert!(entry.trusted);
+        assert_eq!(entry.current_ip, Some(client_ip));
+        assert_eq!(entry.connection_state, ConnectionState::Connecting);
+        assert!(entry.manual_ips.is_empty());
+
+        // Second attempt while active returns AlreadyConnected.
+        assert_eq!(
+            authorize_direct_connect(
+                &mut manager,
+                &DirectConnectRequest {
+                    hostname: "1234.client.local.".to_owned(),
+                    pin,
+                },
+                client_ip,
+            ),
+            Err(DirectConnectResponse::AlreadyConnected)
+        );
+    }
+
+    fn unwrap_con<T>(res: ConResult<T>) -> T {
+        match res {
+            Ok(value) => value,
+            Err(ConnectionError::TryAgain(err)) => panic!("unexpected TryAgain: {err}"),
+            Err(ConnectionError::Other(err)) => panic!("unexpected ConnectionError: {err}"),
+        }
+    }
+
+    #[test]
+    fn direct_handshake_roundtrip_over_loopback_tcp() {
+        let listener = TcpListener::bind(SocketAddr::from((Ipv4Addr::LOCALHOST, 0))).unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let server_thread = thread::spawn(move || {
+            let mut manager = ServerSessionManager::new(None);
+            manager.session_mut().pairing_pin = "482913".to_owned();
+
+            // 1st connection: wrong PIN
+            let (mut server_conn, peer_ip) = unwrap_con(HandshakeConnection::connect_to(
+                Duration::from_secs(2),
+                alvr_sockets::PeerType::DirectClient(&listener),
+            ));
+            let req = unwrap_con(server_conn.recv::<DirectConnectRequest>(Duration::from_secs(2)));
+            let resp = match authorize_direct_connect(&mut manager, &req, peer_ip) {
+                Ok(_) => DirectConnectResponse::Accepted,
+                Err(err) => err,
+            };
+            server_conn.send(&resp).unwrap();
+
+            // 2nd connection: correct PIN
+            let (mut server_conn, peer_ip) = unwrap_con(HandshakeConnection::connect_to(
+                Duration::from_secs(2),
+                alvr_sockets::PeerType::DirectClient(&listener),
+            ));
+            let req = unwrap_con(server_conn.recv::<DirectConnectRequest>(Duration::from_secs(2)));
+            let resp = match authorize_direct_connect(&mut manager, &req, peer_ip) {
+                Ok(_) => DirectConnectResponse::Accepted,
+                Err(err) => err,
+            };
+            server_conn.send(&resp).unwrap();
+        });
+
+        let (mut client_bad, _) = unwrap_con(HandshakeConnection::connect_direct(
+            Duration::from_secs(2),
+            Duration::from_secs(2),
+            addr,
+        ));
+        client_bad
+            .send(&DirectConnectRequest {
+                hostname: "9999.client.local.".to_owned(),
+                pin: "000000".to_owned(),
+            })
+            .unwrap();
+        assert_eq!(
+            unwrap_con(client_bad.recv::<DirectConnectResponse>(Duration::from_secs(2))),
+            DirectConnectResponse::InvalidPin
+        );
+
+        let (mut client_ok, _) = unwrap_con(HandshakeConnection::connect_direct(
+            Duration::from_secs(2),
+            Duration::from_secs(2),
+            addr,
+        ));
+        client_ok
+            .send(&DirectConnectRequest {
+                hostname: "9999.client.local.".to_owned(),
+                pin: "482913".to_owned(),
+            })
+            .unwrap();
+        assert_eq!(
+            unwrap_con(client_ok.recv::<DirectConnectResponse>(Duration::from_secs(2))),
+            DirectConnectResponse::Accepted
+        );
+
+        server_thread.join().unwrap();
+    }
 }

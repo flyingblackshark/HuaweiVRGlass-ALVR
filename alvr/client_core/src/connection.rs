@@ -3,7 +3,6 @@
 use crate::{
     ClientCapabilities, ClientCoreEvent, VideoFrameMetadata,
     logging_backend::{LOG_CHANNEL_SENDER, LogMirrorData},
-    sockets::AnnouncerSocket,
     statistics::StatisticsManager,
     storage::Config,
     thermal::ThermalMonitor,
@@ -16,13 +15,13 @@ use alvr_common::{
 };
 use alvr_packets::{
     AUDIO, CONTROL, ClientConnectionResult, ClientControlPacket, ClientStatistics,
-    ConnectionAcceptedInfo, HAPTICS, Haptics, STATISTICS, ServerControlPacket, StreamConfigPacket,
-    TRACKING, TrackingData, VIDEO, VideoPacketHeader, VideoStreamingCapabilities,
-    VideoStreamingCapabilitiesExt,
+    ConnectionAcceptedInfo, DirectConnectRequest, DirectConnectResponse, HAPTICS, Haptics,
+    STATISTICS, ServerControlPacket, StreamConfigPacket, TRACKING, TrackingData, VIDEO,
+    VideoPacketHeader, VideoStreamingCapabilities, VideoStreamingCapabilitiesExt,
 };
 use alvr_session::{SocketTransport, settings_schema::Switch};
 use alvr_sockets::{
-    HandshakeConnection, KEEPALIVE_INTERVAL, KEEPALIVE_TIMEOUT, PeerType, ServerConnectionResult,
+    HandshakeConnection, KEEPALIVE_INTERVAL, KEEPALIVE_TIMEOUT, ServerConnectionResult,
     SocketConnection, SocketConnectionConfig, StreamSender,
 };
 use std::{
@@ -42,11 +41,24 @@ use crate::audio;
 use alvr_audio as audio;
 
 const INITIAL_MESSAGE: &str = concat!(
-    "Searching for streamer...\n",
-    "Open ALVR on your PC then click \"Trust\"\n",
-    "next to the device entry",
+    "Preparing direct IP + PIN connection...\n",
+    "Ensure ALVR & SteamVR are running on your PC.",
 );
-const SUCCESS_CONNECT_MESSAGE: &str = "Successful connection!\nPlease wait...";
+const MISSING_CONFIG_MESSAGE: &str = concat!(
+    "Server IP or 6-digit PIN is not configured.\n",
+    "Return to the phone launcher and enter the PC IP\n",
+    "and 6-digit PIN shown in ALVR Dashboard.",
+);
+const INVALID_PIN_MESSAGE: &str = concat!(
+    "Wrong PIN code!\n",
+    "Check the 6-digit PIN in PC ALVR Dashboard\n",
+    "and update it on your phone.",
+);
+const ALREADY_CONNECTED_MESSAGE: &str = concat!(
+    "Server reports this device is already connected.\n",
+    "Waiting for previous session to close...",
+);
+const SUCCESS_CONNECT_MESSAGE: &str = "PIN verified!\nStarting stream, please wait...";
 const STREAM_STARTING_MESSAGE: &str = "The stream will begin soon\nPlease wait...";
 const SERVER_RESTART_MESSAGE: &str = "The streamer is restarting\nPlease wait...";
 const SERVER_DISCONNECTED_MESSAGE: &str = "The streamer has disconnected.";
@@ -54,13 +66,14 @@ const CONNECTION_TIMEOUT_MESSAGE: &str = "Connection timeout.";
 const VIDEO_PARSE_ERROR_MESSAGE: &str =
     "Failed to parse video packet.\nPlease check streamer and client version compatibility.";
 
-const SOCKET_INIT_RETRY_INTERVAL: Duration = Duration::from_millis(500);
-const DIRECT_CONNECT_TIMEOUT: Duration = Duration::from_millis(250);
+const DIRECT_CONNECT_TIMEOUT: Duration = Duration::from_secs(1);
 const DIRECT_CONNECT_RETRY_INTERVAL: Duration = Duration::from_secs(1);
+const PIN_REJECT_RETRY_INTERVAL: Duration = Duration::from_secs(3);
 const CONNECTION_RETRY_INTERVAL: Duration = Duration::from_secs(1);
 const HANDSHAKE_ACTION_TIMEOUT: Duration = Duration::from_secs(2);
 const STREAMING_RECV_TIMEOUT: Duration = Duration::from_millis(500);
 const IDR_REQUEST_COOLDOWN: Duration = Duration::from_millis(250);
+const SLEEP_POLL_STEP: Duration = Duration::from_millis(100);
 
 const MAX_UNREAD_PACKETS: usize = 10; // Applies per stream
 const VIDEO_FRAME_METADATA_HISTORY_SIZE: usize = 128;
@@ -134,14 +147,18 @@ pub struct ConnectionContext {
 
 fn set_hud_message(event_queue: &Mutex<VecDeque<ClientCoreEvent>>, message: &str) {
     let manual_target = crate::get_manual_server_address();
+    let pairing_pin = crate::get_pairing_pin();
     let local_ip = manual_target
         .map(crate::sockets::resolve_local_ip_for)
         .unwrap_or_else(alvr_system_info::local_ip);
     let target_line = manual_target
         .map(|addr| format!("\nTarget PC: {}", crate::format_manual_server_addr(addr)))
-        .unwrap_or_default();
+        .unwrap_or_else(|| "\nTarget PC: Not set".to_owned());
+    let pin_line = pairing_pin
+        .map(|pin| format!("\nPIN: {pin}"))
+        .unwrap_or_else(|| "\nPIN: Not set".to_owned());
     let message = format!(
-        "ALVR v{}\nhostname: {}\nIP: {}{target_line}\n\n{message}",
+        "ALVR v{}\nhostname: {}\nIP: {}{target_line}{pin_line}\n\n{message}",
         *ALVR_VERSION,
         Config::load().hostname,
         local_ip,
@@ -150,6 +167,18 @@ fn set_hud_message(event_queue: &Mutex<VecDeque<ClientCoreEvent>>, message: &str
     event_queue
         .lock()
         .push_back(ClientCoreEvent::UpdateHudMessage(message));
+}
+
+fn sleep_while_resumed(lifecycle_state: &RwLock<LifecycleState>, duration: Duration) -> bool {
+    let start = Instant::now();
+    while start.elapsed() < duration {
+        if *lifecycle_state.read() != LifecycleState::Resumed {
+            return false;
+        }
+        let remaining = duration.saturating_sub(start.elapsed());
+        thread::sleep(remaining.min(SLEEP_POLL_STEP));
+    }
+    *lifecycle_state.read() == LifecycleState::Resumed
 }
 
 fn is_streaming(ctx: &ConnectionContext) -> bool {
@@ -201,90 +230,106 @@ fn connection_pipeline(
 
     let (mut handshake_connection, server_ip) = {
         let config = Config::load();
-        let announcer_socket = AnnouncerSocket::new(&config.hostname)
-            .inspect_err(|e| warn!("Failed to initialize mDNS announcer: {e}"))
-            .ok();
-        let listener_socket =
-            alvr_sockets::get_server_listener(HANDSHAKE_ACTION_TIMEOUT).to_con()?;
 
-        if let Some(target_addr) = crate::get_manual_server_address() {
+        loop {
+            if *lifecycle_state.read() != LifecycleState::Resumed {
+                return Ok(());
+            }
+
+            let Some(target_addr) = crate::get_manual_server_address() else {
+                set_hud_message(&event_queue, MISSING_CONFIG_MESSAGE);
+                if !sleep_while_resumed(&lifecycle_state, DIRECT_CONNECT_RETRY_INTERVAL) {
+                    return Ok(());
+                }
+                continue;
+            };
+
+            let Some(pin) = crate::get_pairing_pin() else {
+                set_hud_message(&event_queue, MISSING_CONFIG_MESSAGE);
+                if !sleep_while_resumed(&lifecycle_state, DIRECT_CONNECT_RETRY_INTERVAL) {
+                    return Ok(());
+                }
+                continue;
+            };
+
             let target_display = crate::format_manual_server_addr(target_addr);
             set_hud_message(
                 &event_queue,
                 &format!(
                     "Connecting to {target_display}...\n\
-                    Open ALVR on your PC then click \"Trust\"\n\
-                    next to the device entry"
+                    Ensure ALVR & SteamVR are running on PC\n\
+                    and TCP port {} is allowed.",
+                    target_addr.port(),
                 ),
             );
-        }
 
-        let mut last_direct_attempt = Instant::now() - DIRECT_CONNECT_RETRY_INTERVAL;
+            match HandshakeConnection::connect_direct(
+                DIRECT_CONNECT_TIMEOUT,
+                HANDSHAKE_ACTION_TIMEOUT,
+                target_addr,
+            ) {
+                Ok((mut direct_conn, server_ip)) => {
+                    let request = DirectConnectRequest {
+                        hostname: config.hostname.clone(),
+                        pin,
+                    };
+                    if let Err(e) = direct_conn.send(&request) {
+                        debug!("Failed sending direct IP+PIN request to {target_addr}: {e}");
+                        if !sleep_while_resumed(&lifecycle_state, DIRECT_CONNECT_RETRY_INTERVAL) {
+                            return Ok(());
+                        }
+                        continue;
+                    }
 
-        loop {
-            if *lifecycle_state.write() != LifecycleState::Resumed {
-                return Ok(());
-            }
-
-            if let Some(target_addr) = crate::get_manual_server_address() {
-                if let Err(e) =
-                    crate::sockets::announce_unicast_mdns(target_addr.ip(), &config.hostname)
-                {
-                    debug!("Unicast mDNS announce to {target_addr} failed: {e}");
-                }
-                if let Some(announcer) = &announcer_socket {
-                    announcer.announce().ok();
-                }
-
-                if last_direct_attempt.elapsed() >= DIRECT_CONNECT_RETRY_INTERVAL {
-                    last_direct_attempt = Instant::now();
-                    if let Ok((mut direct_conn, server_ip)) = HandshakeConnection::connect_direct(
-                        DIRECT_CONNECT_TIMEOUT,
-                        HANDSHAKE_ACTION_TIMEOUT,
-                        target_addr,
-                    ) && direct_conn.send(&config.hostname).is_ok()
-                    {
-                        match direct_conn.recv::<bool>(HANDSHAKE_ACTION_TIMEOUT) {
-                            Ok(true) => {
-                                set_hud_message(&event_queue, SUCCESS_CONNECT_MESSAGE);
-                                break (direct_conn, server_ip);
+                    match direct_conn.recv::<DirectConnectResponse>(HANDSHAKE_ACTION_TIMEOUT) {
+                        Ok(DirectConnectResponse::Accepted) => {
+                            info!("Direct IP+PIN handshake accepted by {target_addr}");
+                            set_hud_message(&event_queue, SUCCESS_CONNECT_MESSAGE);
+                            break (direct_conn, server_ip);
+                        }
+                        Ok(DirectConnectResponse::InvalidPin) => {
+                            warn!("Direct IP+PIN handshake rejected by {target_addr}: invalid PIN");
+                            set_hud_message(&event_queue, INVALID_PIN_MESSAGE);
+                            if !sleep_while_resumed(&lifecycle_state, PIN_REJECT_RETRY_INTERVAL) {
+                                return Ok(());
                             }
-                            Ok(false) => {
-                                let target_display = crate::format_manual_server_addr(target_addr);
-                                set_hud_message(
-                                    &event_queue,
-                                    &format!(
-                                        "Connected to {target_display}!\n\
-                                        Open ALVR on your PC then click \"Trust\"\n\
-                                        next to the device entry"
-                                    ),
-                                );
+                        }
+                        Ok(DirectConnectResponse::AlreadyConnected) => {
+                            info!(
+                                "Server {target_addr} reports client is already connected; retrying"
+                            );
+                            set_hud_message(&event_queue, ALREADY_CONNECTED_MESSAGE);
+                            if !sleep_while_resumed(&lifecycle_state, DIRECT_CONNECT_RETRY_INTERVAL)
+                            {
+                                return Ok(());
                             }
-                            Err(e) => {
-                                debug!("Direct handshake with {target_addr} incomplete: {e}");
+                        }
+                        Ok(DirectConnectResponse::InvalidRequest(reason)) => {
+                            warn!(
+                                "Direct IP+PIN handshake rejected by {target_addr}: {reason}"
+                            );
+                            set_hud_message(
+                                &event_queue,
+                                &format!("Connection rejected:\n{reason}"),
+                            );
+                            if !sleep_while_resumed(&lifecycle_state, PIN_REJECT_RETRY_INTERVAL) {
+                                return Ok(());
+                            }
+                        }
+                        Err(e) => {
+                            debug!("Direct handshake response from {target_addr} failed: {e}");
+                            if !sleep_while_resumed(&lifecycle_state, DIRECT_CONNECT_RETRY_INTERVAL)
+                            {
+                                return Ok(());
                             }
                         }
                     }
                 }
-
-                if let Ok(pair) = HandshakeConnection::connect_to(
-                    SOCKET_INIT_RETRY_INTERVAL,
-                    PeerType::SpecificServer(&listener_socket, target_addr.ip()),
-                ) {
-                    set_hud_message(&event_queue, SUCCESS_CONNECT_MESSAGE);
-                    break pair;
-                }
-            } else {
-                if let Some(announcer) = &announcer_socket {
-                    announcer.announce().ok();
-                }
-
-                if let Ok(pair) = HandshakeConnection::connect_to(
-                    SOCKET_INIT_RETRY_INTERVAL,
-                    PeerType::Server(&listener_socket),
-                ) {
-                    set_hud_message(&event_queue, SUCCESS_CONNECT_MESSAGE);
-                    break pair;
+                Err(e) => {
+                    debug!("Direct TCP connect to {target_addr} failed: {e}");
+                    if !sleep_while_resumed(&lifecycle_state, DIRECT_CONNECT_RETRY_INTERVAL) {
+                        return Ok(());
+                    }
                 }
             }
         }

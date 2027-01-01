@@ -1,3 +1,5 @@
+#![allow(dead_code)]
+
 use alvr_common::anyhow::{Result, bail};
 use mdns_sd::{ServiceDaemon, ServiceInfo};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, UdpSocket};
