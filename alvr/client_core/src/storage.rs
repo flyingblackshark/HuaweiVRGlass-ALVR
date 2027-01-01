@@ -15,10 +15,9 @@ use std::{
 static MANUAL_SERVER_ADDR_OVERRIDE: LazyLock<RwLock<Option<Option<SocketAddr>>>> =
     LazyLock::new(|| RwLock::new(None));
 
-// `None` = not explicitly overridden in memory (read from persisted Config);
-// `Some(None)` = explicitly cleared;
-// `Some(Some(pin))` = explicitly set to 6-digit pairing PIN.
-static PAIRING_PIN_OVERRIDE: LazyLock<RwLock<Option<Option<String>>>> =
+// Optional explicit client hostname configured by the Android launcher so 2D pairing and VR
+// streaming always use the exact same device identifier.
+static CLIENT_HOSTNAME_OVERRIDE: LazyLock<RwLock<Option<String>>> =
     LazyLock::new(|| RwLock::new(None));
 
 fn config_path() -> PathBuf {
@@ -39,8 +38,6 @@ pub struct Config {
     pub protocol_id: String,
     #[serde(default)]
     pub manual_server_ip: Option<String>,
-    #[serde(default)]
-    pub pairing_pin: Option<String>,
 }
 
 impl Default for Config {
@@ -57,7 +54,6 @@ impl Default for Config {
             ),
             protocol_id: alvr_common::protocol_id(),
             manual_server_ip: None,
-            pairing_pin: None,
         }
     }
 }
@@ -155,22 +151,13 @@ pub fn set_manual_server_address(raw: Option<&str>) -> Result<Option<SocketAddr>
     Ok(parsed)
 }
 
-pub fn parse_pairing_pin(raw: &str) -> Result<Option<String>, String> {
+pub fn set_client_hostname(raw: &str) -> Result<String, String> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
-        return Ok(None);
+        return Err("客户端设备标识不能为空".to_owned());
     }
 
-    alvr_session::normalize_pairing_pin(trimmed).map(Some)
-}
-
-pub fn set_pairing_pin(raw: Option<&str>) -> Result<Option<String>, String> {
-    let parsed = match raw {
-        Some(value) => parse_pairing_pin(value)?,
-        None => None,
-    };
-
-    *PAIRING_PIN_OVERRIDE.write() = Some(parsed.clone());
+    *CLIENT_HOSTNAME_OVERRIDE.write() = Some(trimmed.to_owned());
 
     #[cfg(not(target_os = "android"))]
     if let Ok(root) = app_dirs2::app_root(
@@ -185,24 +172,21 @@ pub fn set_pairing_pin(raw: Option<&str>) -> Result<Option<String>, String> {
             .ok()
             .and_then(|s| serde_json::from_str::<Config>(&s).ok())
             .unwrap_or_default();
-        config.pairing_pin = parsed.clone();
+        config.hostname = trimmed.to_owned();
         if let Ok(serialized) = serde_json::to_string(&config) {
             let _ = fs::write(path, serialized);
         }
     }
 
-    Ok(parsed)
+    Ok(trimmed.to_owned())
 }
 
-pub fn get_pairing_pin() -> Option<String> {
-    if let Some(override_pin) = PAIRING_PIN_OVERRIDE.read().clone() {
-        return override_pin;
+pub fn get_client_hostname() -> String {
+    if let Some(override_hostname) = CLIENT_HOSTNAME_OVERRIDE.read().clone() {
+        return override_hostname;
     }
 
-    Config::load()
-        .pairing_pin
-        .as_deref()
-        .and_then(|raw| parse_pairing_pin(raw).ok().flatten())
+    Config::load().hostname
 }
 
 pub(crate) fn sync_connection_overrides_to_config(config: &mut Config) -> bool {
@@ -216,10 +200,10 @@ pub(crate) fn sync_connection_overrides_to_config(config: &mut Config) -> bool {
         }
     }
 
-    if let Some(override_pin) = PAIRING_PIN_OVERRIDE.read().clone()
-        && config.pairing_pin != override_pin
+    if let Some(override_hostname) = CLIENT_HOSTNAME_OVERRIDE.read().clone()
+        && config.hostname != override_hostname
     {
-        config.pairing_pin = override_pin;
+        config.hostname = override_hostname;
         changed = true;
     }
 
@@ -304,16 +288,13 @@ mod tests {
         let parsed: Config = serde_json::from_str(legacy).unwrap();
         assert_eq!(parsed.hostname, "1234.client.local.");
         assert_eq!(parsed.manual_server_ip, None);
-        assert_eq!(parsed.pairing_pin, None);
     }
 
     #[test]
-    fn parses_and_validates_pairing_pin() {
-        assert_eq!(parse_pairing_pin(""), Ok(None));
-        assert_eq!(parse_pairing_pin("   "), Ok(None));
-        assert_eq!(parse_pairing_pin(" 048291 "), Ok(Some("048291".to_owned())));
-        assert!(parse_pairing_pin("12345").is_err());
-        assert!(parse_pairing_pin("1234567").is_err());
-        assert!(parse_pairing_pin("12ab56").is_err());
+    fn ignores_unknown_legacy_pairing_pin_field_in_config() {
+        let with_pin = r#"{"hostname":"1234.client.local.","protocol_id":"21.0.0-dev17","manual_server_ip":"192.168.1.10","pairing_pin":"123456"}"#;
+        let parsed: Config = serde_json::from_str(with_pin).unwrap();
+        assert_eq!(parsed.hostname, "1234.client.local.");
+        assert_eq!(parsed.manual_server_ip.as_deref(), Some("192.168.1.10"));
     }
 }

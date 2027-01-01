@@ -528,51 +528,132 @@ pub fn discovery_loop(ctx: Arc<ConnectionContext>, lifecycle_state: Arc<RwLock<L
     alvr_common::dbg_connection!("discovery_loop: End");
 }
 
-fn authorize_direct_connect(
+#[derive(Debug, PartialEq, Eq)]
+enum DirectConnectAction {
+    ReplyOnly(DirectConnectResponse),
+    StartStream { hostname: String },
+}
+
+fn process_direct_connect_request(
     session_manager: &mut alvr_server_io::ServerSessionManager,
     request: &DirectConnectRequest,
     client_ip: IpAddr,
-) -> Result<String, DirectConnectResponse> {
-    let client_hostname = request.hostname.trim();
-    if client_hostname.is_empty() {
-        return Err(DirectConnectResponse::InvalidRequest(
-            "Empty client hostname".to_owned(),
-        ));
+) -> DirectConnectAction {
+    match request {
+        DirectConnectRequest::CheckStatus { hostname } => {
+            let client_hostname = hostname.trim();
+            if client_hostname.is_empty() {
+                return DirectConnectAction::ReplyOnly(DirectConnectResponse::InvalidRequest(
+                    "Empty client hostname".to_owned(),
+                ));
+            }
+
+            let Some(entry) = session_manager.client_list().get(client_hostname) else {
+                return DirectConnectAction::ReplyOnly(DirectConnectResponse::PinRequired);
+            };
+
+            if entry.trusted {
+                DirectConnectAction::ReplyOnly(DirectConnectResponse::Accepted)
+            } else {
+                session_manager.update_client_connections(
+                    client_hostname.to_owned(),
+                    ClientConnectionsAction::UpdateCurrentIp(Some(client_ip)),
+                );
+                DirectConnectAction::ReplyOnly(DirectConnectResponse::PendingTrust)
+            }
+        }
+        DirectConnectRequest::Pair {
+            hostname,
+            display_name,
+            pin,
+        } => {
+            let client_hostname = hostname.trim();
+            if client_hostname.is_empty() {
+                return DirectConnectAction::ReplyOnly(DirectConnectResponse::InvalidRequest(
+                    "Empty client hostname".to_owned(),
+                ));
+            }
+
+            // Already-trusted devices never need a PIN again.
+            if session_manager
+                .client_list()
+                .get(client_hostname)
+                .is_some_and(|c| c.trusted)
+            {
+                return DirectConnectAction::ReplyOnly(DirectConnectResponse::Accepted);
+            }
+
+            let expected_pin = session_manager.session().pairing_pin.clone();
+            if !alvr_session::verify_pairing_pin(&expected_pin, pin) {
+                return DirectConnectAction::ReplyOnly(DirectConnectResponse::InvalidPin);
+            }
+
+            let client_hostname = client_hostname.to_owned();
+            let display_name = display_name.trim();
+            let effective_name = if display_name.is_empty() {
+                "VR Client".to_owned()
+            } else {
+                display_name.to_owned()
+            };
+
+            // Add as untrusted so PC Dashboard prompts the user to click "Trust".
+            session_manager.update_client_connections(
+                client_hostname.clone(),
+                ClientConnectionsAction::AddIfMissing {
+                    trusted: false,
+                    manual_ips: vec![],
+                },
+            );
+            session_manager.update_client_connections(
+                client_hostname.clone(),
+                ClientConnectionsAction::SetDisplayName(effective_name),
+            );
+            session_manager.update_client_connections(
+                client_hostname,
+                ClientConnectionsAction::UpdateCurrentIp(Some(client_ip)),
+            );
+
+            DirectConnectAction::ReplyOnly(DirectConnectResponse::PendingTrust)
+        }
+        DirectConnectRequest::Connect { hostname } => {
+            let client_hostname = hostname.trim();
+            if client_hostname.is_empty() {
+                return DirectConnectAction::ReplyOnly(DirectConnectResponse::InvalidRequest(
+                    "Empty client hostname".to_owned(),
+                ));
+            }
+
+            let Some(entry) = session_manager.client_list().get(client_hostname).cloned() else {
+                return DirectConnectAction::ReplyOnly(DirectConnectResponse::PinRequired);
+            };
+
+            if !entry.trusted {
+                session_manager.update_client_connections(
+                    client_hostname.to_owned(),
+                    ClientConnectionsAction::UpdateCurrentIp(Some(client_ip)),
+                );
+                return DirectConnectAction::ReplyOnly(DirectConnectResponse::PendingTrust);
+            }
+
+            if entry.connection_state != ConnectionState::Disconnected {
+                return DirectConnectAction::ReplyOnly(DirectConnectResponse::AlreadyConnected);
+            }
+
+            let client_hostname = client_hostname.to_owned();
+            session_manager.update_client_connections(
+                client_hostname.clone(),
+                ClientConnectionsAction::UpdateCurrentIp(Some(client_ip)),
+            );
+            session_manager.update_client_connections(
+                client_hostname.clone(),
+                ClientConnectionsAction::SetConnectionState(ConnectionState::Connecting),
+            );
+
+            DirectConnectAction::StartStream {
+                hostname: client_hostname,
+            }
+        }
     }
-
-    let expected_pin = session_manager.session().pairing_pin.clone();
-    if !alvr_session::verify_pairing_pin(&expected_pin, &request.pin) {
-        return Err(DirectConnectResponse::InvalidPin);
-    }
-
-    let client_hostname = client_hostname.to_owned();
-    if session_manager
-        .client_list()
-        .get(&client_hostname)
-        .is_some_and(|c| c.connection_state != ConnectionState::Disconnected)
-    {
-        return Err(DirectConnectResponse::AlreadyConnected);
-    }
-
-    session_manager.update_client_connections(
-        client_hostname.clone(),
-        ClientConnectionsAction::AddIfMissing {
-            trusted: true,
-            manual_ips: vec![],
-        },
-    );
-    session_manager
-        .update_client_connections(client_hostname.clone(), ClientConnectionsAction::Trust);
-    session_manager.update_client_connections(
-        client_hostname.clone(),
-        ClientConnectionsAction::UpdateCurrentIp(Some(client_ip)),
-    );
-    session_manager.update_client_connections(
-        client_hostname.clone(),
-        ClientConnectionsAction::SetConnectionState(ConnectionState::Connecting),
-    );
-
-    Ok(client_hostname)
 }
 
 fn handle_direct_client_connection(
@@ -590,34 +671,36 @@ fn handle_direct_client_connection(
         }
     };
 
-    let auth_result = {
+    let action = {
         let mut session_manager = SESSION_MANAGER.write();
-        authorize_direct_connect(&mut session_manager, &request, client_ip)
+        process_direct_connect_request(&mut session_manager, &request, client_ip)
     };
 
-    let client_hostname = match auth_result {
-        Ok(hostname) => hostname,
-        Err(response) => {
+    let client_hostname = match action {
+        DirectConnectAction::StartStream { hostname } => hostname,
+        DirectConnectAction::ReplyOnly(response) => {
             match &response {
                 DirectConnectResponse::InvalidPin => {
-                    warn!(
-                        "Rejected direct connection from {} ({client_ip}): invalid PIN",
-                        request.hostname.trim()
-                    );
+                    warn!("Rejected pairing attempt from {client_ip}: invalid PIN");
+                }
+                DirectConnectResponse::PendingTrust => {
+                    info!("Client from {client_ip} verified PIN and is waiting for PC trust");
+                }
+                DirectConnectResponse::PinRequired => {
+                    debug!("Unpaired client from {client_ip} requires PIN pairing");
                 }
                 DirectConnectResponse::AlreadyConnected => {
-                    info!(
-                        "Direct client {} ({client_ip}) is already active",
-                        request.hostname.trim()
-                    );
+                    info!("Direct client from {client_ip} is already active");
                 }
                 DirectConnectResponse::InvalidRequest(reason) => {
-                    warn!("Rejected direct connection from {client_ip}: {reason}");
+                    warn!("Rejected direct request from {client_ip}: {reason}");
                 }
-                DirectConnectResponse::Accepted => unreachable!(),
+                DirectConnectResponse::Accepted => {
+                    debug!("Direct client from {client_ip} confirmed already trusted");
+                }
             }
             if let Err(e) = handshake_connection.send(&response) {
-                debug!("Failed sending direct-connect rejection to {client_ip}: {e}");
+                debug!("Failed sending direct-connect response to {client_ip}: {e}");
             }
             return;
         }
@@ -632,7 +715,7 @@ fn handle_direct_client_connection(
         return;
     }
 
-    info!("Accepted direct IP+PIN connection from {client_hostname} ({client_ip})");
+    info!("Accepted trusted direct connection from {client_hostname} ({client_ip})");
 
     let connection_result =
         match handshake_connection.recv::<ClientConnectionResult>(HANDSHAKE_ACTION_TIMEOUT) {
@@ -1767,68 +1850,126 @@ mod direct_pin_tests {
     use std::net::{SocketAddr, TcpListener};
 
     #[test]
-    fn authorize_direct_connect_validates_pin_and_auto_trusts() {
+    fn pairing_requires_pin_then_pc_trust_and_later_connects_without_pin() {
         let mut manager = ServerSessionManager::new(None);
         let pin = manager.session().pairing_pin.clone();
         let client_ip = IpAddr::V4(Ipv4Addr::new(192, 168, 10, 226));
+        let hostname = "1234.client.local.".to_owned();
 
-        // Wrong PIN is rejected without registering the client.
+        // 1. Unknown client checking status or trying to connect is asked for PIN.
+        assert_eq!(
+            process_direct_connect_request(
+                &mut manager,
+                &DirectConnectRequest::CheckStatus {
+                    hostname: hostname.clone(),
+                },
+                client_ip,
+            ),
+            DirectConnectAction::ReplyOnly(DirectConnectResponse::PinRequired)
+        );
+        assert_eq!(
+            process_direct_connect_request(
+                &mut manager,
+                &DirectConnectRequest::Connect {
+                    hostname: hostname.clone(),
+                },
+                client_ip,
+            ),
+            DirectConnectAction::ReplyOnly(DirectConnectResponse::PinRequired)
+        );
+
+        // 2. Wrong PIN is rejected without adding client.
         let wrong_pin = if pin == "000000" { "111111" } else { "000000" };
         assert_eq!(
-            authorize_direct_connect(
+            process_direct_connect_request(
                 &mut manager,
-                &DirectConnectRequest {
-                    hostname: "1234.client.local.".to_owned(),
+                &DirectConnectRequest::Pair {
+                    hostname: hostname.clone(),
+                    display_name: "HUAWEI LYA-AL00".to_owned(),
                     pin: wrong_pin.to_owned(),
                 },
                 client_ip,
             ),
-            Err(DirectConnectResponse::InvalidPin)
+            DirectConnectAction::ReplyOnly(DirectConnectResponse::InvalidPin)
         );
         assert!(manager.client_list().is_empty());
 
-        // Empty hostname is rejected.
-        assert!(matches!(
-            authorize_direct_connect(
-                &mut manager,
-                &DirectConnectRequest {
-                    hostname: "   ".to_owned(),
-                    pin: pin.clone(),
-                },
-                client_ip,
-            ),
-            Err(DirectConnectResponse::InvalidRequest(_))
-        ));
-
-        // Valid PIN auto-trusts and marks Connecting.
+        // 3. Correct PIN adds client as untrusted (PendingTrust -> triggers PC Trust popup).
         assert_eq!(
-            authorize_direct_connect(
+            process_direct_connect_request(
                 &mut manager,
-                &DirectConnectRequest {
-                    hostname: "1234.client.local.".to_owned(),
+                &DirectConnectRequest::Pair {
+                    hostname: hostname.clone(),
+                    display_name: "HUAWEI LYA-AL00".to_owned(),
                     pin: pin.clone(),
                 },
                 client_ip,
             ),
-            Ok("1234.client.local.".to_owned())
+            DirectConnectAction::ReplyOnly(DirectConnectResponse::PendingTrust)
         );
-        let entry = manager.client_list().get("1234.client.local.").unwrap();
-        assert!(entry.trusted);
-        assert_eq!(entry.current_ip, Some(client_ip));
-        assert_eq!(entry.connection_state, ConnectionState::Connecting);
-        assert!(entry.manual_ips.is_empty());
+        let pending = manager.client_list().get(&hostname).unwrap();
+        assert!(!pending.trusted);
+        assert_eq!(pending.display_name, "HUAWEI LYA-AL00");
+        assert_eq!(pending.current_ip, Some(client_ip));
 
-        // Second attempt while active returns AlreadyConnected.
+        // While still untrusted, CheckStatus & Connect report PendingTrust.
         assert_eq!(
-            authorize_direct_connect(
+            process_direct_connect_request(
                 &mut manager,
-                &DirectConnectRequest {
-                    hostname: "1234.client.local.".to_owned(),
-                    pin,
+                &DirectConnectRequest::CheckStatus {
+                    hostname: hostname.clone(),
                 },
                 client_ip,
             ),
-            Err(DirectConnectResponse::AlreadyConnected)
+            DirectConnectAction::ReplyOnly(DirectConnectResponse::PendingTrust)
+        );
+        assert_eq!(
+            process_direct_connect_request(
+                &mut manager,
+                &DirectConnectRequest::Connect {
+                    hostname: hostname.clone(),
+                },
+                client_ip,
+            ),
+            DirectConnectAction::ReplyOnly(DirectConnectResponse::PendingTrust)
+        );
+
+        // 4. PC user clicks "Trust", and even if PC later rotates the PIN...
+        manager.update_client_connections(hostname.clone(), ClientConnectionsAction::Trust);
+        manager.session_mut().pairing_pin = wrong_pin.to_owned();
+
+        // 5. Client now checks as Accepted and connects directly WITHOUT needing any PIN!
+        assert_eq!(
+            process_direct_connect_request(
+                &mut manager,
+                &DirectConnectRequest::CheckStatus {
+                    hostname: hostname.clone(),
+                },
+                client_ip,
+            ),
+            DirectConnectAction::ReplyOnly(DirectConnectResponse::Accepted)
+        );
+        assert_eq!(
+            process_direct_connect_request(
+                &mut manager,
+                &DirectConnectRequest::Connect {
+                    hostname: hostname.clone(),
+                },
+                client_ip,
+            ),
+            DirectConnectAction::StartStream {
+                hostname: hostname.clone(),
+            }
+        );
+
+        // Active client connecting again returns AlreadyConnected.
+        assert_eq!(
+            process_direct_connect_request(
+                &mut manager,
+                &DirectConnectRequest::Connect { hostname },
+                client_ip,
+            ),
+            DirectConnectAction::ReplyOnly(DirectConnectResponse::AlreadyConnected)
         );
     }
 
@@ -1849,60 +1990,68 @@ mod direct_pin_tests {
             let mut manager = ServerSessionManager::new(None);
             manager.session_mut().pairing_pin = "482913".to_owned();
 
-            // 1st connection: wrong PIN
-            let (mut server_conn, peer_ip) = unwrap_con(HandshakeConnection::connect_to(
-                Duration::from_secs(2),
-                alvr_sockets::PeerType::DirectClient(&listener),
-            ));
-            let req = unwrap_con(server_conn.recv::<DirectConnectRequest>(Duration::from_secs(2)));
-            let resp = match authorize_direct_connect(&mut manager, &req, peer_ip) {
-                Ok(_) => DirectConnectResponse::Accepted,
-                Err(err) => err,
-            };
-            server_conn.send(&resp).unwrap();
-
-            // 2nd connection: correct PIN
-            let (mut server_conn, peer_ip) = unwrap_con(HandshakeConnection::connect_to(
-                Duration::from_secs(2),
-                alvr_sockets::PeerType::DirectClient(&listener),
-            ));
-            let req = unwrap_con(server_conn.recv::<DirectConnectRequest>(Duration::from_secs(2)));
-            let resp = match authorize_direct_connect(&mut manager, &req, peer_ip) {
-                Ok(_) => DirectConnectResponse::Accepted,
-                Err(err) => err,
-            };
-            server_conn.send(&resp).unwrap();
+            // 1st: CheckStatus -> PinRequired
+            // 2nd: Pair (wrong PIN) -> InvalidPin
+            // 3rd: Pair (right PIN) -> PendingTrust
+            // (PC clicks Trust)
+            // 4th: Connect (no PIN) -> Accepted
+            for step in 0..4 {
+                let (mut server_conn, peer_ip) = unwrap_con(HandshakeConnection::connect_to(
+                    Duration::from_secs(2),
+                    alvr_sockets::PeerType::DirectClient(&listener),
+                ));
+                let req =
+                    unwrap_con(server_conn.recv::<DirectConnectRequest>(Duration::from_secs(2)));
+                let resp = match process_direct_connect_request(&mut manager, &req, peer_ip) {
+                    DirectConnectAction::ReplyOnly(resp) => resp,
+                    DirectConnectAction::StartStream { .. } => DirectConnectResponse::Accepted,
+                };
+                server_conn.send(&resp).unwrap();
+                if step == 2 {
+                    manager.update_client_connections(
+                        "9999.client.local.".to_owned(),
+                        ClientConnectionsAction::Trust,
+                    );
+                }
+            }
         });
 
-        let (mut client_bad, _) = unwrap_con(HandshakeConnection::connect_direct(
-            Duration::from_secs(2),
-            Duration::from_secs(2),
-            addr,
-        ));
-        client_bad
-            .send(&DirectConnectRequest {
-                hostname: "9999.client.local.".to_owned(),
-                pin: "000000".to_owned(),
-            })
-            .unwrap();
+        let send_req = |req: DirectConnectRequest| -> DirectConnectResponse {
+            let (mut conn, _) = unwrap_con(HandshakeConnection::connect_direct(
+                Duration::from_secs(2),
+                Duration::from_secs(2),
+                addr,
+            ));
+            conn.send(&req).unwrap();
+            unwrap_con(conn.recv::<DirectConnectResponse>(Duration::from_secs(2)))
+        };
+
         assert_eq!(
-            unwrap_con(client_bad.recv::<DirectConnectResponse>(Duration::from_secs(2))),
+            send_req(DirectConnectRequest::CheckStatus {
+                hostname: "9999.client.local.".to_owned(),
+            }),
+            DirectConnectResponse::PinRequired
+        );
+        assert_eq!(
+            send_req(DirectConnectRequest::Pair {
+                hostname: "9999.client.local.".to_owned(),
+                display_name: "HUAWEI Mate 20 Pro".to_owned(),
+                pin: "000000".to_owned(),
+            }),
             DirectConnectResponse::InvalidPin
         );
-
-        let (mut client_ok, _) = unwrap_con(HandshakeConnection::connect_direct(
-            Duration::from_secs(2),
-            Duration::from_secs(2),
-            addr,
-        ));
-        client_ok
-            .send(&DirectConnectRequest {
-                hostname: "9999.client.local.".to_owned(),
-                pin: "482913".to_owned(),
-            })
-            .unwrap();
         assert_eq!(
-            unwrap_con(client_ok.recv::<DirectConnectResponse>(Duration::from_secs(2))),
+            send_req(DirectConnectRequest::Pair {
+                hostname: "9999.client.local.".to_owned(),
+                display_name: "HUAWEI Mate 20 Pro".to_owned(),
+                pin: "482913".to_owned(),
+            }),
+            DirectConnectResponse::PendingTrust
+        );
+        assert_eq!(
+            send_req(DirectConnectRequest::Connect {
+                hostname: "9999.client.local.".to_owned(),
+            }),
             DirectConnectResponse::Accepted
         );
 

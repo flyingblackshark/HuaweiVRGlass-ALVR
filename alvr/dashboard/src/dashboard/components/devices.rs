@@ -273,7 +273,7 @@ impl DevicesTab {
                     ui.add_space(theme::FRAME_TEXT_SPACING);
                     ui.label(
                         RichText::new(format!(
-                            "在手机端 ALVR 输入下方电脑 IP 和 6 位 PIN 码即可直连（TCP 端口 {SERVER_PORT}），验证通过后自动信任。"
+                            "首次配对：手机先填写下方电脑 IP（端口 {SERVER_PORT}）→ 弹窗输入 6 位 PIN 码 → 电脑弹出确认点击“信任”；信任后以后直连不再依赖 PIN 码。"
                         ))
                         .color(Color32::LIGHT_GRAY),
                     );
@@ -502,7 +502,7 @@ fn new_clients_section(
                     ui.with_layout(Layout::right_to_left(Align::Center), |_| ());
                 });
             });
-            for (hostname, _) in clients {
+            for (hostname, data) in clients {
                 Frame::group(ui.style())
                     .fill(theme::DARKER_BG)
                     .inner_margin(egui::vec2(15.0, 12.0))
@@ -511,16 +511,32 @@ fn new_clients_section(
                             .num_columns(2)
                             .spacing(egui::vec2(8.0, 8.0))
                             .show(ui, |ui| {
-                                ui.horizontal(|ui| {
-                                    ui.label(hostname);
+                                ui.vertical(|ui| {
+                                    ui.label(RichText::new(&data.display_name).strong());
+                                    ui.label(format!(
+                                        "{hostname}: {}",
+                                        data.current_ip.map_or_else(
+                                            || "未知 IP".into(),
+                                            |ip| ip.to_string()
+                                        ),
+                                    ));
                                 });
                                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                    if ui.button("信任").clicked() {
+                                    if ui.button("拒绝").clicked() {
+                                        request = Some(ServerRequest::UpdateClientList {
+                                            hostname: hostname.clone(),
+                                            action: ClientConnectionsAction::RemoveEntry,
+                                        });
+                                    }
+                                    if ui
+                                        .button(RichText::new("信任").color(theme::OK_GREEN))
+                                        .clicked()
+                                    {
                                         request = Some(ServerRequest::UpdateClientList {
                                             hostname: hostname.clone(),
                                             action: ClientConnectionsAction::Trust,
                                         });
-                                    };
+                                    }
                                 });
                                 ui.end_row();
                             });

@@ -81,15 +81,26 @@ pub enum ClientConnectionResult {
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
-pub struct DirectConnectRequest {
-    pub hostname: String,
-    pub pin: String,
+pub enum DirectConnectRequest {
+    CheckStatus {
+        hostname: String,
+    },
+    Pair {
+        hostname: String,
+        display_name: String,
+        pin: String,
+    },
+    Connect {
+        hostname: String,
+    },
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
 pub enum DirectConnectResponse {
     Accepted,
+    PinRequired,
     InvalidPin,
+    PendingTrust,
     AlreadyConnected,
     InvalidRequest(String),
 }

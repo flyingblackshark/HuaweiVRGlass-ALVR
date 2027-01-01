@@ -4,7 +4,6 @@ use crate::{
     ClientCapabilities, ClientCoreEvent, VideoFrameMetadata,
     logging_backend::{LOG_CHANNEL_SENDER, LogMirrorData},
     statistics::StatisticsManager,
-    storage::Config,
     thermal::ThermalMonitor,
 };
 use alvr_common::{
@@ -26,6 +25,7 @@ use alvr_sockets::{
 };
 use std::{
     collections::VecDeque,
+    net::SocketAddr,
     sync::{
         Arc,
         atomic::{AtomicBool, Ordering},
@@ -41,24 +41,28 @@ use crate::audio;
 use alvr_audio as audio;
 
 const INITIAL_MESSAGE: &str = concat!(
-    "Preparing direct IP + PIN connection...\n",
+    "Connecting to PC...\n",
     "Ensure ALVR & SteamVR are running on your PC.",
 );
-const MISSING_CONFIG_MESSAGE: &str = concat!(
-    "Server IP or 6-digit PIN is not configured.\n",
+const MISSING_SERVER_IP_MESSAGE: &str = concat!(
+    "Server IP is not configured.\n",
     "Return to the phone launcher and enter the PC IP\n",
-    "and 6-digit PIN shown in ALVR Dashboard.",
+    "to pair this device.",
 );
-const INVALID_PIN_MESSAGE: &str = concat!(
-    "Wrong PIN code!\n",
-    "Check the 6-digit PIN in PC ALVR Dashboard\n",
-    "and update it on your phone.",
+const PIN_REQUIRED_MESSAGE: &str = concat!(
+    "This device is not paired with the PC yet.\n",
+    "Return to the phone launcher to enter the 6-digit PIN\n",
+    "and click \"Trust\" on your PC.",
+);
+const PENDING_TRUST_MESSAGE: &str = concat!(
+    "PIN verified!\n",
+    "Please click \"Trust\" in the popup on your PC ALVR Dashboard.",
 );
 const ALREADY_CONNECTED_MESSAGE: &str = concat!(
     "Server reports this device is already connected.\n",
     "Waiting for previous session to close...",
 );
-const SUCCESS_CONNECT_MESSAGE: &str = "PIN verified!\nStarting stream, please wait...";
+const SUCCESS_CONNECT_MESSAGE: &str = "Connected!\nStarting stream, please wait...";
 const STREAM_STARTING_MESSAGE: &str = "The stream will begin soon\nPlease wait...";
 const SERVER_RESTART_MESSAGE: &str = "The streamer is restarting\nPlease wait...";
 const SERVER_DISCONNECTED_MESSAGE: &str = "The streamer has disconnected.";
@@ -66,9 +70,10 @@ const CONNECTION_TIMEOUT_MESSAGE: &str = "Connection timeout.";
 const VIDEO_PARSE_ERROR_MESSAGE: &str =
     "Failed to parse video packet.\nPlease check streamer and client version compatibility.";
 
+const PAIRING_PROBE_TIMEOUT: Duration = Duration::from_secs(2);
 const DIRECT_CONNECT_TIMEOUT: Duration = Duration::from_secs(1);
 const DIRECT_CONNECT_RETRY_INTERVAL: Duration = Duration::from_secs(1);
-const PIN_REJECT_RETRY_INTERVAL: Duration = Duration::from_secs(3);
+const PIN_REQUIRED_RETRY_INTERVAL: Duration = Duration::from_secs(2);
 const CONNECTION_RETRY_INTERVAL: Duration = Duration::from_secs(1);
 const HANDSHAKE_ACTION_TIMEOUT: Duration = Duration::from_secs(2);
 const STREAMING_RECV_TIMEOUT: Duration = Duration::from_millis(500);
@@ -145,22 +150,60 @@ pub struct ConnectionContext {
     pub thermal_monitor: Mutex<ThermalMonitor>,
 }
 
+fn exchange_direct_request(
+    target_addr: SocketAddr,
+    request: &DirectConnectRequest,
+) -> Result<DirectConnectResponse, String> {
+    let (mut conn, _) =
+        HandshakeConnection::connect_direct(PAIRING_PROBE_TIMEOUT, PAIRING_PROBE_TIMEOUT, target_addr)
+            .map_err(|e| format!("无法连接电脑 {target_addr}：{e}"))?;
+    conn.send(request)
+        .map_err(|e| format!("发送配对请求失败：{e}"))?;
+    conn.recv::<DirectConnectResponse>(PAIRING_PROBE_TIMEOUT)
+        .map_err(|e| format!("读取电脑响应失败：{e}"))
+}
+
+pub fn check_direct_pairing_status(
+    target_addr: SocketAddr,
+    hostname: &str,
+) -> Result<DirectConnectResponse, String> {
+    exchange_direct_request(
+        target_addr,
+        &DirectConnectRequest::CheckStatus {
+            hostname: hostname.trim().to_owned(),
+        },
+    )
+}
+
+pub fn submit_direct_pairing_pin(
+    target_addr: SocketAddr,
+    hostname: &str,
+    display_name: &str,
+    pin: &str,
+) -> Result<DirectConnectResponse, String> {
+    let normalized_pin = alvr_session::normalize_pairing_pin(pin)?;
+    exchange_direct_request(
+        target_addr,
+        &DirectConnectRequest::Pair {
+            hostname: hostname.trim().to_owned(),
+            display_name: display_name.trim().to_owned(),
+            pin: normalized_pin,
+        },
+    )
+}
+
 fn set_hud_message(event_queue: &Mutex<VecDeque<ClientCoreEvent>>, message: &str) {
     let manual_target = crate::get_manual_server_address();
-    let pairing_pin = crate::get_pairing_pin();
     let local_ip = manual_target
         .map(crate::sockets::resolve_local_ip_for)
         .unwrap_or_else(alvr_system_info::local_ip);
     let target_line = manual_target
         .map(|addr| format!("\nTarget PC: {}", crate::format_manual_server_addr(addr)))
         .unwrap_or_else(|| "\nTarget PC: Not set".to_owned());
-    let pin_line = pairing_pin
-        .map(|pin| format!("\nPIN: {pin}"))
-        .unwrap_or_else(|| "\nPIN: Not set".to_owned());
     let message = format!(
-        "ALVR v{}\nhostname: {}\nIP: {}{target_line}{pin_line}\n\n{message}",
+        "ALVR v{}\nhostname: {}\nIP: {}{target_line}\n\n{message}",
         *ALVR_VERSION,
-        Config::load().hostname,
+        crate::get_client_hostname(),
         local_ip,
     );
 
@@ -229,7 +272,7 @@ fn connection_pipeline(
     dbg_connection!("connection_pipeline: Begin");
 
     let (mut handshake_connection, server_ip) = {
-        let config = Config::load();
+        let hostname = crate::get_client_hostname();
 
         loop {
             if *lifecycle_state.read() != LifecycleState::Resumed {
@@ -237,15 +280,7 @@ fn connection_pipeline(
             }
 
             let Some(target_addr) = crate::get_manual_server_address() else {
-                set_hud_message(&event_queue, MISSING_CONFIG_MESSAGE);
-                if !sleep_while_resumed(&lifecycle_state, DIRECT_CONNECT_RETRY_INTERVAL) {
-                    return Ok(());
-                }
-                continue;
-            };
-
-            let Some(pin) = crate::get_pairing_pin() else {
-                set_hud_message(&event_queue, MISSING_CONFIG_MESSAGE);
+                set_hud_message(&event_queue, MISSING_SERVER_IP_MESSAGE);
                 if !sleep_while_resumed(&lifecycle_state, DIRECT_CONNECT_RETRY_INTERVAL) {
                     return Ok(());
                 }
@@ -269,12 +304,11 @@ fn connection_pipeline(
                 target_addr,
             ) {
                 Ok((mut direct_conn, server_ip)) => {
-                    let request = DirectConnectRequest {
-                        hostname: config.hostname.clone(),
-                        pin,
+                    let request = DirectConnectRequest::Connect {
+                        hostname: hostname.clone(),
                     };
                     if let Err(e) = direct_conn.send(&request) {
-                        debug!("Failed sending direct IP+PIN request to {target_addr}: {e}");
+                        debug!("Failed sending direct connect request to {target_addr}: {e}");
                         if !sleep_while_resumed(&lifecycle_state, DIRECT_CONNECT_RETRY_INTERVAL) {
                             return Ok(());
                         }
@@ -283,14 +317,26 @@ fn connection_pipeline(
 
                     match direct_conn.recv::<DirectConnectResponse>(HANDSHAKE_ACTION_TIMEOUT) {
                         Ok(DirectConnectResponse::Accepted) => {
-                            info!("Direct IP+PIN handshake accepted by {target_addr}");
+                            info!("Trusted direct connection accepted by {target_addr}");
                             set_hud_message(&event_queue, SUCCESS_CONNECT_MESSAGE);
                             break (direct_conn, server_ip);
                         }
-                        Ok(DirectConnectResponse::InvalidPin) => {
-                            warn!("Direct IP+PIN handshake rejected by {target_addr}: invalid PIN");
-                            set_hud_message(&event_queue, INVALID_PIN_MESSAGE);
-                            if !sleep_while_resumed(&lifecycle_state, PIN_REJECT_RETRY_INTERVAL) {
+                        Ok(DirectConnectResponse::PinRequired) => {
+                            info!(
+                                "Device {hostname} is not paired with {target_addr}; waiting for phone launcher pairing"
+                            );
+                            set_hud_message(&event_queue, PIN_REQUIRED_MESSAGE);
+                            if !sleep_while_resumed(&lifecycle_state, PIN_REQUIRED_RETRY_INTERVAL) {
+                                return Ok(());
+                            }
+                        }
+                        Ok(DirectConnectResponse::PendingTrust) => {
+                            info!(
+                                "Device {hostname} is waiting for PC Trust confirmation on {target_addr}"
+                            );
+                            set_hud_message(&event_queue, PENDING_TRUST_MESSAGE);
+                            if !sleep_while_resumed(&lifecycle_state, DIRECT_CONNECT_RETRY_INTERVAL)
+                            {
                                 return Ok(());
                             }
                         }
@@ -304,15 +350,20 @@ fn connection_pipeline(
                                 return Ok(());
                             }
                         }
+                        Ok(DirectConnectResponse::InvalidPin) => {
+                            warn!("Unexpected InvalidPin on trusted Connect from {target_addr}");
+                            set_hud_message(&event_queue, PIN_REQUIRED_MESSAGE);
+                            if !sleep_while_resumed(&lifecycle_state, PIN_REQUIRED_RETRY_INTERVAL) {
+                                return Ok(());
+                            }
+                        }
                         Ok(DirectConnectResponse::InvalidRequest(reason)) => {
-                            warn!(
-                                "Direct IP+PIN handshake rejected by {target_addr}: {reason}"
-                            );
+                            warn!("Direct connection rejected by {target_addr}: {reason}");
                             set_hud_message(
                                 &event_queue,
                                 &format!("Connection rejected:\n{reason}"),
                             );
-                            if !sleep_while_resumed(&lifecycle_state, PIN_REJECT_RETRY_INTERVAL) {
+                            if !sleep_while_resumed(&lifecycle_state, PIN_REQUIRED_RETRY_INTERVAL) {
                                 return Ok(());
                             }
                         }

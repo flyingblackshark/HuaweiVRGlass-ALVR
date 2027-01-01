@@ -1,6 +1,7 @@
 package com.lht.huaweivr.alvr;
 
 import android.app.Activity;
+import android.content.Context;
 import android.content.Intent;
 import android.content.SharedPreferences;
 import android.content.pm.ActivityInfo;
@@ -15,6 +16,9 @@ import android.view.WindowManager;
 
 import com.huawei.hvr.LibUpdateClient;
 
+import java.security.SecureRandom;
+import java.util.Locale;
+
 /** Huawei VR Glass entry point matching the lifecycle used by the official HVRSDK demo. */
 public final class HuaweiVrActivity extends Activity implements SurfaceHolder.Callback {
     private static final String TAG = "HuaweiVrActivity";
@@ -22,8 +26,8 @@ public final class HuaweiVrActivity extends Activity implements SurfaceHolder.Ca
     public static final String PREFS_NAME = "alvr_huawei_prefs";
     public static final String PREF_MANUAL_SERVER_IP = "manual_server_ip";
     public static final String EXTRA_MANUAL_SERVER_IP = "manual_server_ip";
-    public static final String PREF_PAIRING_PIN = "pairing_pin";
-    public static final String EXTRA_PAIRING_PIN = "pairing_pin";
+    public static final String PREF_CLIENT_HOSTNAME = "client_hostname";
+    public static final String EXTRA_CLIENT_HOSTNAME = "client_hostname";
 
     private final Object nativeLifecycleLock = new Object();
     private boolean nativeLibraryLoaded;
@@ -31,10 +35,26 @@ public final class HuaweiVrActivity extends Activity implements SurfaceHolder.Ca
     private boolean nativeStopping;
 
     private native boolean nativeSetManualServerIp(String serverAddress);
-    private native boolean nativeSetPairingPin(String pairingPin);
+    private native boolean nativeSetClientHostname(String hostname);
     private native boolean nativeStart(Surface surface);
     private native void nativeRequestStop();
     private native boolean nativeStop(long timeoutMs);
+
+    public static String getOrCreateClientHostname(Context context) {
+        SharedPreferences prefs = context.getSharedPreferences(PREFS_NAME, MODE_PRIVATE);
+        String saved = prefs.getString(PREF_CLIENT_HOSTNAME, "");
+        if (saved != null && !saved.trim().isEmpty()) {
+            return saved.trim();
+        }
+
+        SecureRandom random = new SecureRandom();
+        String generated = String.format(
+                Locale.ROOT,
+                "%04d.client.local.",
+                random.nextInt(10000));
+        prefs.edit().putString(PREF_CLIENT_HOSTNAME, generated).apply();
+        return generated;
+    }
 
     private String resolveManualServerIp() {
         Intent intent = getIntent();
@@ -50,18 +70,16 @@ public final class HuaweiVrActivity extends Activity implements SurfaceHolder.Ca
         return saved == null ? "" : saved.trim();
     }
 
-    private String resolvePairingPin() {
+    private String resolveClientHostname() {
         Intent intent = getIntent();
-        if (intent != null && intent.hasExtra(EXTRA_PAIRING_PIN)) {
-            String extra = intent.getStringExtra(EXTRA_PAIRING_PIN);
-            if (extra != null) {
+        if (intent != null && intent.hasExtra(EXTRA_CLIENT_HOSTNAME)) {
+            String extra = intent.getStringExtra(EXTRA_CLIENT_HOSTNAME);
+            if (extra != null && !extra.trim().isEmpty()) {
                 return extra.trim();
             }
         }
 
-        SharedPreferences prefs = getSharedPreferences(PREFS_NAME, MODE_PRIVATE);
-        String saved = prefs.getString(PREF_PAIRING_PIN, "");
-        return saved == null ? "" : saved.trim();
+        return getOrCreateClientHostname(this);
     }
 
     private void stopNativeIfNeeded() {
@@ -182,7 +200,7 @@ public final class HuaweiVrActivity extends Activity implements SurfaceHolder.Ca
         if (!manualServerIp.isEmpty()) {
             Log.i(TAG, "Applying ALVR server IP: " + manualServerIp);
         } else {
-            Log.w(TAG, "No ALVR server IP configured; direct IP+PIN connection will wait");
+            Log.w(TAG, "No ALVR server IP configured; direct connection will wait");
         }
         try {
             if (!nativeSetManualServerIp(manualServerIp)) {
@@ -192,18 +210,14 @@ public final class HuaweiVrActivity extends Activity implements SurfaceHolder.Ca
             Log.w(TAG, "Failed to pass manual server IP to native layer", error);
         }
 
-        String pairingPin = resolvePairingPin();
-        if (!pairingPin.isEmpty()) {
-            Log.i(TAG, "Applying ALVR pairing PIN");
-        } else {
-            Log.w(TAG, "No ALVR pairing PIN configured; direct IP+PIN connection will wait");
-        }
+        String clientHostname = resolveClientHostname();
+        Log.i(TAG, "Applying ALVR client hostname: " + clientHostname);
         try {
-            if (!nativeSetPairingPin(pairingPin)) {
-                Log.w(TAG, "Pairing PIN rejected by native layer");
+            if (!nativeSetClientHostname(clientHostname)) {
+                Log.w(TAG, "Client hostname rejected by native layer: " + clientHostname);
             }
         } catch (Throwable error) {
-            Log.w(TAG, "Failed to pass pairing PIN to native layer", error);
+            Log.w(TAG, "Failed to pass client hostname to native layer", error);
         }
 
         if (!nativeStart(holder.getSurface())) {

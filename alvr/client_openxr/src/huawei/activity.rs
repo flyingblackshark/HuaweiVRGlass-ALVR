@@ -4,7 +4,7 @@ use alvr_common::{error, info, warn};
 use jni::{
     EnvUnowned,
     objects::{Global, JObject, JString},
-    sys::{JNI_FALSE, JNI_TRUE, jboolean, jlong},
+    sys::{JNI_FALSE, JNI_TRUE, jboolean, jint, jlong},
 };
 #[cfg(target_os = "android")]
 use std::sync::{
@@ -366,32 +366,156 @@ pub extern "system" fn Java_com_lht_huaweivr_alvr_HuaweiVrActivity_nativeSetManu
 }
 
 #[cfg(target_os = "android")]
+const PAIR_STATUS_TRUSTED: jint = 0;
+#[cfg(target_os = "android")]
+const PAIR_STATUS_PIN_REQUIRED: jint = 1;
+#[cfg(target_os = "android")]
+const PAIR_STATUS_PENDING_TRUST: jint = 2;
+#[cfg(target_os = "android")]
+const PAIR_STATUS_INVALID_PIN: jint = 3;
+#[cfg(target_os = "android")]
+const PAIR_STATUS_ALREADY_CONNECTED: jint = 4;
+#[cfg(target_os = "android")]
+const PAIR_STATUS_INVALID_REQUEST: jint = 5;
+#[cfg(target_os = "android")]
+const PAIR_STATUS_INVALID_ADDRESS: jint = -1;
+#[cfg(target_os = "android")]
+const PAIR_STATUS_UNREACHABLE: jint = -2;
+
+#[cfg(target_os = "android")]
+fn direct_response_to_jint(response: alvr_client_core::DirectConnectResponse) -> jint {
+    match response {
+        alvr_client_core::DirectConnectResponse::Accepted => PAIR_STATUS_TRUSTED,
+        alvr_client_core::DirectConnectResponse::PinRequired => PAIR_STATUS_PIN_REQUIRED,
+        alvr_client_core::DirectConnectResponse::PendingTrust => PAIR_STATUS_PENDING_TRUST,
+        alvr_client_core::DirectConnectResponse::InvalidPin => PAIR_STATUS_INVALID_PIN,
+        alvr_client_core::DirectConnectResponse::AlreadyConnected => PAIR_STATUS_ALREADY_CONNECTED,
+        alvr_client_core::DirectConnectResponse::InvalidRequest(_) => PAIR_STATUS_INVALID_REQUEST,
+    }
+}
+
+#[cfg(target_os = "android")]
 #[unsafe(no_mangle)]
-pub extern "system" fn Java_com_lht_huaweivr_alvr_HuaweiVrActivity_nativeSetPairingPin<'local>(
+pub extern "system" fn Java_com_lht_huaweivr_alvr_HuaweiVrActivity_nativeSetClientHostname<
+    'local,
+>(
     mut unowned_env: EnvUnowned<'local>,
     _activity: JObject<'local>,
-    pairing_pin: JString<'local>,
+    hostname: JString<'local>,
 ) -> jboolean {
     alvr_client_core::init_logging();
     let outcome = unowned_env.with_env(|_env| -> Result<jboolean, jni::errors::Error> {
-        let raw = if pairing_pin.is_null() {
+        let raw = if hostname.is_null() {
+            String::new()
+        } else {
+            hostname.to_string()
+        };
+
+        match alvr_client_core::set_client_hostname(&raw) {
+            Ok(configured) => {
+                info!("[HVR-DIAG] Client hostname configured: {configured}");
+                Ok(JNI_TRUE)
+            }
+            Err(error) => {
+                error!("[HVR-DIAG] Invalid client hostname '{raw}': {error}");
+                Ok(JNI_FALSE)
+            }
+        }
+    });
+    outcome.resolve::<jni::errors::ThrowRuntimeExAndDefault>()
+}
+
+#[cfg(target_os = "android")]
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_lht_huaweivr_alvr_HuaweiVrLauncherActivity_nativeCheckPairingStatus<
+    'local,
+>(
+    mut unowned_env: EnvUnowned<'local>,
+    _activity: JObject<'local>,
+    server_address: JString<'local>,
+    hostname: JString<'local>,
+) -> jint {
+    alvr_client_core::init_logging();
+    let outcome = unowned_env.with_env(|_env| -> Result<jint, jni::errors::Error> {
+        let raw_addr = if server_address.is_null() {
+            String::new()
+        } else {
+            server_address.to_string()
+        };
+        let raw_hostname = if hostname.is_null() {
+            String::new()
+        } else {
+            hostname.to_string()
+        };
+
+        let Ok(Some(target_addr)) = alvr_client_core::parse_manual_server_addr(&raw_addr) else {
+            return Ok(PAIR_STATUS_INVALID_ADDRESS);
+        };
+
+        match alvr_client_core::check_direct_pairing_status(target_addr, &raw_hostname) {
+            Ok(response) => Ok(direct_response_to_jint(response)),
+            Err(err) => {
+                warn!("[HVR-DIAG] Pairing status check to {target_addr} failed: {err}");
+                Ok(PAIR_STATUS_UNREACHABLE)
+            }
+        }
+    });
+    outcome.resolve::<jni::errors::ThrowRuntimeExAndDefault>()
+}
+
+#[cfg(target_os = "android")]
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_lht_huaweivr_alvr_HuaweiVrLauncherActivity_nativeSubmitPairingPin<
+    'local,
+>(
+    mut unowned_env: EnvUnowned<'local>,
+    _activity: JObject<'local>,
+    server_address: JString<'local>,
+    hostname: JString<'local>,
+    display_name: JString<'local>,
+    pairing_pin: JString<'local>,
+) -> jint {
+    alvr_client_core::init_logging();
+    let outcome = unowned_env.with_env(|_env| -> Result<jint, jni::errors::Error> {
+        let raw_addr = if server_address.is_null() {
+            String::new()
+        } else {
+            server_address.to_string()
+        };
+        let raw_hostname = if hostname.is_null() {
+            String::new()
+        } else {
+            hostname.to_string()
+        };
+        let raw_display_name = if display_name.is_null() {
+            String::new()
+        } else {
+            display_name.to_string()
+        };
+        let raw_pin = if pairing_pin.is_null() {
             String::new()
         } else {
             pairing_pin.to_string()
         };
 
-        match alvr_client_core::set_pairing_pin(Some(&raw)) {
-            Ok(Some(_)) => {
-                info!("[HVR-DIAG] Pairing PIN configured");
-                Ok(JNI_TRUE)
-            }
-            Ok(None) => {
-                info!("[HVR-DIAG] Pairing PIN cleared");
-                Ok(JNI_TRUE)
-            }
-            Err(error) => {
-                error!("[HVR-DIAG] Invalid pairing PIN: {error}");
-                Ok(JNI_FALSE)
+        let Ok(Some(target_addr)) = alvr_client_core::parse_manual_server_addr(&raw_addr) else {
+            return Ok(PAIR_STATUS_INVALID_ADDRESS);
+        };
+
+        match alvr_client_core::submit_direct_pairing_pin(
+            target_addr,
+            &raw_hostname,
+            &raw_display_name,
+            &raw_pin,
+        ) {
+            Ok(response) => Ok(direct_response_to_jint(response)),
+            Err(err) => {
+                warn!("[HVR-DIAG] Pairing PIN submit to {target_addr} failed: {err}");
+                if err.contains("PIN") {
+                    Ok(PAIR_STATUS_INVALID_PIN)
+                } else {
+                    Ok(PAIR_STATUS_UNREACHABLE)
+                }
             }
         }
     });
