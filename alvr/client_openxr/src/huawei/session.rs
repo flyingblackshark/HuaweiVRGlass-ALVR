@@ -1,4 +1,7 @@
-use super::{HUAWEI_REFRESH_RATE_HZ, activity, input, orthogonal_views_preserving_fov, runtime};
+use super::{
+    HUAWEI_REFRESH_RATE_HZ, activity, input, orthogonal_views_preserving_fov, runtime,
+    should_recreate_decoder,
+};
 use crate::{
     interaction::{self, InteractionContext, InteractionSourcesConfig},
     stream::{FrameTelemetryState, ParsedStreamConfig, compute_vsync_queue},
@@ -163,7 +166,7 @@ pub fn run(native_window: *mut c_void) {
     );
 
     let mut stream_renderer: Option<HuaweiStreamRenderer> = None;
-    let mut decoder_source: Option<VideoDecoderSource> = None;
+    let mut decoder: Option<(VideoDecoderConfig, VideoDecoderSource)> = None;
     let mut stream_config: Option<ParsedStreamConfig> = None;
     let mut session_running = false;
     let mut event_storage = xr::EventDataBuffer::new();
@@ -235,6 +238,7 @@ pub fn run(native_window: *mut c_void) {
                     lobby_renderer.update_hud_message(&message);
                 }
                 ClientCoreEvent::StreamingStarted(config) => {
+                    decoder = None;
                     let parsed = ParsedStreamConfig::new(&config);
                     let resolution = alvr_graphics::compute_target_view_resolution(
                         parsed.view_resolution,
@@ -259,7 +263,7 @@ pub fn run(native_window: *mut c_void) {
                     frame_telemetry.reset();
                 }
                 ClientCoreEvent::StreamingStopped => {
-                    decoder_source = None;
+                    decoder = None;
                     stream_renderer = None;
                     stream_config = None;
                     head_velocity_estimator.reset();
@@ -292,21 +296,24 @@ pub fn run(native_window: *mut c_void) {
                     }
                 }
                 ClientCoreEvent::DecoderConfig { codec, config_nal } => {
-                    if let Some(renderer) = &stream_renderer {
-                        renderer.clear_hardware_buffer_cache();
-                    }
-                    frame_telemetry.reset();
                     if let Some(cfg) = &stream_config {
-                        match video_decoder::create_decoder(
-                            VideoDecoderConfig {
-                                codec,
-                                force_software_decoder: cfg.force_software_decoder,
-                                max_buffering_frames: cfg.max_buffering_frames,
-                                buffering_history_weight: cfg.buffering_history_weight,
-                                options: cfg.decoder_options.clone(),
-                                config_buffer: config_nal,
-                            },
-                            {
+                        let new_config = VideoDecoderConfig {
+                            codec,
+                            force_software_decoder: cfg.force_software_decoder,
+                            max_buffering_frames: cfg.max_buffering_frames,
+                            buffering_history_weight: cfg.buffering_history_weight,
+                            options: cfg.decoder_options.clone(),
+                            config_buffer: config_nal,
+                        };
+
+                        if should_recreate_decoder(
+                            decoder.as_ref().map(|(config, _)| config),
+                            &new_config,
+                        ) {
+                            if let Some(renderer) = &stream_renderer {
+                                renderer.clear_hardware_buffer_cache();
+                            }
+                            match video_decoder::create_decoder(new_config.clone(), {
                                 let core_ctx = Arc::clone(&core_ctx);
                                 move |res| match res {
                                     Ok(ts) => core_ctx.report_frame_decoded(ts),
@@ -314,21 +321,22 @@ pub fn run(native_window: *mut c_void) {
                                         core_ctx.report_fatal_decoder_error(&err.to_string())
                                     }
                                 }
-                            },
-                        ) {
-                            Ok((mut sink, source)) => {
-                                core_ctx.set_decoder_input_callback(Box::new(
-                                    move |timestamp, buffer| -> bool {
-                                        sink.push_nal(timestamp, buffer)
-                                    },
-                                ));
-                                decoder_source = Some(source);
-                            }
-                            Err(err) => {
-                                decoder_source = None;
-                                core_ctx.report_fatal_decoder_error(&format!(
-                                    "Failed to initialize video decoder: {err:#}"
-                                ));
+                            }) {
+                                Ok((mut sink, source)) => {
+                                    decoder = Some((new_config, source));
+                                    frame_telemetry.reset();
+                                    core_ctx.set_decoder_input_callback(Box::new(
+                                        move |timestamp, buffer| -> bool {
+                                            sink.push_nal(timestamp, buffer)
+                                        },
+                                    ));
+                                }
+                                Err(err) => {
+                                    decoder = None;
+                                    core_ctx.report_fatal_decoder_error(&format!(
+                                        "Failed to initialize video decoder: {err:#}"
+                                    ));
+                                }
                             }
                         }
                     }
@@ -407,16 +415,16 @@ pub fn run(native_window: *mut c_void) {
         }
 
         let frame_poll_deadline = Instant::now() + frame_interval.mul_f32(0.8);
-        let (frame_timestamp, hardware_buffer, should_report_frame) =
-            if let Some(source) = &mut decoder_source
-                && let Some(frame) = source.get_frame_until(frame_poll_deadline)
-            {
-                let should_report = frame_telemetry.should_report(frame.timestamp, frame.is_reused)
-                    && !frame.buffer_ptr.is_null();
-                (frame.timestamp, frame.buffer_ptr, should_report)
-            } else {
-                (display_time, ptr::null_mut(), false)
-            };
+        let (frame_timestamp, hardware_buffer, should_report_frame) = if let Some((_, source)) =
+            &mut decoder
+            && let Some(frame) = source.get_frame_until(frame_poll_deadline)
+        {
+            let should_report = frame_telemetry.should_report(frame.timestamp, frame.is_reused)
+                && !frame.buffer_ptr.is_null();
+            (frame.timestamp, frame.buffer_ptr, should_report)
+        } else {
+            (display_time, ptr::null_mut(), false)
+        };
 
         if stream_renderer.is_some() {
             let int_ctx = interaction_context.read();
