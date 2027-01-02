@@ -346,7 +346,7 @@ impl ThermalStatus {
     }
 
     pub const fn is_elevated(self) -> bool {
-        (self as u8) >= (Self::Moderate as u8)
+        (self as u8) >= (Self::Light as u8)
     }
 }
 
@@ -557,6 +557,10 @@ mod tests {
             Some(ThermalStatus::None)
         );
         assert_eq!(
+            ThermalStatus::from_android_status(1),
+            Some(ThermalStatus::Light)
+        );
+        assert_eq!(
             ThermalStatus::from_android_status(2),
             Some(ThermalStatus::Moderate)
         );
@@ -568,7 +572,7 @@ mod tests {
         assert_eq!(ThermalStatus::from_android_status(7), None);
 
         assert!(!ThermalStatus::None.is_elevated());
-        assert!(!ThermalStatus::Light.is_elevated());
+        assert!(ThermalStatus::Light.is_elevated());
         assert!(ThermalStatus::Moderate.is_elevated());
         assert!(ThermalStatus::Severe.is_elevated());
         assert!(ThermalStatus::Shutdown > ThermalStatus::Moderate);

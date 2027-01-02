@@ -51,11 +51,47 @@ pub fn huawei_vr_glass_modifiers() -> Vec<PresetModifier> {
         ),
         num_modifier("session_settings.video.preferred_fps", "70.0"),
         string_modifier("session_settings.video.preferred_codec.variant", "H264"),
-        string_modifier(
-            "session_settings.video.bitrate.mode.variant",
-            "ConstantMbps",
+        string_modifier("session_settings.video.bitrate.mode.variant", "Adaptive"),
+        num_modifier(
+            "session_settings.video.bitrate.mode.Adaptive.saturation_multiplier",
+            "0.95",
         ),
-        num_modifier("session_settings.video.bitrate.mode.ConstantMbps", "14"),
+        bool_modifier(
+            "session_settings.video.bitrate.mode.Adaptive.max_throughput_mbps.enabled",
+            true,
+        ),
+        num_modifier(
+            "session_settings.video.bitrate.mode.Adaptive.max_throughput_mbps.content",
+            "14",
+        ),
+        bool_modifier(
+            "session_settings.video.bitrate.mode.Adaptive.min_throughput_mbps.enabled",
+            true,
+        ),
+        num_modifier(
+            "session_settings.video.bitrate.mode.Adaptive.min_throughput_mbps.content",
+            "4",
+        ),
+        bool_modifier(
+            "session_settings.video.bitrate.mode.Adaptive.max_network_latency_ms.enabled",
+            false,
+        ),
+        bool_modifier(
+            "session_settings.video.bitrate.mode.Adaptive.decoder_latency_limiter.enabled",
+            true,
+        ),
+        num_modifier(
+            "session_settings.video.bitrate.mode.Adaptive.decoder_latency_limiter.content.max_decoder_latency_ms",
+            "20",
+        ),
+        num_modifier(
+            "session_settings.video.bitrate.mode.Adaptive.decoder_latency_limiter.content.latency_overstep_frames",
+            "30",
+        ),
+        num_modifier(
+            "session_settings.video.bitrate.mode.Adaptive.decoder_latency_limiter.content.latency_overstep_multiplier",
+            "0.9",
+        ),
         bool_modifier("session_settings.video.foveated_encoding.enabled", true),
         num_modifier(
             "session_settings.video.foveated_encoding.content.center_size.content[0]",
@@ -166,7 +202,7 @@ pub fn device_preset_schema() -> PresetSchemaNode {
         name: "Device preset".into(),
         strings: HashMap::from([(
             "help".into(),
-            "Select Huawei VR Glass to apply the verified 1.0x scale, 70 Hz, H.264, 14 Mbps, TCP, 1-frame buffering, and balanced foveated encoding profile.".into(),
+            "Select Huawei VR Glass to apply the verified 1.0x scale, 70 Hz, H.264, adaptive 4-14 Mbps with decoder latency limiting, TCP, 1-frame buffering, and balanced foveated encoding profile.".into(),
         )]),
         flags: HashSet::from(["steamvr-restart".into()]),
         options: vec![
@@ -206,7 +242,15 @@ mod tests {
         assert_eq!(settings.video.preferred_codec, CodecType::H264);
         assert!(matches!(
             settings.video.bitrate.mode,
-            BitrateMode::ConstantMbps(14)
+            BitrateMode::Adaptive {
+                max_throughput_mbps: Switch::Enabled(14),
+                min_throughput_mbps: Switch::Enabled(4),
+                max_network_latency_ms: Switch::Disabled,
+                decoder_latency_limiter: Switch::Enabled(ref limiter),
+                ..
+            } if limiter.max_decoder_latency_ms == 20
+                && limiter.latency_overstep_frames == 30
+                && (limiter.latency_overstep_multiplier - 0.9).abs() < f32::EPSILON
         ));
         assert!(matches!(
             settings.video.foveated_encoding,

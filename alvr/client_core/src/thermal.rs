@@ -4,11 +4,83 @@ use alvr_packets::{ClientControlPacket, ThermalStatePayload};
 use alvr_sockets::StreamSender;
 use alvr_system_info::ThermalStatus;
 use std::{
-    collections::HashMap,
+    collections::{HashMap, VecDeque},
+    sync::LazyLock,
     time::{Duration, Instant},
 };
 
 const DEFAULT_RECOVERY_HYSTERESIS: Duration = Duration::from_secs(15);
+const MAX_PENDING_ANDROID_THERMAL_EVENTS: usize = 32;
+
+#[derive(Default)]
+struct AndroidThermalBridge {
+    listener_registered: bool,
+    latest_status: Option<ThermalStatus>,
+    pending_transitions: VecDeque<ThermalStatus>,
+}
+
+impl AndroidThermalBridge {
+    fn set_listener_registered(&mut self, registered: bool) {
+        self.listener_registered = registered;
+    }
+
+    fn is_listener_registered(&self) -> bool {
+        self.listener_registered
+    }
+
+    fn push_status(&mut self, status: ThermalStatus) {
+        self.latest_status = Some(status);
+        if self.pending_transitions.len() >= MAX_PENDING_ANDROID_THERMAL_EVENTS {
+            self.pending_transitions.pop_front();
+        }
+        self.pending_transitions.push_back(status);
+    }
+
+    fn drain_pending(&mut self) -> Vec<ThermalStatus> {
+        self.pending_transitions.drain(..).collect()
+    }
+
+    fn discard_pending(&mut self) {
+        self.pending_transitions.clear();
+    }
+
+    fn latest_status(&self) -> Option<ThermalStatus> {
+        self.latest_status
+    }
+}
+
+static ANDROID_THERMAL_BRIDGE: LazyLock<Mutex<AndroidThermalBridge>> =
+    LazyLock::new(|| Mutex::new(AndroidThermalBridge::default()));
+
+pub fn set_android_thermal_listener_registered(registered: bool) {
+    ANDROID_THERMAL_BRIDGE
+        .lock()
+        .set_listener_registered(registered);
+}
+
+#[cfg_attr(not(target_os = "android"), allow(dead_code))]
+pub fn is_android_thermal_listener_registered() -> bool {
+    ANDROID_THERMAL_BRIDGE.lock().is_listener_registered()
+}
+
+pub fn report_android_thermal_status(status: ThermalStatus) {
+    ANDROID_THERMAL_BRIDGE.lock().push_status(status);
+}
+
+#[cfg_attr(not(target_os = "android"), allow(dead_code))]
+pub fn drain_android_thermal_transitions() -> Vec<ThermalStatus> {
+    ANDROID_THERMAL_BRIDGE.lock().drain_pending()
+}
+
+#[cfg_attr(not(target_os = "android"), allow(dead_code))]
+pub fn discard_pending_android_thermal_transitions() {
+    ANDROID_THERMAL_BRIDGE.lock().discard_pending();
+}
+
+#[cfg_attr(not(target_os = "android"), allow(dead_code))]
+pub fn latest_android_thermal_status() -> Option<ThermalStatus> {
+    ANDROID_THERMAL_BRIDGE.lock().latest_status()
+}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ThermalAlert {
@@ -221,35 +293,57 @@ mod tests {
     use super::*;
 
     #[test]
-    fn android_thermal_below_moderate_is_silent() {
-        let mut monitor = ThermalMonitor::default();
+    fn android_thermal_light_escalates_and_recovers_with_hysteresis() {
+        let mut monitor = ThermalMonitor::with_recovery_hysteresis(Duration::from_secs(15));
         let t0 = Instant::now();
         assert_eq!(
             monitor.record_android_status_at(ThermalStatus::None, t0),
             None
         );
-        assert_eq!(
-            monitor.record_android_status_at(ThermalStatus::Light, t0 + Duration::from_secs(5)),
-            None
-        );
+
+        // Escalation to LIGHT is immediate and emits a server alert.
+        let light = monitor
+            .record_android_status_at(ThermalStatus::Light, t0 + Duration::from_secs(5))
+            .expect("LIGHT transition should alert");
+        assert_eq!(light.level, LogSeverity::Info);
+        assert_eq!(light.status, ThermalStatus::Light);
+        assert_eq!(light.source, "android");
+        assert!(light.message.contains("NONE -> LIGHT"));
+        assert_eq!(monitor.current_status(), ThermalStatus::Light);
+
+        // Repeated LIGHT is deduplicated.
         assert_eq!(
             monitor.record_android_status_at(ThermalStatus::Light, t0 + Duration::from_secs(10)),
             None
         );
+
+        // Recovery to NONE within hysteresis window (< 15s since escalation at t=5s) is suppressed.
         assert_eq!(
             monitor.record_android_status_at(ThermalStatus::None, t0 + Duration::from_secs(15)),
             None
         );
+        assert_eq!(monitor.current_status(), ThermalStatus::Light);
+
+        // Recovery to NONE after hysteresis window (>= 15s since t=5s) emits an Info recovery alert.
+        let recovered = monitor
+            .record_android_status_at(ThermalStatus::None, t0 + Duration::from_secs(20))
+            .expect("recovery from LIGHT to NONE after hysteresis should alert");
+        assert_eq!(recovered.level, LogSeverity::Info);
+        assert_eq!(recovered.status, ThermalStatus::None);
+        assert!(recovered.message.contains("LIGHT -> NONE"));
+        assert_eq!(monitor.current_status(), ThermalStatus::None);
     }
 
     #[test]
     fn android_thermal_transitions_escalate_recover_with_hysteresis() {
         let mut monitor = ThermalMonitor::with_recovery_hysteresis(Duration::from_secs(15));
         let t0 = Instant::now();
-        assert_eq!(
-            monitor.record_android_status_at(ThermalStatus::Light, t0),
-            None
-        );
+        let initial_light = monitor
+            .record_android_status_at(ThermalStatus::Light, t0)
+            .expect("initial LIGHT status should alert");
+        assert_eq!(initial_light.level, LogSeverity::Info);
+        assert_eq!(initial_light.status, ThermalStatus::Light);
+        assert!(initial_light.message.contains("UNKNOWN -> LIGHT"));
 
         // Escalation to MODERATE is immediate.
         let alert = monitor
@@ -296,6 +390,41 @@ mod tests {
         assert_eq!(re_escalate.level, LogSeverity::Warning);
         assert_eq!(re_escalate.status, ThermalStatus::Moderate);
         assert!(re_escalate.message.contains("LIGHT -> MODERATE"));
+    }
+
+    #[test]
+    fn android_thermal_bridge_queues_bounds_and_tracks_listener_state() {
+        let mut bridge = AndroidThermalBridge::default();
+        assert!(!bridge.is_listener_registered());
+        assert_eq!(bridge.latest_status(), None);
+
+        bridge.set_listener_registered(true);
+        assert!(bridge.is_listener_registered());
+
+        bridge.push_status(ThermalStatus::Light);
+        bridge.push_status(ThermalStatus::Moderate);
+        assert_eq!(bridge.latest_status(), Some(ThermalStatus::Moderate));
+        assert_eq!(
+            bridge.drain_pending(),
+            vec![ThermalStatus::Light, ThermalStatus::Moderate]
+        );
+        assert!(bridge.drain_pending().is_empty());
+
+        for _ in 0..(MAX_PENDING_ANDROID_THERMAL_EVENTS + 5) {
+            bridge.push_status(ThermalStatus::Light);
+        }
+        bridge.push_status(ThermalStatus::Severe);
+        let drained = bridge.drain_pending();
+        assert_eq!(drained.len(), MAX_PENDING_ANDROID_THERMAL_EVENTS);
+        assert_eq!(drained.last(), Some(&ThermalStatus::Severe));
+
+        bridge.push_status(ThermalStatus::None);
+        bridge.discard_pending();
+        assert!(bridge.drain_pending().is_empty());
+        assert_eq!(bridge.latest_status(), Some(ThermalStatus::None));
+
+        bridge.set_listener_registered(false);
+        assert!(!bridge.is_listener_registered());
     }
 
     #[test]
