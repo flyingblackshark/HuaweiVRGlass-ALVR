@@ -68,6 +68,49 @@ fn is_streaming(client_hostname: &str) -> bool {
         .is_some_and(|c| c.connection_state == ConnectionState::Streaming)
 }
 
+#[cfg(any(windows, test))]
+fn should_check_microphone_loopback(devices: &alvr_session::MicrophoneDevicesConfig) -> bool {
+    // VoiceMeeter and Custom devices may have arbitrary internal routing.
+    // Therefore, we cannot detect the loopback issue without knowing the routing.
+    matches!(
+        devices,
+        alvr_session::MicrophoneDevicesConfig::VAC | alvr_session::MicrophoneDevicesConfig::VBCable
+    )
+}
+
+#[cfg(any(windows, test))]
+fn run_windows_microphone_thread<D>(
+    devices: alvr_session::MicrophoneDevicesConfig,
+    game_audio_device: Option<&D>,
+    new_virtual_microphone_pair: impl FnOnce(
+        alvr_session::MicrophoneDevicesConfig,
+    ) -> alvr_common::anyhow::Result<(D, D)>,
+    is_same_device: impl FnOnce(&D, &D) -> bool,
+    on_source_ready: impl FnOnce(&D),
+    play_audio_loop: impl FnOnce(&D),
+) {
+    let check_loopback = should_check_microphone_loopback(&devices);
+
+    let (sink, source) = match new_virtual_microphone_pair(devices) {
+        Ok(pair) => pair,
+        Err(e) => {
+            error!("Failed to initialize virtual microphone: {e:#}");
+            return;
+        }
+    };
+
+    if check_loopback
+        && game_audio_device
+            .is_some_and(|game_audio_device| is_same_device(game_audio_device, &sink))
+    {
+        error!("Game audio and microphone cannot point to the same device!");
+        return;
+    }
+
+    on_source_ready(&source);
+    play_audio_loop(&sink);
+}
+
 pub fn align_foveation_center_shift(center_shift: f32, edge_size: f32, edge_ratio: f32) -> f32 {
     if !center_shift.is_finite()
         || !edge_size.is_finite()
@@ -1071,32 +1114,15 @@ fn connection_pipeline(
     let game_audio_sample_rate = 44100;
 
     #[cfg(target_os = "windows")]
-    let game_audio_sample_rate =
+    let (game_audio_sample_rate, game_audio_device) =
         if let Switch::Enabled(game_audio_config) = &initial_settings.audio.game_audio {
             let game_audio_device =
                 alvr_audio::new_output(game_audio_config.device.as_ref()).to_con()?;
+            let sample_rate = alvr_audio::input_sample_rate(&game_audio_device).to_con()?;
 
-            if let Switch::Enabled(microphone_config) = &initial_settings.audio.microphone
-                && matches!(
-                    microphone_config.devices,
-                    alvr_session::MicrophoneDevicesConfig::VAC
-                        | alvr_session::MicrophoneDevicesConfig::VBCable
-                )
-            {
-                let (sink, _) =
-                    alvr_audio::new_virtual_microphone_pair(microphone_config.devices.clone())
-                        .to_con()?;
-
-                // VoiceMeeter and Custom devices may have arbitrary internal routing.
-                // Therefore, we cannot detect the loopback issue without knowing the routing.
-                if alvr_audio::is_same_device(&game_audio_device, &sink) {
-                    con_bail!("Game audio and microphone cannot point to the same device!");
-                }
-            }
-
-            alvr_audio::input_sample_rate(&game_audio_device).to_con()?
+            (sample_rate, Some(game_audio_device))
         } else {
-            0
+            (0, None)
         };
 
     dbg_connection!("connection_pipeline: send streaming config");
@@ -1290,36 +1316,68 @@ fn connection_pipeline(
     let microphone_thread = if let Switch::Enabled(config) =
         initial_settings.audio.microphone.clone()
     {
-        #[allow(unused_variables)]
-        let (sink, source) = alvr_audio::new_virtual_microphone_pair(config.devices).to_con()?;
-
         #[cfg(windows)]
-        if let Ok(id) = alvr_audio::get_windows_device_id(&source) {
-            ctx.events_sender
-                .send(ServerCoreEvent::SetOpenvrProperty {
-                    device_id: *alvr_common::HEAD_ID,
-                    prop: alvr_session::OpenvrProperty {
-                        key: alvr_session::OpenvrPropKey::AudioDefaultRecordingDeviceIdString,
-                        value: id,
-                    },
-                })
-                .ok();
-        }
-
+        let ctx = Arc::clone(&ctx);
         let client_hostname = client_hostname.clone();
 
         thread::spawn(move || {
-            alvr_common::show_err(alvr_audio::play_audio_loop(
-                {
-                    let client_hostname = client_hostname.clone();
-                    move || is_streaming(&client_hostname)
+            #[cfg(windows)]
+            run_windows_microphone_thread(
+                config.devices,
+                game_audio_device.as_ref(),
+                alvr_audio::new_virtual_microphone_pair,
+                alvr_audio::is_same_device,
+                |source| {
+                    if let Ok(id) = alvr_audio::get_windows_device_id(source) {
+                        ctx.events_sender
+                            .send(ServerCoreEvent::SetOpenvrProperty {
+                                device_id: *alvr_common::HEAD_ID,
+                                prop: alvr_session::OpenvrProperty {
+                                    key: alvr_session::OpenvrPropKey::AudioDefaultRecordingDeviceIdString,
+                                    value: id,
+                                },
+                            })
+                            .ok();
+                    }
                 },
-                &sink,
-                1,
-                streaming_caps.microphone_sample_rate,
-                config.buffering,
-                &mut microphone_receiver,
-            ));
+                |sink| {
+                    alvr_common::show_err(alvr_audio::play_audio_loop(
+                        {
+                            let client_hostname = client_hostname.clone();
+                            move || is_streaming(&client_hostname)
+                        },
+                        sink,
+                        1,
+                        streaming_caps.microphone_sample_rate,
+                        config.buffering,
+                        &mut microphone_receiver,
+                    ));
+                },
+            );
+
+            #[cfg(not(windows))]
+            {
+                let (sink, _source) = match alvr_audio::new_virtual_microphone_pair(config.devices)
+                {
+                    Ok(pair) => pair,
+                    Err(e) => {
+                        error!("Failed to initialize virtual microphone: {e:#}");
+                        return;
+                    }
+                };
+
+                alvr_common::show_err(alvr_audio::play_audio_loop(
+                    {
+                        let client_hostname = client_hostname.clone();
+                        move || is_streaming(&client_hostname)
+                    },
+                    &sink,
+                    1,
+                    streaming_caps.microphone_sample_rate,
+                    config.buffering,
+                    &mut microphone_receiver,
+                ));
+            }
         })
     } else {
         thread::spawn(|| ())
@@ -2056,5 +2114,185 @@ mod direct_pin_tests {
         );
 
         server_thread.join().unwrap();
+    }
+}
+
+#[cfg(test)]
+mod windows_microphone_tests {
+    use super::*;
+    use alvr_common::anyhow::bail;
+    use alvr_session::{CustomAudioDeviceConfig, MicrophoneDevicesConfig};
+    use std::sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    };
+
+    #[test]
+    fn vac_and_vbcable_same_device_skips_recording_prop_and_play_loop() {
+        for devices in [
+            MicrophoneDevicesConfig::VAC,
+            MicrophoneDevicesConfig::VBCable,
+        ] {
+            let mut same_checked = false;
+            let mut source_ready_called = false;
+            let mut play_called = false;
+
+            run_windows_microphone_thread(
+                devices,
+                Some(&"shared-sink"),
+                |_| Ok(("shared-sink", "mic-source")),
+                |game, sink| {
+                    same_checked = true;
+                    game == sink
+                },
+                |_| source_ready_called = true,
+                |_| play_called = true,
+            );
+
+            assert!(same_checked);
+            assert!(!source_ready_called);
+            assert!(!play_called);
+        }
+    }
+
+    #[test]
+    fn vac_and_vbcable_distinct_devices_runs_recording_prop_and_play_loop() {
+        for devices in [
+            MicrophoneDevicesConfig::VAC,
+            MicrophoneDevicesConfig::VBCable,
+        ] {
+            let mut same_checked = false;
+            let mut recorded_source = None;
+            let mut played_sink = None;
+
+            run_windows_microphone_thread(
+                devices,
+                Some(&"speakers"),
+                |_| Ok(("vac-sink", "vac-source")),
+                |game, sink| {
+                    same_checked = true;
+                    game == sink
+                },
+                |source| recorded_source = Some(*source),
+                |sink| played_sink = Some(*sink),
+            );
+
+            assert!(same_checked);
+            assert_eq!(recorded_source, Some("vac-source"));
+            assert_eq!(played_sink, Some("vac-sink"));
+        }
+    }
+
+    #[test]
+    fn disabled_game_audio_skips_loopback_check_and_plays() {
+        let mut same_checked = false;
+        let mut source_ready_called = false;
+        let mut play_called = false;
+
+        run_windows_microphone_thread(
+            MicrophoneDevicesConfig::VAC,
+            None::<&&str>,
+            |_| Ok(("vac-sink", "vac-source")),
+            |_, _| {
+                same_checked = true;
+                true
+            },
+            |_| source_ready_called = true,
+            |_| play_called = true,
+        );
+
+        assert!(!same_checked);
+        assert!(source_ready_called);
+        assert!(play_called);
+    }
+
+    #[test]
+    fn voicemeeter_custom_and_automatic_bypass_loopback_check() {
+        let configs = [
+            MicrophoneDevicesConfig::VoiceMeeter,
+            MicrophoneDevicesConfig::VoiceMeeterAux,
+            MicrophoneDevicesConfig::VoiceMeeterVaio3,
+            MicrophoneDevicesConfig::Automatic,
+            MicrophoneDevicesConfig::Custom {
+                sink: CustomAudioDeviceConfig::Index(0),
+                source: CustomAudioDeviceConfig::Index(1),
+            },
+        ];
+
+        for devices in configs {
+            let mut same_checked = false;
+            let mut source_ready_called = false;
+            let mut play_called = false;
+
+            run_windows_microphone_thread(
+                devices,
+                Some(&"shared-sink"),
+                |_| Ok(("shared-sink", "mic-source")),
+                |_, _| {
+                    same_checked = true;
+                    true
+                },
+                |_| source_ready_called = true,
+                |_| play_called = true,
+            );
+
+            assert!(!same_checked);
+            assert!(source_ready_called);
+            assert!(play_called);
+        }
+    }
+
+    #[test]
+    fn microphone_pair_error_exits_cleanly() {
+        let mut same_checked = false;
+        let mut source_ready_called = false;
+        let mut play_called = false;
+
+        run_windows_microphone_thread(
+            MicrophoneDevicesConfig::VAC,
+            Some(&"speakers"),
+            |_| -> alvr_common::anyhow::Result<(&str, &str)> {
+                bail!("virtual microphone driver missing")
+            },
+            |_, _| {
+                same_checked = true;
+                false
+            },
+            |_| source_ready_called = true,
+            |_| play_called = true,
+        );
+
+        assert!(!same_checked);
+        assert!(!source_ready_called);
+        assert!(!play_called);
+    }
+
+    #[test]
+    fn slow_microphone_enumeration_does_not_block_spawn_caller() {
+        let started = Instant::now();
+        let play_called = Arc::new(AtomicBool::new(false));
+        let play_called_bg = Arc::clone(&play_called);
+
+        let handle = thread::spawn(move || {
+            run_windows_microphone_thread(
+                MicrophoneDevicesConfig::VAC,
+                Some(&"speakers"),
+                |_| {
+                    thread::sleep(Duration::from_secs(3));
+                    Ok(("vac-sink", "vac-source"))
+                },
+                |game, sink| game == sink,
+                |_| {},
+                |_| {
+                    play_called_bg.store(true, Ordering::SeqCst);
+                },
+            );
+        });
+
+        assert!(started.elapsed() < HANDSHAKE_ACTION_TIMEOUT);
+        assert!(started.elapsed() < KEEPALIVE_TIMEOUT);
+
+        handle.join().unwrap();
+        assert!(play_called.load(Ordering::SeqCst));
     }
 }
