@@ -8,6 +8,9 @@
 #include <d3d11.h>
 #include <dxgi1_6.h>
 #include <stdint.h>
+#include <wrl/client.h>
+#include <list>
+#include <mutex>
 #include <vector>
 #include <string>
 
@@ -21,6 +24,7 @@ class CD3DRender
 {
 public:
 	static constexpr int32_t AUTO_ADAPTER_INDEX = -1;
+	static constexpr size_t MAX_SHARED_TEXTURE_CACHE_SIZE = 16;
 
 	struct AdapterInfo
 	{
@@ -45,7 +49,9 @@ public:
 	bool GetAdapterInfo( AdapterInfo &info );
 	bool GetAdapterDesc( DXGI_ADAPTER_DESC *pAdapterDesc );
 	GpuVendor GetAdapterVendor();
-	ID3D11Texture2D *GetSharedTexture( HANDLE hSharedTexture );
+	Microsoft::WRL::ComPtr<ID3D11Texture2D> GetSharedTexture( HANDLE hSharedTexture );
+	void EvictSharedTexture( HANDLE hSharedTexture );
+	void ClearSharedTextureCache();
 
 	bool CreateSwapChain( HWND hWnd, const DXGI_RATIONAL &refreshRate );
 	void SetFullscreen( BOOL bFullscreen );
@@ -74,9 +80,10 @@ private:
 	struct SharedTextureEntry_t
 	{
 		HANDLE m_hSharedTexture;
-		ID3D11Texture2D *m_pTexture;
+		Microsoft::WRL::ComPtr<ID3D11Texture2D> m_pTexture;
 	};
-	typedef std::vector< SharedTextureEntry_t > SharedTextures_t;
+	typedef std::list< SharedTextureEntry_t > SharedTextures_t;
+	std::mutex m_sharedTextureCacheMutex;
 	SharedTextures_t m_SharedTextureCache;
 };
 

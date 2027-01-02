@@ -1,5 +1,7 @@
 #include "OvrDirectModeComponent.h"
 
+#include <vector>
+
 OvrDirectModeComponent::OvrDirectModeComponent(
     std::shared_ptr<CD3DRender> pD3DRender, std::shared_ptr<PoseHistory> poseHistory
 )
@@ -17,6 +19,14 @@ void OvrDirectModeComponent::CreateSwapTextureSet(
     const SwapTextureSetDesc_t* pSwapTextureSetDesc,
     SwapTextureSet_t* pOutSwapTextureSet
 ) {
+    if (pOutSwapTextureSet) {
+        *pOutSwapTextureSet = {};
+    }
+    if (!pSwapTextureSetDesc || !pOutSwapTextureSet) {
+        Error("CreateSwapTextureSet called with null argument");
+        return;
+    }
+
     Debug(
         "OvrDirectModeComponent::CreateSwapTextureSet pid=%d Format=%d %dx%d SampleCount=%d",
         unPid,
@@ -53,9 +63,8 @@ void OvrDirectModeComponent::CreateSwapTextureSet(
     // D3D11_RESOURCE_MISC_SHARED_NTHANDLE;
     SharedTextureDesc.MiscFlags = D3D11_RESOURCE_MISC_SHARED;
 
-    ProcessResource* processResource = new ProcessResource();
+    auto processResource = std::make_shared<ProcessResource>();
     processResource->pid = unPid;
-    m_swapchainIndices[processResource] = 0;
 
     for (int i = 0; i < 3; i++) {
         HRESULT hr = m_pD3DRender->GetDevice()->CreateTexture2D(
@@ -64,44 +73,42 @@ void OvrDirectModeComponent::CreateSwapTextureSet(
         // LogDriver("texture%d %p res:%d %s", i, texture[i], hr, GetDxErrorStr(hr).c_str());
         if (FAILED(hr)) {
             Error("CreateSwapTextureSet CreateTexture2D %p %ls", hr, GetErrorStr(hr).c_str());
-            m_swapchainIndices.erase(processResource);
-            delete processResource;
-            break;
+            return;
         }
 
-        IDXGIResource* pResource;
+        ComPtr<IDXGIResource> pResource;
         hr = processResource->textures[i]->QueryInterface(
-            __uuidof(IDXGIResource), (void**)&pResource
+            __uuidof(IDXGIResource), (void**)pResource.GetAddressOf()
         );
         if (FAILED(hr)) {
             Error("CreateSwapTextureSet QueryInterface %p %ls", hr, GetErrorStr(hr).c_str());
-            m_swapchainIndices.erase(processResource);
-            delete processResource;
-            break;
+            return;
         }
         // LogDriver("QueryInterface %p res:%d %s", pResource, hr, GetDxErrorStr(hr).c_str());
 
         hr = pResource->GetSharedHandle(&processResource->sharedHandles[i]);
         if (FAILED(hr)) {
             Error("CreateSwapTextureSet GetSharedHandle %p %ls", hr, GetErrorStr(hr).c_str());
-            m_swapchainIndices.erase(processResource);
-            delete processResource;
-            pResource->Release();
-            break;
+            return;
         }
         // LogDriver("GetSharedHandle %p res:%d %s", processResource->sharedHandles[i], hr,
         // GetDxErrorStr(hr).c_str());
 
-        m_handleMap.insert(
-            std::make_pair(processResource->sharedHandles[i], std::make_pair(processResource, i))
-        );
+        Debug("Created Texture %d %p", i, processResource->sharedHandles[i]);
+    }
 
+    {
+        std::lock_guard<std::mutex> lock(m_presentMutex);
+        for (int i = 0; i < 3; i++) {
+            m_handleMap.insert_or_assign(
+                processResource->sharedHandles[i], std::make_pair(processResource, i)
+            );
+        }
+    }
+
+    for (int i = 0; i < 3; i++) {
         pOutSwapTextureSet->rSharedTextureHandles[i]
             = (vr::SharedTextureHandle_t)processResource->sharedHandles[i];
-
-        pResource->Release();
-
-        Debug("Created Texture %d %p", i, processResource->sharedHandles[i]);
     }
     // m_processMap.insert(std::pair<uint32_t, ProcessResource *>(unPid, processResource));
 }
@@ -111,16 +118,28 @@ void OvrDirectModeComponent::CreateSwapTextureSet(
 void OvrDirectModeComponent::DestroySwapTextureSet(vr::SharedTextureHandle_t sharedTextureHandle) {
     Debug("OvrDirectModeComponent::DestroySwapTextureSet %p", sharedTextureHandle);
 
+    std::lock_guard<std::mutex> lock(m_presentMutex);
+
     auto it = m_handleMap.find((HANDLE)sharedTextureHandle);
     if (it != m_handleMap.end()) {
         // Release all reference (a bit forcible)
-        ProcessResource* p = it->second.first;
-        m_handleMap.erase(p->sharedHandles[0]);
-        m_handleMap.erase(p->sharedHandles[1]);
-        m_handleMap.erase(p->sharedHandles[2]);
-        m_swapchainIndices.erase(p);
-        delete p;
+        auto p = it->second.first;
+        for (int i = 0; i < 3; i++) {
+            if (m_pD3DRender) {
+                m_pD3DRender->EvictSharedTexture(p->sharedHandles[i]);
+            }
+            auto handleIt = m_handleMap.find(p->sharedHandles[i]);
+            if (handleIt != m_handleMap.end() && handleIt->second.first == p) {
+                m_handleMap.erase(handleIt);
+            }
+        }
+        if (m_handleMap.empty() && m_pD3DRender) {
+            m_pD3DRender->ClearSharedTextureCache();
+        }
     } else {
+        if (m_pD3DRender) {
+            m_pD3DRender->EvictSharedTexture((HANDLE)sharedTextureHandle);
+        }
         Debug("Requested to destroy not managing texture. handle:%p", sharedTextureHandle);
     }
 }
@@ -129,16 +148,20 @@ void OvrDirectModeComponent::DestroySwapTextureSet(vr::SharedTextureHandle_t sha
 void OvrDirectModeComponent::DestroyAllSwapTextureSets(uint32_t unPid) {
     Debug("OvrDirectModeComponent::DestroyAllSwapTextureSets pid=%d", unPid);
 
+    std::lock_guard<std::mutex> lock(m_presentMutex);
+
     for (auto it = m_handleMap.begin(); it != m_handleMap.end();) {
         if (it->second.first->pid == unPid) {
-            if (it->second.second == 0) {
-                m_swapchainIndices.erase(it->second.first);
-                delete it->second.first;
+            if (m_pD3DRender) {
+                m_pD3DRender->EvictSharedTexture(it->first);
             }
-            m_handleMap.erase(it++);
+            it = m_handleMap.erase(it);
         } else {
             ++it;
         }
+    }
+    if (m_handleMap.empty() && m_pD3DRender) {
+        m_pD3DRender->ClearSharedTextureCache();
     }
 }
 
@@ -148,12 +171,18 @@ void OvrDirectModeComponent::GetNextSwapTextureSetIndex(
 ) {
     Debug("OvrDirectModeComponent::GetNextSwapTextureSetIndex");
 
+    if (!sharedTextureHandles) {
+        return;
+    }
+
+    std::lock_guard<std::mutex> lock(m_presentMutex);
+
     for (int eye = 0; eye < 2; eye++) {
         auto it = m_handleMap.find((HANDLE)sharedTextureHandles[eye]);
         if (it == m_handleMap.end()) {
             continue;
         }
-        auto& idx = m_swapchainIndices[it->second.first];
+        auto& idx = it->second.first->swapchainIndex;
         idx = (idx + 1) % 3;
         if (pIndices) {
             (*pIndices)[eye] = idx;
@@ -212,13 +241,13 @@ void OvrDirectModeComponent::SubmitLayer(const SubmitLayerPerEye_t (&perEye)[2])
 void OvrDirectModeComponent::Present(vr::SharedTextureHandle_t syncTexture) {
     Debug("OvrDirectModeComponent::Present");
 
-    m_presentMutex.lock();
+    std::lock_guard<std::mutex> presentLock(m_presentMutex);
 
     ReportPresent(m_targetTimestampNs, 0);
 
     bool useMutex = true;
 
-    IDXGIKeyedMutex* pKeyedMutex = NULL;
+    ComPtr<IDXGIKeyedMutex> pKeyedMutex;
 
     uint32_t layerCount = m_submitLayer;
     m_submitLayer = 0;
@@ -228,7 +257,8 @@ void OvrDirectModeComponent::Present(vr::SharedTextureHandle_t syncTexture) {
         // return;
     }
 
-    ID3D11Texture2D* pSyncTexture = m_pD3DRender->GetSharedTexture((HANDLE)syncTexture);
+    HANDLE syncHandle = (HANDLE)syncTexture;
+    ComPtr<ID3D11Texture2D> pSyncTexture = m_pD3DRender->GetSharedTexture(syncHandle);
     if (!pSyncTexture) {
         LogPeriod(
             "SyncTextureNull",
@@ -236,7 +266,6 @@ void OvrDirectModeComponent::Present(vr::SharedTextureHandle_t syncTexture) {
             "vrcompositor. On multi-GPU systems, set video.adapter_index to 0 (or the adapter "
             "index used by vrcompositor) in ALVR settings."
         );
-        m_presentMutex.unlock();
         return;
     }
 
@@ -244,54 +273,109 @@ void OvrDirectModeComponent::Present(vr::SharedTextureHandle_t syncTexture) {
         // Access to shared texture must be wrapped in AcquireSync/ReleaseSync
         // to ensure the compositor has finished rendering to it before it gets used.
         // This enforces scheduling of work on the gpu between processes.
-        if (SUCCEEDED(pSyncTexture->QueryInterface(__uuidof(IDXGIKeyedMutex), (void**)&pKeyedMutex)
-            )) {
+        HRESULT qiHr = pSyncTexture->QueryInterface(
+            __uuidof(IDXGIKeyedMutex),
+            reinterpret_cast<void**>(pKeyedMutex.ReleaseAndGetAddressOf())
+        );
+        if (SUCCEEDED(qiHr) && pKeyedMutex) {
             DWORD timeoutMs = Settings_Instance()->m_acquireSyncTimeoutMs;
             if (timeoutMs == 0) {
                 timeoutMs = 50;
             }
             HRESULT hr = pKeyedMutex->AcquireSync(0, timeoutMs);
             if (hr != S_OK) {
-                const char* reason = "error";
-                uint64_t categoryDropped = 0;
-                if (hr == WAIT_TIMEOUT) {
-                    reason = "WAIT_TIMEOUT";
-                    categoryDropped = ++m_acquireSyncTimeoutCount;
-                } else if (hr == WAIT_ABANDONED) {
-                    reason = "WAIT_ABANDONED";
-                    categoryDropped = ++m_acquireSyncAbandonedCount;
-                } else {
-                    categoryDropped = ++m_acquireSyncErrorCount;
+                HRESULT initialHr = hr;
+                pKeyedMutex.Reset();
+                pSyncTexture.Reset();
+                m_pD3DRender->EvictSharedTexture(syncHandle);
+
+                // On WAIT_ABANDONED or non-timeout errors, attempt one immediate reopen
+                // and AcquireSync retry before dropping the frame. Do not retry on
+                // WAIT_TIMEOUT to avoid stalling SteamVR frame pacing.
+                if (initialHr != WAIT_TIMEOUT) {
+                    pSyncTexture = m_pD3DRender->GetSharedTexture(syncHandle);
+                    if (pSyncTexture) {
+                        HRESULT retryQiHr = pSyncTexture->QueryInterface(
+                            __uuidof(IDXGIKeyedMutex),
+                            reinterpret_cast<void**>(pKeyedMutex.ReleaseAndGetAddressOf())
+                        );
+                        if (SUCCEEDED(retryQiHr) && pKeyedMutex) {
+                            hr = pKeyedMutex->AcquireSync(0, timeoutMs);
+                            if (hr != S_OK) {
+                                pKeyedMutex.Reset();
+                                pSyncTexture.Reset();
+                                m_pD3DRender->EvictSharedTexture(syncHandle);
+                            } else {
+                                LogPeriod(
+                                    "AcquireSyncRecovered",
+                                    "[VDispDvr] AcquireSync recovered after evicting and reopening "
+                                    "shared texture handle %p (initial hr=0x%08X)",
+                                    syncHandle,
+                                    (unsigned int)initialHr
+                                );
+                            }
+                        } else {
+                            pKeyedMutex.Reset();
+                            pSyncTexture.Reset();
+                            m_pD3DRender->EvictSharedTexture(syncHandle);
+                            hr = FAILED(retryQiHr) ? retryQiHr : E_NOINTERFACE;
+                        }
+                    }
                 }
-                uint64_t totalDropped = m_acquireSyncTimeoutCount + m_acquireSyncAbandonedCount
-                    + m_acquireSyncErrorCount;
-                if (categoryDropped == 1) {
-                    Warn(
-                        "[VDispDvr] AcquireSync failed (%s, timeout=%ums, hr=0x%08X %ls, "
-                        "dropped=%llu, totalDropped=%llu)",
-                        reason,
-                        (unsigned int)timeoutMs,
-                        (unsigned int)hr,
-                        GetErrorStr(hr).c_str(),
-                        (unsigned long long)categoryDropped,
-                        (unsigned long long)totalDropped
-                    );
-                } else {
-                    LogPeriod(
-                        "AcquireSync",
-                        "[VDispDvr] AcquireSync failed (%s, timeout=%ums, hr=0x%08X %ls, "
-                        "dropped=%llu, totalDropped=%llu)",
-                        reason,
-                        (unsigned int)timeoutMs,
-                        (unsigned int)hr,
-                        GetErrorStr(hr).c_str(),
-                        (unsigned long long)categoryDropped,
-                        (unsigned long long)totalDropped
-                    );
+
+                if (hr != S_OK) {
+                    const char* reason = "error";
+                    uint64_t categoryDropped = 0;
+                    if (hr == WAIT_TIMEOUT) {
+                        reason = "WAIT_TIMEOUT";
+                        categoryDropped = ++m_acquireSyncTimeoutCount;
+                    } else if (hr == WAIT_ABANDONED) {
+                        reason = "WAIT_ABANDONED";
+                        categoryDropped = ++m_acquireSyncAbandonedCount;
+                    } else {
+                        categoryDropped = ++m_acquireSyncErrorCount;
+                    }
+                    uint64_t totalDropped = m_acquireSyncTimeoutCount + m_acquireSyncAbandonedCount
+                        + m_acquireSyncErrorCount;
+                    if (categoryDropped == 1) {
+                        Warn(
+                            "[VDispDvr] AcquireSync failed (%s, timeout=%ums, hr=0x%08X %ls, "
+                            "dropped=%llu, totalDropped=%llu)",
+                            reason,
+                            (unsigned int)timeoutMs,
+                            (unsigned int)hr,
+                            GetErrorStr(hr).c_str(),
+                            (unsigned long long)categoryDropped,
+                            (unsigned long long)totalDropped
+                        );
+                    } else {
+                        LogPeriod(
+                            "AcquireSync",
+                            "[VDispDvr] AcquireSync failed (%s, timeout=%ums, hr=0x%08X %ls, "
+                            "dropped=%llu, totalDropped=%llu)",
+                            reason,
+                            (unsigned int)timeoutMs,
+                            (unsigned int)hr,
+                            GetErrorStr(hr).c_str(),
+                            (unsigned long long)categoryDropped,
+                            (unsigned long long)totalDropped
+                        );
+                    }
+                    return;
                 }
-                pKeyedMutex->Release();
-                m_presentMutex.unlock();
-                return;
+            }
+        } else {
+            pKeyedMutex.Reset();
+            if (FAILED(qiHr) && qiHr != E_NOINTERFACE) {
+                pSyncTexture.Reset();
+                m_pD3DRender->EvictSharedTexture(syncHandle);
+                LogPeriod(
+                    "SyncTextureKeyedMutex",
+                    "[VDispDvr] Failed to query IDXGIKeyedMutex for syncTexture %p (hr=0x%08X); "
+                    "evicted cached entry",
+                    syncHandle,
+                    (unsigned int)qiHr
+                );
             }
         }
     }
@@ -301,7 +385,7 @@ void OvrDirectModeComponent::Present(vr::SharedTextureHandle_t syncTexture) {
     if (useMutex) {
         if (pKeyedMutex) {
             pKeyedMutex->ReleaseSync(0);
-            pKeyedMutex->Release();
+            pKeyedMutex.Reset();
         }
     }
 
@@ -310,8 +394,6 @@ void OvrDirectModeComponent::Present(vr::SharedTextureHandle_t syncTexture) {
     if (m_pEncoder) {
         m_pEncoder->NewFrameReady();
     }
-
-    m_presentMutex.unlock();
 }
 
 void OvrDirectModeComponent::PostPresent(const vr::IVRDriverDirectModeComponent::Throttling_t*) {

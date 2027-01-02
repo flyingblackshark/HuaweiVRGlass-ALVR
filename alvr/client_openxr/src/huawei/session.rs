@@ -379,6 +379,7 @@ fn run_inner(native_window: *mut c_void) -> Result<(), String> {
     let mut last_controller_poses = [Pose::default(); 2];
     let mut controller_velocity_estimators = [input::HuaweiVelocityEstimator::default(); 2];
     let mut head_velocity_estimator = input::HuaweiVelocityEstimator::default();
+    let mut haptics_limiter = input::HuaweiHapticsLimiter::default();
     let mut last_poll_timestamp: Option<Duration> = None;
     let mut frame_telemetry = FrameTelemetryState::default();
     let mut last_palm_poses = [Pose::default(); 2];
@@ -509,6 +510,7 @@ fn run_inner(native_window: *mut c_void) -> Result<(), String> {
                     logged_first_decoded_frame = false;
                     head_velocity_estimator.reset();
                     controller_velocity_estimators = [input::HuaweiVelocityEstimator::default(); 2];
+                    haptics_limiter.reset();
                     last_poll_timestamp = None;
                     frame_telemetry.reset();
                     apply_power_hints(&xr_instance, &xr_session, power_hints.set_streaming(true));
@@ -521,6 +523,7 @@ fn run_inner(native_window: *mut c_void) -> Result<(), String> {
                     stream_config = None;
                     head_velocity_estimator.reset();
                     controller_velocity_estimators = [input::HuaweiVelocityEstimator::default(); 2];
+                    haptics_limiter.reset();
                     last_poll_timestamp = None;
                     frame_telemetry.reset();
                     apply_power_hints(&xr_instance, &xr_session, power_hints.set_streaming(false));
@@ -531,19 +534,8 @@ fn run_inner(native_window: *mut c_void) -> Result<(), String> {
                     frequency,
                     amplitude,
                 } => {
-                    let int_ctx = interaction_context.read();
                     let hand_idx = usize::from(device_id != *HAND_LEFT_ID);
-                    let hand = &int_ctx.hands_interaction[hand_idx];
-                    if let Err(err) = hand.vibration_action.apply_feedback(
-                        &xr_session,
-                        hand.subaction_path,
-                        &xr::HapticVibration::new()
-                            .amplitude(amplitude.clamp(0.0, 1.0))
-                            .frequency(frequency.max(0.0))
-                            .duration(xr::Duration::from_nanos(duration.as_nanos() as i64)),
-                    ) {
-                        error!("Failed to apply Huawei haptic feedback: {err}");
-                    }
+                    haptics_limiter.enqueue(hand_idx, duration, frequency, amplitude);
                 }
                 ClientCoreEvent::DecoderConfig { codec, config_nal } => {
                     if let Some(cfg) = &stream_config {
@@ -631,6 +623,26 @@ fn run_inner(native_window: *mut c_void) -> Result<(), String> {
         if !session_running {
             thread::sleep(Duration::from_millis(50));
             continue;
+        }
+
+        {
+            let haptic_now = Instant::now();
+            let int_ctx = interaction_context.read();
+            for (hand_idx, hand) in int_ctx.hands_interaction.iter().enumerate() {
+                if let Some(cmd) = haptics_limiter.take_ready(hand_idx, haptic_now)
+                    && let Err(err) = hand.vibration_action.apply_feedback(
+                        &xr_session,
+                        hand.subaction_path,
+                        &xr::HapticVibration::new()
+                            .amplitude(cmd.amplitude)
+                            .frequency(cmd.frequency)
+                            .duration(xr::Duration::from_nanos(cmd.duration.as_nanos() as i64)),
+                    )
+                {
+                    haptics_limiter.report_error(hand_idx, haptic_now);
+                    error!("Failed to apply Huawei haptic feedback: {err}");
+                }
+            }
         }
 
         if xr_instance.exts().ext_performance_settings.is_some() {
