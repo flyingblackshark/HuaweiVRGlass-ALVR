@@ -1,7 +1,7 @@
 use super::{
     DEFAULT_OUTPUT_DEQUEUE_TIMEOUT, DecodedFrame, DecoderStartupNotifier, QueuedFrame,
     SOFTWARE_FALLBACK_IMAGE_READER_MAX_IMAGES, StartupFailureGuard, VideoDecoderConfig,
-    dequeue_frame_from_queue, hisi,
+    dequeue_frame_from_queue, hisi, push_decoded_frame_and_notify,
 };
 use alvr_common::{
     RelaxedAtomic, ToAny,
@@ -226,9 +226,7 @@ fn decoder_setup(
         )
         .with_context(|| "failed to configure decoder")?;
 
-    decoder
-        .start()
-        .with_context(|| "failed to start decoder")?;
+    decoder.start().with_context(|| "failed to start decoder")?;
 
     Ok(decoder)
 }
@@ -309,19 +307,26 @@ fn decoder_lifecycle(
     info!("Using AMediaCodec format:{} ", format);
 
     let (decoder, used_software_fallback) = if config.force_software_decoder {
-        (decoder_setup(config.codec, true, &format, image_reader)?, true)
+        (
+            decoder_setup(config.codec, true, &format, image_reader)?,
+            true,
+        )
     } else if huawei_profile.use_hisi_decoder {
         match hisi::create_hisi_decoder(config.codec, &format, image_reader) {
             Ok(d) => (d, false),
             Err(e) => {
                 error!("Attempting software fallback after HiSilicon decoder failed: {e:#}");
-                let fallback_reader = create_image_reader(SOFTWARE_FALLBACK_IMAGE_READER_MAX_IMAGES)
-                    .context("Failed to create software fallback ImageReader")?;
+                let fallback_reader =
+                    create_image_reader(SOFTWARE_FALLBACK_IMAGE_READER_MAX_IMAGES)
+                        .context("Failed to create software fallback ImageReader")?;
                 let previous_reader = mem::replace(image_reader, fallback_reader);
                 error!("FIXME: Leaking replaced HiSilicon ImageReader!");
                 Box::leak(Box::new(previous_reader));
 
-                (decoder_setup(config.codec, true, &format, image_reader)?, true)
+                (
+                    decoder_setup(config.codec, true, &format, image_reader)?,
+                    true,
+                )
             }
         }
     } else {
@@ -333,7 +338,10 @@ fn decoder_lifecycle(
                 // would be "warn!" but this is a severe caveat and a pretty major error.
                 error!("Attempting software fallback due to error in default decoder: {e:#}");
 
-                (decoder_setup(config.codec, true, &format, image_reader)?, true)
+                (
+                    decoder_setup(config.codec, true, &format, image_reader)?,
+                    true,
+                )
             }
         }
     };
@@ -375,16 +383,20 @@ fn decoder_lifecycle(
                         surface_timestamp
                     };
 
-                    if let Some(callback) = frame_result_callback.upgrade() {
-                        callback(Ok(timestamp));
-                    }
-
-                    image_queue_lock.push_back(QueuedImage {
-                        timestamp,
-                        image: FakeThreadSafe(image),
-                        in_use: false,
-                    });
-                    frame_available_notifier.notify_one();
+                    push_decoded_frame_and_notify(
+                        image_queue_lock,
+                        &frame_available_notifier,
+                        QueuedImage {
+                            timestamp,
+                            image: FakeThreadSafe(image),
+                            in_use: false,
+                        },
+                        |timestamp| {
+                            if let Some(callback) = frame_result_callback.upgrade() {
+                                callback(Ok(timestamp));
+                            }
+                        },
+                    );
                 }
                 Ok(e) => {
                     error!("ImageReader error: {e:?}");
@@ -475,55 +487,62 @@ pub fn video_decoder_split(
     let huawei_profile =
         hisi::HuaweiDecoderProfile::detect(config.codec, config.force_software_decoder);
 
-    let dequeue_thread = thread::spawn({
-        let config = config.clone();
-        let running = Arc::clone(&running);
-        let decoder_sink = Arc::clone(&decoder_sink);
-        let startup_notifier = Arc::clone(&startup_notifier);
-        let image_queue = Arc::clone(&image_queue);
-        let frame_available_notifier = Arc::clone(&frame_available_notifier);
-        move || {
-            let _startup_guard = StartupFailureGuard::new(Arc::clone(&startup_notifier));
+    let dequeue_thread = thread::Builder::new()
+        .name("alvr-video-dequeue".into())
+        .spawn({
+            let config = config.clone();
+            let running = Arc::clone(&running);
+            let decoder_sink = Arc::clone(&decoder_sink);
+            let startup_notifier = Arc::clone(&startup_notifier);
+            let image_queue = Arc::clone(&image_queue);
+            let frame_available_notifier = Arc::clone(&frame_available_notifier);
+            move || {
+                alvr_system_info::set_current_thread_priority(
+                    "alvr-video-dequeue",
+                    alvr_system_info::AndroidThreadPriority::Display,
+                );
+                let _startup_guard = StartupFailureGuard::new(Arc::clone(&startup_notifier));
 
-            const MAX_BUFFERING_FRAMES: usize = 10;
-            let mut image_reader = match create_image_reader(
-                huawei_profile.image_reader_max_images(MAX_BUFFERING_FRAMES),
-            ) {
-                Ok(reader) => reader,
-                Err(e) => {
-                    startup_notifier
-                        .mark_failed(format!("Failed to create decoder ImageReader: {e:#}"));
-                    return;
+                const MAX_BUFFERING_FRAMES: usize = 10;
+                let mut image_reader = match create_image_reader(
+                    huawei_profile.image_reader_max_images(MAX_BUFFERING_FRAMES),
+                ) {
+                    Ok(reader) => reader,
+                    Err(e) => {
+                        startup_notifier
+                            .mark_failed(format!("Failed to create decoder ImageReader: {e:#}"));
+                        return;
+                    }
+                };
+
+                let frame_result_callback = Arc::new(frame_result_callback);
+
+                if let Err(e) = decoder_lifecycle(
+                    config,
+                    csd_0,
+                    Arc::downgrade(&frame_result_callback),
+                    Arc::clone(&running),
+                    decoder_sink,
+                    Arc::clone(&startup_notifier),
+                    Arc::clone(&image_queue),
+                    Arc::clone(&frame_available_notifier),
+                    &mut image_reader,
+                ) && !startup_notifier.mark_failed(format!("{e:#}"))
+                {
+                    frame_result_callback(Err(e));
                 }
-            };
 
-            let frame_result_callback = Arc::new(frame_result_callback);
-
-            if let Err(e) = decoder_lifecycle(
-                config,
-                csd_0,
-                Arc::downgrade(&frame_result_callback),
-                Arc::clone(&running),
-                decoder_sink,
-                Arc::clone(&startup_notifier),
-                Arc::clone(&image_queue),
-                Arc::clone(&frame_available_notifier),
-                &mut image_reader,
-            ) && !startup_notifier.mark_failed(format!("{e:#}"))
-            {
-                frame_result_callback(Err(e));
+                {
+                    let mut image_queue_lock = image_queue.lock();
+                    running.set(false);
+                    image_queue_lock.clear();
+                }
+                frame_available_notifier.notify_all();
+                error!("FIXME: Leaking ImageReader!");
+                Box::leak(Box::new(image_reader));
             }
-
-            {
-                let mut image_queue_lock = image_queue.lock();
-                running.set(false);
-                image_queue_lock.clear();
-            }
-            frame_available_notifier.notify_all();
-            error!("FIXME: Leaking ImageReader!");
-            Box::leak(Box::new(image_reader));
-        }
-    });
+        })
+        .context("Failed to spawn video decoder dequeue thread")?;
 
     // Make sure the decoder is ready: we don't want to try to enqueue frame and lose them, to avoid
     // image corruption.

@@ -8,7 +8,7 @@ pub mod hisi;
 use alvr_common::{
     RelaxedAtomic,
     anyhow::{Result, anyhow},
-    parking_lot::{Condvar, Mutex},
+    parking_lot::{Condvar, Mutex, MutexGuard},
     warn,
 };
 use alvr_session::{CodecType, MediacodecProperty};
@@ -126,6 +126,20 @@ impl Drop for StartupFailureGuard {
         self.notifier
             .mark_failed("Video decoder thread exited before signaling startup completion");
     }
+}
+
+#[cfg_attr(not(target_os = "android"), allow(dead_code))]
+pub(crate) fn push_decoded_frame_and_notify<T>(
+    mut image_queue_lock: MutexGuard<'_, VecDeque<QueuedFrame<T>>>,
+    frame_available_notifier: &Condvar,
+    frame: QueuedFrame<T>,
+    on_frame_decoded: impl FnOnce(Duration),
+) {
+    let timestamp = frame.timestamp;
+    image_queue_lock.push_back(frame);
+    drop(image_queue_lock);
+    frame_available_notifier.notify_one();
+    on_frame_decoded(timestamp);
 }
 
 #[cfg_attr(not(target_os = "android"), allow(dead_code))]
@@ -355,5 +369,101 @@ mod tests {
         assert_eq!(frame.0, Duration::from_millis(24));
         assert_eq!(frame.1, 2);
         assert!(!frame.2);
+    }
+
+    #[test]
+    fn push_decoded_frame_unlocks_queue_and_notifies_before_callback() {
+        use std::sync::mpsc;
+
+        // Verify queue is unlocked and already contains the frame when the callback runs.
+        let direct_queue = Mutex::new(VecDeque::new());
+        let direct_notifier = Condvar::new();
+        let mut callback_timestamp = None;
+        push_decoded_frame_and_notify(
+            direct_queue.lock(),
+            &direct_notifier,
+            QueuedFrame {
+                timestamp: Duration::from_millis(16),
+                image: 7_usize,
+                in_use: false,
+            },
+            |timestamp| {
+                let locked = direct_queue
+                    .try_lock()
+                    .expect("image_queue must be unlocked before invoking frame_result_callback");
+                assert_eq!(locked.len(), 1);
+                assert_eq!(locked.front().unwrap().image, 7);
+                callback_timestamp = Some(timestamp);
+            },
+        );
+        assert_eq!(callback_timestamp, Some(Duration::from_millis(16)));
+
+        // Verify a waiting consumer wakes and dequeues the frame before the callback returns.
+        let queue = Arc::new(Mutex::new(VecDeque::new()));
+        let notifier = Arc::new(Condvar::new());
+        let running = Arc::new(RelaxedAtomic::new(true));
+        let (ready_tx, ready_rx) = mpsc::channel();
+        let (dequeued_tx, dequeued_rx) = mpsc::channel();
+
+        let consumer = thread::spawn({
+            let queue = Arc::clone(&queue);
+            let notifier = Arc::clone(&notifier);
+            let running = Arc::clone(&running);
+            move || {
+                let config = VideoDecoderConfig {
+                    max_buffering_frames: 2.0,
+                    buffering_history_weight: 0.9,
+                    ..Default::default()
+                };
+                let mut buffering_avg = 0.0;
+                let mut retained = None;
+                let mut logged_reuse = false;
+
+                ready_tx.send(()).unwrap();
+                let frame = dequeue_frame_from_queue(
+                    &queue,
+                    &notifier,
+                    &running,
+                    &config,
+                    true,
+                    &mut buffering_avg,
+                    &mut retained,
+                    &mut logged_reuse,
+                    Some(Instant::now() + Duration::from_secs(2)),
+                    |img| *img,
+                );
+                dequeued_tx.send(frame).unwrap();
+            }
+        });
+
+        ready_rx.recv().unwrap();
+        thread::sleep(Duration::from_millis(10));
+
+        let mut received_in_callback = None;
+        push_decoded_frame_and_notify(
+            queue.lock(),
+            &notifier,
+            QueuedFrame {
+                timestamp: Duration::from_millis(33),
+                image: 42_usize,
+                in_use: false,
+            },
+            |timestamp| {
+                assert_eq!(timestamp, Duration::from_millis(33));
+                received_in_callback = dequeued_rx
+                    .recv_timeout(Duration::from_secs(1))
+                    .expect("waiting consumer should wake and dequeue before callback returns");
+                assert!(
+                    queue.try_lock().is_some(),
+                    "image_queue must remain unlocked inside frame_result_callback"
+                );
+            },
+        );
+
+        consumer.join().unwrap();
+        assert_eq!(
+            received_in_callback,
+            Some((Duration::from_millis(33), 42, false))
+        );
     }
 }
