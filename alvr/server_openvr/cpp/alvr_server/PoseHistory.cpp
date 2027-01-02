@@ -53,7 +53,8 @@ PoseHistory::GetBestPoseMatch(const vr::HmdMatrix34_t& pose) const {
         // contain that part of matrix.
         for (int i = 0; i < 3; i++) {
             for (int j = 0; j < 3; j++) {
-                distance += pow(it->rotationMatrix.m[j][i] - pose.m[j][i], 2);
+                const float diff = it->rotationMatrix.m[j][i] - pose.m[j][i];
+                distance += diff * diff;
             }
         }
         if (distance < minDiff) {

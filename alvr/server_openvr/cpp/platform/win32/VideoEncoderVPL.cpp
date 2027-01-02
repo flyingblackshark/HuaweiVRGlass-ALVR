@@ -885,7 +885,9 @@ void VideoEncoderVPL::SyncEncodeParams() {
         if (m_encodeParams.IOPattern == 0) {
             m_encodeParams.IOPattern = prevIoPattern;
         }
-        m_encodeParams.AsyncDepth = 1;
+        if (m_encodeParams.AsyncDepth == 0) {
+            m_encodeParams.AsyncDepth = 1;
+        }
         SyncExtParamPointers();
         if (sts > MFX_ERR_NONE) {
             Debug(
@@ -910,7 +912,9 @@ void VideoEncoderVPL::SyncEncodeParams() {
         if (m_encodeParams.IOPattern == 0) {
             m_encodeParams.IOPattern = prevIoPattern;
         }
-        m_encodeParams.AsyncDepth = 1;
+        if (m_encodeParams.AsyncDepth == 0) {
+            m_encodeParams.AsyncDepth = 1;
+        }
         SyncExtParamPointers();
     } else {
         Warn(
