@@ -195,7 +195,6 @@ fn make_settings(negotiated: Option<&ServerNegotiatedStreamingConfig>) -> Settin
         m_amfPreProcTor: amf.preproc_tor,
         m_intelLowPowerMode: intel.low_power_mode,
         m_intelQualityPreset: intel.quality_preset as u32,
-        m_intelAsyncDepth: intel.async_depth,
         m_intelEnableIntraRefresh: intel.enable_intra_refresh,
         m_intelIntraRefreshCycleSize: intel.intra_refresh_cycle_size,
         m_encoderQualityPreset: video.encoder_config.quality_preset as u32,

@@ -306,49 +306,65 @@ bool CD3DRender::GetAdapterInfo( int32_t *pAdapterIndex, std::wstring &adapterNa
 
 //--------------------------------------------------------------------------------------------------
 //--------------------------------------------------------------------------------------------------
-ID3D11Texture2D *CD3DRender::GetSharedTexture( HANDLE hSharedTexture )
+Microsoft::WRL::ComPtr<ID3D11Texture2D> CD3DRender::GetSharedTexture( HANDLE hSharedTexture )
 {
 	if ( !hSharedTexture || !m_pD3D11Device )
-		return NULL;
+		return nullptr;
 
-	for ( SharedTextures_t::iterator it = m_SharedTextureCache.begin();
-		it != m_SharedTextureCache.end(); ++it )
+	Microsoft::WRL::ComPtr<ID3D11Texture2D> evictedTexture;
+	HRESULT hr = E_FAIL;
 	{
-		if ( it->m_hSharedTexture == hSharedTexture )
-		{
-			return it->m_pTexture;
-		}
-	}
+		std::lock_guard<std::mutex> lock( m_sharedTextureCacheMutex );
 
-	ID3D11Texture2D *pTexture = NULL;
-	HRESULT hr = m_pD3D11Device->OpenSharedResource(
-		hSharedTexture, __uuidof( ID3D11Texture2D ), ( void ** )&pTexture );
-	if ( FAILED( hr ) )
-	{
-		ID3D11Device1 *pDevice1 = NULL;
-		HRESULT qiHr = m_pD3D11Device->QueryInterface(
-			__uuidof( ID3D11Device1 ), ( void ** )&pDevice1 );
-		if ( SUCCEEDED( qiHr ) && pDevice1 )
-		{
-			hr = pDevice1->OpenSharedResource1(
-				hSharedTexture, __uuidof( ID3D11Texture2D ), ( void ** )&pTexture );
-			pDevice1->Release();
-		}
-		else
-		{
-			LogPeriod(
-				"GetSharedTexture",
-				"Failed to query ID3D11Device1 for OpenSharedResource1 fallback (hr=0x%08X)",
-				(unsigned int)qiHr
-			);
-		}
-	}
+		if ( !m_pD3D11Device )
+			return nullptr;
 
-	if ( SUCCEEDED( hr ) && pTexture )
-	{
-		SharedTextureEntry_t entry { hSharedTexture, pTexture };
-		m_SharedTextureCache.push_back( entry );
-		return pTexture;
+		for ( SharedTextures_t::iterator it = m_SharedTextureCache.begin();
+			it != m_SharedTextureCache.end(); ++it )
+		{
+			if ( it->m_hSharedTexture == hSharedTexture )
+			{
+				if ( it != m_SharedTextureCache.begin() )
+				{
+					m_SharedTextureCache.splice( m_SharedTextureCache.begin(), m_SharedTextureCache, it );
+				}
+				return it->m_pTexture;
+			}
+		}
+
+		Microsoft::WRL::ComPtr<ID3D11Texture2D> pTexture;
+		hr = m_pD3D11Device->OpenSharedResource(
+			hSharedTexture, __uuidof( ID3D11Texture2D ), reinterpret_cast<void **>( pTexture.ReleaseAndGetAddressOf() ) );
+		if ( FAILED( hr ) )
+		{
+			Microsoft::WRL::ComPtr<ID3D11Device1> pDevice1;
+			HRESULT qiHr = m_pD3D11Device->QueryInterface(
+				__uuidof( ID3D11Device1 ), reinterpret_cast<void **>( pDevice1.ReleaseAndGetAddressOf() ) );
+			if ( SUCCEEDED( qiHr ) && pDevice1 )
+			{
+				hr = pDevice1->OpenSharedResource1(
+					hSharedTexture, __uuidof( ID3D11Texture2D ), reinterpret_cast<void **>( pTexture.ReleaseAndGetAddressOf() ) );
+			}
+			else
+			{
+				LogPeriod(
+					"GetSharedTexture",
+					"Failed to query ID3D11Device1 for OpenSharedResource1 fallback (hr=0x%08X)",
+					(unsigned int)qiHr
+				);
+			}
+		}
+
+		if ( SUCCEEDED( hr ) && pTexture )
+		{
+			if ( m_SharedTextureCache.size() >= MAX_SHARED_TEXTURE_CACHE_SIZE )
+			{
+				evictedTexture = std::move( m_SharedTextureCache.back().m_pTexture );
+				m_SharedTextureCache.pop_back();
+			}
+			m_SharedTextureCache.push_front( SharedTextureEntry_t { hSharedTexture, pTexture } );
+			return pTexture;
+		}
 	}
 
 	LogPeriod(
@@ -360,7 +376,41 @@ ID3D11Texture2D *CD3DRender::GetSharedTexture( HANDLE hSharedTexture )
 		static_cast<uint32_t>( hr )
 	);
 
-	return NULL;
+	return nullptr;
+}
+
+//--------------------------------------------------------------------------------------------------
+//--------------------------------------------------------------------------------------------------
+void CD3DRender::EvictSharedTexture( HANDLE hSharedTexture )
+{
+	if ( !hSharedTexture )
+		return;
+
+	Microsoft::WRL::ComPtr<ID3D11Texture2D> evictedTexture;
+	{
+		std::lock_guard<std::mutex> lock( m_sharedTextureCacheMutex );
+		for ( SharedTextures_t::iterator it = m_SharedTextureCache.begin();
+			it != m_SharedTextureCache.end(); ++it )
+		{
+			if ( it->m_hSharedTexture == hSharedTexture )
+			{
+				evictedTexture = std::move( it->m_pTexture );
+				m_SharedTextureCache.erase( it );
+				break;
+			}
+		}
+	}
+}
+
+//--------------------------------------------------------------------------------------------------
+//--------------------------------------------------------------------------------------------------
+void CD3DRender::ClearSharedTextureCache()
+{
+	SharedTextures_t evictedEntries;
+	{
+		std::lock_guard<std::mutex> lock( m_sharedTextureCacheMutex );
+		evictedEntries.swap( m_SharedTextureCache );
+	}
 }
 
 //--------------------------------------------------------------------------------------------------
@@ -474,11 +524,7 @@ bool CD3DRender::Initialize( uint32_t nDisplayWidth, uint32_t nDisplayHeight )
 void CD3DRender::Shutdown()
 {
 	SetFullscreen( FALSE );
-	for ( auto &entry : m_SharedTextureCache )
-	{
-		SAFE_RELEASE( entry.m_pTexture );
-	}
-	m_SharedTextureCache.clear();
+	ClearSharedTextureCache();
 	SAFE_RELEASE( m_pD3D11Context );
 	SAFE_RELEASE( m_pD3D11Device );
 	SAFE_RELEASE( m_pDXGISwapChain );

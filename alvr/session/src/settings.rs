@@ -214,13 +214,6 @@ pub struct IntelConfig {
     pub quality_preset: EncoderQualityPresetIntel,
 
     #[schema(strings(
-        help = "Number of asynchronous encoding operations queued in the Intel encoder pipeline. Keep at 1 for lowest VR streaming latency."
-    ))]
-    #[schema(gui(slider(min = 1, max = 4)))]
-    #[schema(flag = "steamvr-restart")]
-    pub async_depth: u32,
-
-    #[schema(strings(
         help = "Spreads keyframe refresh across multiple frames to reduce latency spikes from large IDR frames."
     ))]
     #[schema(flag = "steamvr-restart")]
@@ -1942,7 +1935,6 @@ pub fn session_settings_default() -> SettingsDefault {
                     quality_preset: EncoderQualityPresetIntelDefault {
                         variant: EncoderQualityPresetIntelDefaultVariant::Speed,
                     },
-                    async_depth: 1,
                     enable_intra_refresh: false,
                     intra_refresh_cycle_size: 16,
                 },
