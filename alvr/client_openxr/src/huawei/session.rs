@@ -376,6 +376,7 @@ fn run_inner(native_window: *mut c_void) -> Result<(), String> {
     let mut event_storage = xr::EventDataBuffer::new();
     let mut last_view_params = [default_view_param; 2];
     let mut last_stream_view_params = [default_view_param; 2];
+    let mut last_foveation_center_shifts: Option<[[f32; 2]; 2]> = None;
     let mut last_controller_poses = [Pose::default(); 2];
     let mut controller_velocity_estimators = [input::HuaweiVelocityEstimator::default(); 2];
     let mut head_velocity_estimator = input::HuaweiVelocityEstimator::default();
@@ -505,6 +506,7 @@ fn run_inner(native_window: *mut c_void) -> Result<(), String> {
                     stream_config = Some(parsed);
                     view_config_sent = false;
                     last_stream_view_params = last_view_params;
+                    last_foveation_center_shifts = None;
                     logged_first_stream_frame = false;
                     logged_first_decoded_frame = false;
                     head_velocity_estimator.reset();
@@ -519,6 +521,7 @@ fn run_inner(native_window: *mut c_void) -> Result<(), String> {
                     decoder = None;
                     stream_swapchains = None;
                     stream_config = None;
+                    last_foveation_center_shifts = None;
                     head_velocity_estimator.reset();
                     controller_velocity_estimators = [input::HuaweiVelocityEstimator::default(); 2];
                     last_poll_timestamp = None;
@@ -705,15 +708,26 @@ fn run_inner(native_window: *mut c_void) -> Result<(), String> {
         }
 
         let frame_poll_deadline = Instant::now() + frame_interval.mul_f32(0.8);
-        let (frame_timestamp, hardware_buffer, should_report_frame) = if let Some((_, source)) =
-            &mut decoder
+        let (
+            frame_timestamp,
+            hardware_buffer,
+            has_decoded_frame,
+            is_new_frame,
+            should_report_submit,
+        ) = if let Some((_, source)) = &mut decoder
             && let Some(frame) = source.get_frame_until(frame_poll_deadline)
         {
-            let should_report = frame_telemetry.should_report(frame.timestamp, frame.is_reused)
-                && !frame.buffer_ptr.is_null();
-            (frame.timestamp, frame.buffer_ptr, should_report)
+            let is_new = frame_telemetry.should_report(frame.timestamp, frame.is_reused);
+            let should_report = is_new && !frame.buffer_ptr.is_null();
+            (
+                frame.timestamp,
+                frame.buffer_ptr,
+                true,
+                is_new,
+                should_report,
+            )
         } else {
-            (display_time, ptr::null_mut(), false)
+            (display_time, ptr::null_mut(), false, false, false)
         };
 
         if stream_renderer.is_some() {
@@ -841,10 +855,18 @@ fn run_inner(native_window: *mut c_void) -> Result<(), String> {
             .map(|c| alvr_session::compute_target_view_resolution(c.view_resolution, &c.upscaling))
             .unwrap_or(default_view_resolution);
 
-        if should_report_frame
-            && let Some(metadata) = core_ctx.report_compositor_start(frame_timestamp)
-        {
-            last_stream_view_params = metadata.view_params;
+        if has_decoded_frame {
+            let maybe_metadata = if is_new_frame {
+                core_ctx.report_compositor_start(frame_timestamp)
+            } else {
+                core_ctx.video_frame_metadata_for_timestamp(frame_timestamp)
+            };
+            if let Some(metadata) = maybe_metadata {
+                last_stream_view_params = metadata.view_params;
+                last_foveation_center_shifts = metadata
+                    .foveation_center_shifts
+                    .or(last_foveation_center_shifts);
+            }
         }
 
         for (eye, swapchain) in active_swapchains.iter_mut().enumerate() {
@@ -853,7 +875,9 @@ fn run_inner(native_window: *mut c_void) -> Result<(), String> {
             huawei_wait_swapchain_image(&xr_session, swapchain, xr::Duration::INFINITE)
                 .map_err(|err| format!("wait_image eye {eye} failed: {err}"))?;
             if let Some(renderer) = &stream_renderer {
-                unsafe { renderer.render_view(hardware_buffer, eye) };
+                unsafe {
+                    renderer.render_view(hardware_buffer, eye, last_foveation_center_shifts);
+                }
             } else {
                 lobby_renderer.render_view(eye);
             }
@@ -935,7 +959,7 @@ fn run_inner(native_window: *mut c_void) -> Result<(), String> {
             diag_log("first lobby frame submitted");
             logged_first_lobby_frame = true;
         }
-        if should_report_frame {
+        if should_report_submit {
             let vsync_queue = compute_vsync_queue(
                 crate::xr_runtime_now(&xr_instance),
                 display_time,

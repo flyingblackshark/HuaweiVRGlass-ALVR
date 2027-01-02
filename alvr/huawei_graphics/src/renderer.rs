@@ -3,8 +3,8 @@ use crate::{
     HUAWEI_STREAM_FFE_VERTEX_SHADER, HUAWEI_STREAM_VERTEX_SHADER, HuaweiEglContext, ck,
     create_program,
     ffe::{
-        FfeEyeMesh, FfeMeshVertex, build_ffe_eye_meshes, build_huawei_stream_fragment_shader,
-        compute_stereo_eye_x_ranges,
+        FfeGridMesh, FfeGridVertex, FfeUniformData, FfeUniformState, build_ffe_grid_mesh,
+        build_huawei_stream_fragment_shader, compute_stereo_eye_x_ranges,
     },
     lobby_texture::{HUAWEI_LOBBY_TEXTURE_SIDE, render_huawei_lobby_texture},
 };
@@ -157,11 +157,21 @@ impl Drop for HuaweiFramebufferRenderer {
     }
 }
 
-struct EyeMeshGpu {
+struct FfeGridGpu {
     vao: gl::VertexArray,
     vbo: gl::Buffer,
     ibo: gl::Buffer,
     index_count: i32,
+}
+
+struct FfeUniformLocations {
+    c1_c2: gl::UniformLocation,
+    lo_hi_bound: gl::UniformLocation,
+    lo_hi_bound_c: gl::UniformLocation,
+    a_b_left: gl::UniformLocation,
+    a_b_right: gl::UniformLocation,
+    c_right_left_segs: gl::UniformLocation,
+    eye_index: gl::UniformLocation,
 }
 
 enum HuaweiStreamGeometry {
@@ -169,8 +179,9 @@ enum HuaweiStreamGeometry {
         eye_x_range_uloc: gl::UniformLocation,
         eye_x_ranges: [[f32; 2]; 2],
     },
-    FfeMeshes {
-        eyes: [EyeMeshGpu; 2],
+    FfeGrid {
+        mesh: FfeGridGpu,
+        uniforms: FfeUniformLocations,
     },
 }
 
@@ -184,7 +195,7 @@ unsafe fn slice_as_bytes<T>(slice: &[T]) -> &[u8] {
     unsafe { std::slice::from_raw_parts(slice.as_ptr().cast::<u8>(), std::mem::size_of_val(slice)) }
 }
 
-unsafe fn upload_ffe_eye_mesh(gl: &gl::Context, mesh: &FfeEyeMesh) -> EyeMeshGpu {
+unsafe fn upload_ffe_grid_mesh(gl: &gl::Context, mesh: &FfeGridMesh) -> FfeGridGpu {
     unsafe {
         let vao = ck!(gl.create_vertex_array().unwrap());
         let vbo = ck!(gl.create_buffer().unwrap());
@@ -204,25 +215,16 @@ unsafe fn upload_ffe_eye_mesh(gl: &gl::Context, mesh: &FfeEyeMesh) -> EyeMeshGpu
             gl::STATIC_DRAW,
         ));
 
-        let stride = std::mem::size_of::<FfeMeshVertex>() as i32;
+        let stride = std::mem::size_of::<FfeGridVertex>() as i32;
         ck!(gl.enable_vertex_attrib_array(0));
         ck!(gl.vertex_attrib_pointer_f32(0, 2, gl::FLOAT, false, stride, 0));
-        ck!(gl.enable_vertex_attrib_array(1));
-        ck!(gl.vertex_attrib_pointer_f32(
-            1,
-            2,
-            gl::FLOAT,
-            false,
-            stride,
-            (2 * std::mem::size_of::<f32>()) as i32,
-        ));
 
         // Unbind VAO before unbinding ELEMENT_ARRAY_BUFFER so the IBO stays attached to the VAO.
         ck!(gl.bind_vertex_array(None));
         ck!(gl.bind_buffer(gl::ARRAY_BUFFER, None));
         ck!(gl.bind_buffer(gl::ELEMENT_ARRAY_BUFFER, None));
 
-        EyeMeshGpu {
+        FfeGridGpu {
             vao,
             vbo,
             ibo,
@@ -231,17 +233,49 @@ unsafe fn upload_ffe_eye_mesh(gl: &gl::Context, mesh: &FfeEyeMesh) -> EyeMeshGpu
     }
 }
 
+unsafe fn upload_ffe_eye_uniforms(
+    gl: &gl::Context,
+    locations: &FfeUniformLocations,
+    data: &FfeUniformData,
+) {
+    let pack_pair = |left: [f32; 4], right: [f32; 4]| -> [f32; 8] {
+        [
+            left[0], left[1], left[2], left[3], right[0], right[1], right[2], right[3],
+        ]
+    };
+
+    let c1_c2 = pack_pair(data.eyes[0].c1_c2, data.eyes[1].c1_c2);
+    let lo_hi_bound = pack_pair(data.eyes[0].lo_hi_bound, data.eyes[1].lo_hi_bound);
+    let lo_hi_bound_c = pack_pair(data.eyes[0].lo_hi_bound_c, data.eyes[1].lo_hi_bound_c);
+    let a_b_left = pack_pair(data.eyes[0].a_b_left, data.eyes[1].a_b_left);
+    let a_b_right = pack_pair(data.eyes[0].a_b_right, data.eyes[1].a_b_right);
+    let c_right_left_segs = pack_pair(
+        data.eyes[0].c_right_left_segs,
+        data.eyes[1].c_right_left_segs,
+    );
+
+    unsafe {
+        ck!(gl.uniform_4_f32_slice(Some(&locations.c1_c2), &c1_c2));
+        ck!(gl.uniform_4_f32_slice(Some(&locations.lo_hi_bound), &lo_hi_bound));
+        ck!(gl.uniform_4_f32_slice(Some(&locations.lo_hi_bound_c), &lo_hi_bound_c));
+        ck!(gl.uniform_4_f32_slice(Some(&locations.a_b_left), &a_b_left));
+        ck!(gl.uniform_4_f32_slice(Some(&locations.a_b_right), &a_b_right));
+        ck!(gl.uniform_4_f32_slice(Some(&locations.c_right_left_segs), &c_right_left_segs));
+    }
+}
+
 /// Stream renderer for Huawei's legacy framebuffer-on-acquire path.
 ///
 /// Matches the proven per-frame `EGLImageKHR` import/release lifecycle (avoiding `AHardwareBuffer`
 /// pinning against HiSilicon's tight OMX buffer pool and avoiding `glInvalidateFramebuffer` on
-/// Huawei's shared-buffer FBO), with vertex-stage stereo UV packing and static pre-warped GLES FFE
-/// meshes.
+/// Huawei's shared-buffer FBO), with vertex-stage stereo UV packing and dynamic uniform-driven
+/// GLES FFE evaluation over a single static normalized grid mesh.
 pub struct HuaweiStreamRenderer {
     context: Rc<HuaweiEglContext>,
     base_view_resolution: UVec2,
     view_resolution: UVec2,
     foveated_encoding: Option<AlvrFoveatedEncodingParams>,
+    ffe_uniform_state: RefCell<Option<FfeUniformState>>,
     fix_limited_range: bool,
     resources: RefCell<Option<HuaweiStreamResources>>,
     imported_image: Cell<Option<egl::EGLImage>>,
@@ -255,11 +289,13 @@ impl HuaweiStreamRenderer {
         foveated_encoding: Option<AlvrFoveatedEncodingParams>,
         fix_limited_range: bool,
     ) -> Self {
+        let ffe_uniform_state = foveated_encoding.map(FfeUniformState::new);
         Self {
             context,
             base_view_resolution,
             view_resolution: target_view_resolution,
             foveated_encoding,
+            ffe_uniform_state: RefCell::new(ffe_uniform_state),
             fix_limited_range,
             resources: RefCell::new(None),
             imported_image: Cell::new(None),
@@ -318,14 +354,45 @@ impl HuaweiStreamRenderer {
                 ck!(gl.uniform_1_i32(Some(&tex_uloc), 0));
             }
 
-            let geometry = if let Some(params) = self.foveated_encoding {
-                let [left_mesh, right_mesh] = build_ffe_eye_meshes(params);
-                HuaweiStreamGeometry::FfeMeshes {
-                    eyes: [
-                        upload_ffe_eye_mesh(gl, &left_mesh),
-                        upload_ffe_eye_mesh(gl, &right_mesh),
-                    ],
-                }
+            let geometry = if self.foveated_encoding.is_some() {
+                let grid_mesh = build_ffe_grid_mesh();
+                let mesh = upload_ffe_grid_mesh(gl, &grid_mesh);
+
+                let view_edge_ratio_uloc =
+                    ck!(gl.get_uniform_location(program, "ffe_view_edge_ratio")).unwrap();
+                let eye_x_bounds_uloc =
+                    ck!(gl.get_uniform_location(program, "ffe_eye_x_bounds")).unwrap();
+                let uniforms = FfeUniformLocations {
+                    c1_c2: ck!(gl.get_uniform_location(program, "ffe_c1_c2")).unwrap(),
+                    lo_hi_bound: ck!(gl.get_uniform_location(program, "ffe_lo_hi_bound")).unwrap(),
+                    lo_hi_bound_c: ck!(gl.get_uniform_location(program, "ffe_lo_hi_bound_c"))
+                        .unwrap(),
+                    a_b_left: ck!(gl.get_uniform_location(program, "ffe_a_b_left")).unwrap(),
+                    a_b_right: ck!(gl.get_uniform_location(program, "ffe_a_b_right")).unwrap(),
+                    c_right_left_segs: ck!(
+                        gl.get_uniform_location(program, "ffe_c_right_left_segs")
+                    )
+                    .unwrap(),
+                    eye_index: ck!(gl.get_uniform_location(program, "eye_index")).unwrap(),
+                };
+
+                let state = self.ffe_uniform_state.borrow();
+                let initial = state.as_ref().unwrap().uniforms();
+                ck!(gl.uniform_4_f32(
+                    Some(&view_edge_ratio_uloc),
+                    initial.view_edge_ratio[0],
+                    initial.view_edge_ratio[1],
+                    initial.view_edge_ratio[2],
+                    initial.view_edge_ratio[3],
+                ));
+                ck!(gl.uniform_2_f32(
+                    Some(&eye_x_bounds_uloc),
+                    initial.eye_x_bounds[0],
+                    initial.eye_x_bounds[1],
+                ));
+                upload_ffe_eye_uniforms(gl, &uniforms, initial);
+
+                HuaweiStreamGeometry::FfeGrid { mesh, uniforms }
             } else {
                 let eye_x_range_uloc =
                     ck!(gl.get_uniform_location(program, "eye_x_range")).unwrap();
@@ -344,10 +411,17 @@ impl HuaweiStreamRenderer {
         }
     }
 
+    /// Runtime foveation centers must already be encoder-aligned. `None` uses the negotiated centers.
+    ///
     /// # Safety
     /// `hardware_buffer` must be null or point to a valid `AHardwareBuffer` owned by the decoder.
     /// The caller must invoke this only after acquiring and waiting for the corresponding eye.
-    pub unsafe fn render_view(&self, hardware_buffer: *mut c_void, eye: usize) {
+    pub unsafe fn render_view(
+        &self,
+        hardware_buffer: *mut c_void,
+        eye: usize,
+        foveation_center_shifts: Option<[[f32; 2]; 2]>,
+    ) {
         let gl = &self.context.gl_context;
 
         unsafe {
@@ -401,8 +475,13 @@ impl HuaweiStreamRenderer {
                             ck!(gl.uniform_2_f32(Some(eye_x_range_uloc), x_min, x_max));
                             ck!(gl.draw_arrays(gl::TRIANGLE_STRIP, 0, 4));
                         }
-                        HuaweiStreamGeometry::FfeMeshes { eyes } => {
-                            let mesh = &eyes[eye];
+                        HuaweiStreamGeometry::FfeGrid { mesh, uniforms } => {
+                            if let Some(state) = self.ffe_uniform_state.borrow_mut().as_mut()
+                                && state.update(foveation_center_shifts)
+                            {
+                                upload_ffe_eye_uniforms(gl, uniforms, state.uniforms());
+                            }
+                            ck!(gl.uniform_1_i32(Some(&uniforms.eye_index), eye as i32));
                             ck!(gl.bind_vertex_array(Some(mesh.vao)));
                             ck!(gl.draw_elements(
                                 gl::TRIANGLES,
@@ -435,13 +514,11 @@ impl Drop for HuaweiStreamRenderer {
                 && let Some(resources) = self.resources.borrow_mut().take()
             {
                 let gl = &self.context.gl_context;
-                if let HuaweiStreamGeometry::FfeMeshes { eyes } = resources.geometry {
+                if let HuaweiStreamGeometry::FfeGrid { mesh, .. } = resources.geometry {
                     gl.bind_vertex_array(None);
-                    for mesh in eyes {
-                        gl.delete_vertex_array(mesh.vao);
-                        gl.delete_buffer(mesh.vbo);
-                        gl.delete_buffer(mesh.ibo);
-                    }
+                    gl.delete_vertex_array(mesh.vao);
+                    gl.delete_buffer(mesh.vbo);
+                    gl.delete_buffer(mesh.ibo);
                 }
                 gl.delete_program(resources.program);
                 gl.delete_texture(resources.surface_texture);
