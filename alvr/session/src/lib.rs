@@ -683,7 +683,7 @@ mod tests {
     }
 
     #[test]
-    fn test_session_default_disables_mdns_and_has_valid_pin() {
+    fn test_session_default_enables_mdns_and_has_valid_pin() {
         let session = SessionConfig::default();
         assert!(is_valid_pairing_pin(&session.pairing_pin));
         assert!(
@@ -692,7 +692,7 @@ mod tests {
                 .connection
                 .client_discovery
                 .as_option()
-                .is_none()
+                .is_some()
         );
     }
 

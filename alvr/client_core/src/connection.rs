@@ -3,6 +3,7 @@
 use crate::{
     ClientCapabilities, ClientCoreEvent, VideoFrameMetadata,
     logging_backend::{LOG_CHANNEL_SENDER, LogMirrorData},
+    sockets::AnnouncerSocket,
     statistics::StatisticsManager,
     thermal::ThermalMonitor,
 };
@@ -20,12 +21,12 @@ use alvr_packets::{
 };
 use alvr_session::{SocketTransport, settings_schema::Switch};
 use alvr_sockets::{
-    HandshakeConnection, KEEPALIVE_INTERVAL, KEEPALIVE_TIMEOUT, ServerConnectionResult,
+    HandshakeConnection, KEEPALIVE_INTERVAL, KEEPALIVE_TIMEOUT, PeerType, ServerConnectionResult,
     SocketConnection, SocketConnectionConfig, StreamSender,
 };
 use std::{
     collections::VecDeque,
-    net::SocketAddr,
+    net::{IpAddr, SocketAddr, TcpListener},
     sync::{
         Arc,
         atomic::{AtomicBool, Ordering},
@@ -47,7 +48,12 @@ const INITIAL_MESSAGE: &str = concat!(
 const MISSING_SERVER_IP_MESSAGE: &str = concat!(
     "Server IP is not configured.\n",
     "Return to the phone launcher and enter the PC IP\n",
-    "to pair this device.",
+    "to pair this device, or connect via USB ADB.",
+);
+const SEARCHING_FOR_STREAMER_MESSAGE: &str = concat!(
+    "Searching for streamer...\n",
+    "Open ALVR on your PC then click \"Trust\"\n",
+    "next to the device entry",
 );
 const PIN_REQUIRED_MESSAGE: &str = concat!(
     "This device is not paired with the PC yet.\n",
@@ -71,6 +77,7 @@ const VIDEO_PARSE_ERROR_MESSAGE: &str =
     "Failed to parse video packet.\nPlease check streamer and client version compatibility.";
 
 const PAIRING_PROBE_TIMEOUT: Duration = Duration::from_secs(2);
+const CLIENT_ACCEPT_POLL_TIMEOUT: Duration = Duration::from_millis(200);
 const DIRECT_CONNECT_TIMEOUT: Duration = Duration::from_secs(1);
 const DIRECT_CONNECT_RETRY_INTERVAL: Duration = Duration::from_secs(1);
 const PIN_REQUIRED_RETRY_INTERVAL: Duration = Duration::from_secs(2);
@@ -192,6 +199,14 @@ pub fn submit_direct_pairing_pin(
     )
 }
 
+fn waiting_hud_message(is_huawei: bool) -> &'static str {
+    if is_huawei {
+        MISSING_SERVER_IP_MESSAGE
+    } else {
+        SEARCHING_FOR_STREAMER_MESSAGE
+    }
+}
+
 fn set_hud_message(event_queue: &Mutex<VecDeque<ClientCoreEvent>>, message: &str) {
     let manual_target = crate::get_manual_server_address();
     let local_ip = manual_target
@@ -199,7 +214,7 @@ fn set_hud_message(event_queue: &Mutex<VecDeque<ClientCoreEvent>>, message: &str
         .unwrap_or_else(alvr_system_info::local_ip);
     let target_line = manual_target
         .map(|addr| format!("\nTarget PC: {}", crate::format_manual_server_addr(addr)))
-        .unwrap_or_else(|| "\nTarget PC: Not set".to_owned());
+        .unwrap_or_default();
     let message = format!(
         "ALVR v{}\nhostname: {}\nIP: {}{target_line}\n\n{message}",
         *ALVR_VERSION,
@@ -212,16 +227,53 @@ fn set_hud_message(event_queue: &Mutex<VecDeque<ClientCoreEvent>>, message: &str
         .push_back(ClientCoreEvent::UpdateHudMessage(message));
 }
 
-fn sleep_while_resumed(lifecycle_state: &RwLock<LifecycleState>, duration: Duration) -> bool {
+enum WaitOutcome {
+    Accepted(HandshakeConnection, IpAddr),
+    TimedOut,
+    Paused,
+}
+
+fn wait_or_accept_inbound(
+    lifecycle_state: &RwLock<LifecycleState>,
+    listener_socket: Option<&TcpListener>,
+    duration: Duration,
+) -> WaitOutcome {
     let start = Instant::now();
-    while start.elapsed() < duration {
+    loop {
         if *lifecycle_state.read() != LifecycleState::Resumed {
-            return false;
+            return WaitOutcome::Paused;
         }
-        let remaining = duration.saturating_sub(start.elapsed());
-        thread::sleep(remaining.min(SLEEP_POLL_STEP));
+
+        if let Some(listener) = listener_socket {
+            match HandshakeConnection::connect_to(
+                HANDSHAKE_ACTION_TIMEOUT,
+                PeerType::Server(listener),
+            ) {
+                Ok((conn, server_ip)) => return WaitOutcome::Accepted(conn, server_ip),
+                Err(ConnectionError::TryAgain(_)) => (),
+                Err(e) => {
+                    debug!("Inbound CLIENT_PORT accept failed: {e}");
+                    let remaining = duration.saturating_sub(start.elapsed());
+                    if !remaining.is_zero() {
+                        thread::sleep(remaining.min(SLEEP_POLL_STEP));
+                    }
+                }
+            }
+        } else {
+            let remaining = duration.saturating_sub(start.elapsed());
+            if !remaining.is_zero() {
+                thread::sleep(remaining.min(SLEEP_POLL_STEP));
+            }
+        }
+
+        if start.elapsed() >= duration {
+            return if *lifecycle_state.read() == LifecycleState::Resumed {
+                WaitOutcome::TimedOut
+            } else {
+                WaitOutcome::Paused
+            };
+        }
     }
-    *lifecycle_state.read() == LifecycleState::Resumed
 }
 
 fn is_streaming(ctx: &ConnectionContext) -> bool {
@@ -273,6 +325,12 @@ fn connection_pipeline(
 
     let (mut handshake_connection, server_ip) = {
         let hostname = crate::get_client_hostname();
+        let is_huawei = capabilities.platform.is_huawei();
+        let listener_socket = alvr_sockets::get_server_listener(CLIENT_ACCEPT_POLL_TIMEOUT)
+            .inspect_err(|e| warn!("Failed to bind CLIENT_PORT listener: {e}"))
+            .ok();
+        let mut announcer_socket: Option<AnnouncerSocket> = None;
+        let mut announcer_init_failed = false;
 
         loop {
             if *lifecycle_state.read() != LifecycleState::Resumed {
@@ -280,12 +338,39 @@ fn connection_pipeline(
             }
 
             let Some(target_addr) = crate::get_manual_server_address() else {
-                set_hud_message(&event_queue, MISSING_SERVER_IP_MESSAGE);
-                if !sleep_while_resumed(&lifecycle_state, DIRECT_CONNECT_RETRY_INTERVAL) {
-                    return Ok(());
+                if announcer_socket.is_none() && !announcer_init_failed {
+                    match AnnouncerSocket::new(&hostname) {
+                        Ok(announcer) => announcer_socket = Some(announcer),
+                        Err(e) => {
+                            warn!("Failed to initialize mDNS announcer: {e}");
+                            announcer_init_failed = true;
+                        }
+                    }
                 }
-                continue;
+                if let Some(announcer) = &announcer_socket
+                    && let Err(e) = announcer.announce()
+                {
+                    debug!("Failed to announce mDNS service: {e}");
+                }
+
+                set_hud_message(&event_queue, waiting_hud_message(is_huawei));
+                match wait_or_accept_inbound(
+                    &lifecycle_state,
+                    listener_socket.as_ref(),
+                    DIRECT_CONNECT_RETRY_INTERVAL,
+                ) {
+                    WaitOutcome::Accepted(conn, server_ip) => {
+                        info!("Accepted inbound server connection from {server_ip}");
+                        set_hud_message(&event_queue, SUCCESS_CONNECT_MESSAGE);
+                        break (conn, server_ip);
+                    }
+                    WaitOutcome::Paused => return Ok(()),
+                    WaitOutcome::TimedOut => continue,
+                }
             };
+
+            // Stop mDNS announcements while a manual server address is configured.
+            announcer_socket = None;
 
             let target_display = crate::format_manual_server_addr(target_addr);
             set_hud_message(
@@ -298,7 +383,7 @@ fn connection_pipeline(
                 ),
             );
 
-            match HandshakeConnection::connect_direct(
+            let retry_interval = match HandshakeConnection::connect_direct(
                 DIRECT_CONNECT_TIMEOUT,
                 HANDSHAKE_ACTION_TIMEOUT,
                 target_addr,
@@ -309,79 +394,72 @@ fn connection_pipeline(
                     };
                     if let Err(e) = direct_conn.send(&request) {
                         debug!("Failed sending direct connect request to {target_addr}: {e}");
-                        if !sleep_while_resumed(&lifecycle_state, DIRECT_CONNECT_RETRY_INTERVAL) {
-                            return Ok(());
-                        }
-                        continue;
-                    }
-
-                    match direct_conn.recv::<DirectConnectResponse>(HANDSHAKE_ACTION_TIMEOUT) {
-                        Ok(DirectConnectResponse::Accepted) => {
-                            info!("Trusted direct connection accepted by {target_addr}");
-                            set_hud_message(&event_queue, SUCCESS_CONNECT_MESSAGE);
-                            break (direct_conn, server_ip);
-                        }
-                        Ok(DirectConnectResponse::PinRequired) => {
-                            info!(
-                                "Device {hostname} is not paired with {target_addr}; waiting for phone launcher pairing"
-                            );
-                            set_hud_message(&event_queue, PIN_REQUIRED_MESSAGE);
-                            if !sleep_while_resumed(&lifecycle_state, PIN_REQUIRED_RETRY_INTERVAL) {
-                                return Ok(());
+                        DIRECT_CONNECT_RETRY_INTERVAL
+                    } else {
+                        match direct_conn.recv::<DirectConnectResponse>(HANDSHAKE_ACTION_TIMEOUT) {
+                            Ok(DirectConnectResponse::Accepted) => {
+                                info!("Trusted direct connection accepted by {target_addr}");
+                                set_hud_message(&event_queue, SUCCESS_CONNECT_MESSAGE);
+                                break (direct_conn, server_ip);
                             }
-                        }
-                        Ok(DirectConnectResponse::PendingTrust) => {
-                            info!(
-                                "Device {hostname} is waiting for PC Trust confirmation on {target_addr}"
-                            );
-                            set_hud_message(&event_queue, PENDING_TRUST_MESSAGE);
-                            if !sleep_while_resumed(&lifecycle_state, DIRECT_CONNECT_RETRY_INTERVAL)
-                            {
-                                return Ok(());
+                            Ok(DirectConnectResponse::PinRequired) => {
+                                info!(
+                                    "Device {hostname} is not paired with {target_addr}; waiting for phone launcher pairing"
+                                );
+                                set_hud_message(&event_queue, PIN_REQUIRED_MESSAGE);
+                                PIN_REQUIRED_RETRY_INTERVAL
                             }
-                        }
-                        Ok(DirectConnectResponse::AlreadyConnected) => {
-                            info!(
-                                "Server {target_addr} reports client is already connected; retrying"
-                            );
-                            set_hud_message(&event_queue, ALREADY_CONNECTED_MESSAGE);
-                            if !sleep_while_resumed(&lifecycle_state, DIRECT_CONNECT_RETRY_INTERVAL)
-                            {
-                                return Ok(());
+                            Ok(DirectConnectResponse::PendingTrust) => {
+                                info!(
+                                    "Device {hostname} is waiting for PC Trust confirmation on {target_addr}"
+                                );
+                                set_hud_message(&event_queue, PENDING_TRUST_MESSAGE);
+                                DIRECT_CONNECT_RETRY_INTERVAL
                             }
-                        }
-                        Ok(DirectConnectResponse::InvalidPin) => {
-                            warn!("Unexpected InvalidPin on trusted Connect from {target_addr}");
-                            set_hud_message(&event_queue, PIN_REQUIRED_MESSAGE);
-                            if !sleep_while_resumed(&lifecycle_state, PIN_REQUIRED_RETRY_INTERVAL) {
-                                return Ok(());
+                            Ok(DirectConnectResponse::AlreadyConnected) => {
+                                info!(
+                                    "Server {target_addr} reports client is already connected; retrying"
+                                );
+                                set_hud_message(&event_queue, ALREADY_CONNECTED_MESSAGE);
+                                DIRECT_CONNECT_RETRY_INTERVAL
                             }
-                        }
-                        Ok(DirectConnectResponse::InvalidRequest(reason)) => {
-                            warn!("Direct connection rejected by {target_addr}: {reason}");
-                            set_hud_message(
-                                &event_queue,
-                                &format!("Connection rejected:\n{reason}"),
-                            );
-                            if !sleep_while_resumed(&lifecycle_state, PIN_REQUIRED_RETRY_INTERVAL) {
-                                return Ok(());
+                            Ok(DirectConnectResponse::InvalidPin) => {
+                                warn!(
+                                    "Unexpected InvalidPin on trusted Connect from {target_addr}"
+                                );
+                                set_hud_message(&event_queue, PIN_REQUIRED_MESSAGE);
+                                PIN_REQUIRED_RETRY_INTERVAL
                             }
-                        }
-                        Err(e) => {
-                            debug!("Direct handshake response from {target_addr} failed: {e}");
-                            if !sleep_while_resumed(&lifecycle_state, DIRECT_CONNECT_RETRY_INTERVAL)
-                            {
-                                return Ok(());
+                            Ok(DirectConnectResponse::InvalidRequest(reason)) => {
+                                warn!("Direct connection rejected by {target_addr}: {reason}");
+                                set_hud_message(
+                                    &event_queue,
+                                    &format!("Connection rejected:\n{reason}"),
+                                );
+                                PIN_REQUIRED_RETRY_INTERVAL
+                            }
+                            Err(e) => {
+                                debug!("Direct handshake response from {target_addr} failed: {e}");
+                                DIRECT_CONNECT_RETRY_INTERVAL
                             }
                         }
                     }
                 }
                 Err(e) => {
                     debug!("Direct TCP connect to {target_addr} failed: {e}");
-                    if !sleep_while_resumed(&lifecycle_state, DIRECT_CONNECT_RETRY_INTERVAL) {
-                        return Ok(());
-                    }
+                    DIRECT_CONNECT_RETRY_INTERVAL
                 }
+            };
+
+            match wait_or_accept_inbound(&lifecycle_state, listener_socket.as_ref(), retry_interval)
+            {
+                WaitOutcome::Accepted(conn, server_ip) => {
+                    info!("Accepted inbound server connection from {server_ip}");
+                    set_hud_message(&event_queue, SUCCESS_CONNECT_MESSAGE);
+                    break (conn, server_ip);
+                }
+                WaitOutcome::Paused => return Ok(()),
+                WaitOutcome::TimedOut => (),
             }
         }
     };
@@ -964,4 +1042,78 @@ fn connection_pipeline(
     dbg_connection!("connection_pipeline: End");
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::net::{Ipv4Addr, TcpStream};
+
+    #[test]
+    fn waiting_hud_message_is_platform_specific() {
+        let huawei_msg = waiting_hud_message(true);
+        assert!(huawei_msg.contains("phone launcher"));
+
+        let openxr_msg = waiting_hud_message(false);
+        assert!(openxr_msg.contains("Trust"));
+        assert!(!openxr_msg.contains("phone launcher"));
+    }
+
+    #[test]
+    fn wait_or_accept_inbound_accepts_connection_on_listener() {
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let addr = listener.local_addr().unwrap();
+        let lifecycle_state = RwLock::new(LifecycleState::Resumed);
+
+        let connector = thread::spawn(move || TcpStream::connect(addr).unwrap());
+
+        let outcome =
+            wait_or_accept_inbound(&lifecycle_state, Some(&listener), Duration::from_secs(1));
+        let _client = connector.join().unwrap();
+
+        match outcome {
+            WaitOutcome::Accepted(_conn, peer_ip) => {
+                assert_eq!(peer_ip, IpAddr::V4(Ipv4Addr::LOCALHOST));
+            }
+            WaitOutcome::TimedOut => panic!("expected inbound connection to be accepted"),
+            WaitOutcome::Paused => panic!("unexpected pause outcome"),
+        }
+    }
+
+    #[test]
+    fn wait_or_accept_inbound_times_out_and_respects_pause() {
+        let lifecycle_state = Arc::new(RwLock::new(LifecycleState::Resumed));
+
+        // 1. Without a listener, wait_or_accept_inbound times out cleanly.
+        let start = Instant::now();
+        let outcome = wait_or_accept_inbound(&lifecycle_state, None, Duration::from_millis(120));
+        assert!(matches!(outcome, WaitOutcome::TimedOut));
+        assert!(start.elapsed() < Duration::from_millis(500));
+
+        // 2. With a real timed listener (same SO_RCVTIMEO path as get_server_listener),
+        // wait_or_accept_inbound times out cleanly without blocking forever.
+        if let Ok(listener) = alvr_sockets::get_server_listener(Duration::from_millis(50)) {
+            let start = Instant::now();
+            let outcome = wait_or_accept_inbound(
+                &lifecycle_state,
+                Some(&listener),
+                Duration::from_millis(120),
+            );
+            assert!(matches!(outcome, WaitOutcome::TimedOut));
+            assert!(start.elapsed() < Duration::from_millis(500));
+        }
+
+        // 3. Pausing exits promptly without waiting for the full interval.
+        let lifecycle_for_pause = Arc::clone(&lifecycle_state);
+        let pauser = thread::spawn(move || {
+            thread::sleep(Duration::from_millis(80));
+            *lifecycle_for_pause.write() = LifecycleState::Idle;
+        });
+
+        let start = Instant::now();
+        let outcome = wait_or_accept_inbound(&lifecycle_state, None, Duration::from_secs(2));
+        pauser.join().unwrap();
+        assert!(matches!(outcome, WaitOutcome::Paused));
+        assert!(start.elapsed() < Duration::from_millis(500));
+    }
 }

@@ -1,17 +1,23 @@
-#![allow(dead_code)]
-
 use alvr_common::anyhow::{Result, bail};
 use mdns_sd::{ServiceDaemon, ServiceInfo};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, UdpSocket};
 
 const MDNS_PORT: u16 = 5353;
+#[allow(dead_code)]
 const DNS_TYPE_A: u16 = 1;
+#[allow(dead_code)]
 const DNS_TYPE_PTR: u16 = 12;
+#[allow(dead_code)]
 const DNS_TYPE_TXT: u16 = 16;
+#[allow(dead_code)]
 const DNS_TYPE_AAAA: u16 = 28;
+#[allow(dead_code)]
 const DNS_TYPE_SRV: u16 = 33;
+#[allow(dead_code)]
 const DNS_CLASS_IN: u16 = 1;
+#[allow(dead_code)]
 const DNS_CLASS_IN_FLUSH: u16 = 0x8001;
+#[allow(dead_code)]
 const MDNS_TTL_SECONDS: u32 = 120;
 
 pub struct AnnouncerSocket {
@@ -51,6 +57,12 @@ impl AnnouncerSocket {
     }
 }
 
+impl Drop for AnnouncerSocket {
+    fn drop(&mut self) {
+        let _ = self.daemon.shutdown();
+    }
+}
+
 /// Resolves the best local source IP address able to route to `target`, falling back to
 /// `alvr_system_info::local_ip()`. This handles Wi-Fi, USB tethering, hotspots, and VPNs.
 pub fn resolve_local_ip_for(target: SocketAddr) -> IpAddr {
@@ -70,6 +82,7 @@ pub fn resolve_local_ip_for(target: SocketAddr) -> IpAddr {
     alvr_system_info::local_ip()
 }
 
+#[allow(dead_code)]
 fn encode_dns_name(buf: &mut Vec<u8>, name: &str) {
     for label in name.trim_end_matches('.').split('.') {
         if label.is_empty() {
@@ -83,6 +96,7 @@ fn encode_dns_name(buf: &mut Vec<u8>, name: &str) {
     buf.push(0);
 }
 
+#[allow(dead_code)]
 fn write_rr_header(buf: &mut Vec<u8>, name: &str, rr_type: u16, rr_class: u16, ttl: u32) -> usize {
     encode_dns_name(buf, name);
     buf.extend_from_slice(&rr_type.to_be_bytes());
@@ -93,6 +107,7 @@ fn write_rr_header(buf: &mut Vec<u8>, name: &str, rr_type: u16, rr_class: u16, t
     rdlength_pos
 }
 
+#[allow(dead_code)]
 fn finish_rr(buf: &mut [u8], rdlength_pos: usize) {
     let rdata_len = (buf.len() - (rdlength_pos + 2)) as u16;
     buf[rdlength_pos..rdlength_pos + 2].copy_from_slice(&rdata_len.to_be_bytes());
@@ -101,6 +116,7 @@ fn finish_rr(buf: &mut [u8], rdlength_pos: usize) {
 /// Builds an RFC 6762 unsolicited DNS response packet announcing this ALVR client service
 /// (`_alvr._tcp.local.`) so an ALVR v21 PC server's `mdns-sd` daemon can resolve the client
 /// over unicast UDP even when multicast mDNS is blocked or across subnets.
+#[allow(dead_code)]
 pub fn build_unicast_mdns_response(
     hostname: &str,
     local_ip: IpAddr,
@@ -197,6 +213,7 @@ pub fn build_unicast_mdns_response(
     packet
 }
 
+#[allow(dead_code)]
 pub fn announce_unicast_mdns(target_ip: IpAddr, hostname: &str) -> Result<()> {
     let target_mdns = SocketAddr::new(target_ip, MDNS_PORT);
     let local_ip = resolve_local_ip_for(target_mdns);

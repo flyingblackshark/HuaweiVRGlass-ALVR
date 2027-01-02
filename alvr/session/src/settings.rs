@@ -2291,7 +2291,7 @@ pub fn session_settings_default() -> SettingsDefault {
                 },
             },
             client_discovery: SwitchDefault {
-                enabled: false,
+                enabled: true,
                 content: DiscoveryConfigDefault {
                     auto_trust_clients: cfg!(debug_assertions),
                 },
