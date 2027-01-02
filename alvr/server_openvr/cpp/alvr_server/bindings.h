@@ -136,7 +136,6 @@ struct Settings {
     unsigned int m_amfPreProcTor;
     bool m_intelLowPowerMode;
     unsigned int m_intelQualityPreset;
-    unsigned int m_intelAsyncDepth;
     bool m_intelEnableIntraRefresh;
     unsigned int m_intelIntraRefreshCycleSize;
     unsigned int m_encoderQualityPreset;
