@@ -3,7 +3,7 @@ use alvr_common::{
     glam::Vec3,
 };
 use alvr_packets::{ButtonEntry, ButtonValue};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 // Huawei HVRSDK 3.5.0.82 (`HxrController::updateInputs`) already maps raw [0.0, 1.0] ADC
 // readings via `(raw - 0.5) * 2.0` into [-1.0, +1.0] before returning them from
@@ -28,6 +28,10 @@ pub const MAX_HEAD_ANGULAR_VELOCITY_RAD_S: f32 = 20.0;
 
 #[cfg_attr(not(target_os = "android"), allow(dead_code))]
 const DEFAULT_HUAWEI_FRAME_INTERVAL: Duration = Duration::from_nanos(14_285_714);
+#[cfg_attr(not(target_os = "android"), allow(dead_code))]
+const HUAWEI_FRAME_POLL_BUDGET_FRACTION: f32 = 0.55;
+#[cfg_attr(not(target_os = "android"), allow(dead_code))]
+const HUAWEI_MIN_RENDER_HEADROOM: Duration = Duration::from_micros(6_400);
 
 /// Normalizes Huawei 6DoF controller thumbstick axes returned by HVRSDK OpenXR (`[-1.0, 1.0]`,
 /// inverted Y) into standard `[-1.0, 1.0]` coordinates (up positive) with center calibration
@@ -380,6 +384,16 @@ impl HuaweiHapticsLimiter {
             state.next_allowed = Some(now + HUAWEI_HAPTIC_ERROR_BACKOFF);
         }
     }
+}
+
+/// Computes the video-frame poll deadline anchored to `frame_wait_end` (`xrWaitFrame` return),
+/// capping the wait budget at 55% of `frame_interval` while reserving at least 6.4 ms for
+/// inline tracking, dual-eye swapchain rendering, and `xrEndFrame`.
+#[cfg_attr(not(target_os = "android"), allow(dead_code))]
+pub fn compute_frame_poll_deadline(frame_wait_end: Instant, frame_interval: Duration) -> Instant {
+    let fractional_budget = frame_interval.mul_f32(HUAWEI_FRAME_POLL_BUDGET_FRACTION);
+    let headroom_capped_budget = frame_interval.saturating_sub(HUAWEI_MIN_RENDER_HEADROOM);
+    frame_wait_end + fractional_budget.min(headroom_capped_budget)
 }
 
 #[cfg(test)]
@@ -756,5 +770,65 @@ mod tests {
                 )
                 .is_some()
         );
+    }
+
+    #[test]
+    fn computes_frame_poll_deadline_anchored_to_frame_wait_end_at_70hz() {
+        let frame_interval = DEFAULT_HUAWEI_FRAME_INTERVAL;
+        let anchor_a = Instant::now();
+        let shift = Duration::from_millis(3);
+        let anchor_b = anchor_a + shift;
+
+        let deadline_a = compute_frame_poll_deadline(anchor_a, frame_interval);
+        let deadline_b = compute_frame_poll_deadline(anchor_b, frame_interval);
+
+        // Anchored directly to frame_wait_end
+        assert_eq!(deadline_b.duration_since(deadline_a), shift);
+
+        // 55% of 14.285714 ms is ~7.857 ms, leaving ~6.429 ms (>= 6.4 ms) of render headroom
+        let wait_budget = deadline_a.duration_since(anchor_a);
+        assert_eq!(
+            wait_budget,
+            frame_interval.mul_f32(HUAWEI_FRAME_POLL_BUDGET_FRACTION)
+        );
+        let remaining_headroom = frame_interval.saturating_sub(wait_budget);
+        assert!(remaining_headroom >= HUAWEI_MIN_RENDER_HEADROOM);
+    }
+
+    #[test]
+    fn computes_frame_poll_deadline_without_underflow_for_zero_and_tiny_intervals() {
+        let anchor = Instant::now();
+
+        for interval in [
+            Duration::ZERO,
+            Duration::from_nanos(1),
+            Duration::from_millis(3),
+            HUAWEI_MIN_RENDER_HEADROOM,
+        ] {
+            let deadline = compute_frame_poll_deadline(anchor, interval);
+            assert_eq!(deadline, anchor);
+        }
+    }
+
+    #[test]
+    fn computes_frame_poll_deadline_enforcing_fractional_cap_and_min_headroom() {
+        let anchor = Instant::now();
+
+        // Shorter 90 Hz interval (11.111 ms): headroom floor (6.4 ms) is tighter than 55% cap
+        let interval_90hz = Duration::from_nanos(11_111_111);
+        let deadline_90hz = compute_frame_poll_deadline(anchor, interval_90hz);
+        let wait_90hz = deadline_90hz.duration_since(anchor);
+        assert_eq!(wait_90hz, interval_90hz - HUAWEI_MIN_RENDER_HEADROOM);
+        assert_eq!(interval_90hz - wait_90hz, HUAWEI_MIN_RENDER_HEADROOM);
+
+        // Longer 60 Hz interval (16.667 ms): 55% cap is tighter than 6.4 ms headroom floor
+        let interval_60hz = Duration::from_nanos(16_666_667);
+        let deadline_60hz = compute_frame_poll_deadline(anchor, interval_60hz);
+        let wait_60hz = deadline_60hz.duration_since(anchor);
+        assert_eq!(
+            wait_60hz,
+            interval_60hz.mul_f32(HUAWEI_FRAME_POLL_BUDGET_FRACTION)
+        );
+        assert!(interval_60hz - wait_60hz > HUAWEI_MIN_RENDER_HEADROOM);
     }
 }
