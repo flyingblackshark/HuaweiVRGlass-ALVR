@@ -25,7 +25,7 @@ use alvr_sockets::{
 };
 use std::{
     collections::VecDeque,
-    net::SocketAddr,
+    net::{IpAddr, SocketAddr},
     sync::{
         Arc,
         atomic::{AtomicBool, Ordering},
@@ -133,6 +133,92 @@ impl VideoParseErrorTracker {
     }
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct HudMessageKey {
+    manual_target: Option<SocketAddr>,
+    hostname: String,
+    message: String,
+}
+
+#[derive(Default)]
+struct HudMessageCache {
+    last_key: Option<HudMessageKey>,
+}
+
+impl HudMessageCache {
+    fn should_emit(
+        &mut self,
+        manual_target: Option<SocketAddr>,
+        hostname: &str,
+        message: &str,
+    ) -> bool {
+        if let Some(last) = &self.last_key
+            && last.manual_target == manual_target
+            && last.hostname == hostname
+            && last.message == message
+        {
+            return false;
+        }
+
+        self.last_key = Some(HudMessageKey {
+            manual_target,
+            hostname: hostname.to_owned(),
+            message: message.to_owned(),
+        });
+        true
+    }
+
+    fn reset(&mut self) {
+        self.last_key = None;
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DirectConnectWaitingStatus {
+    PinRequired,
+    PendingTrust,
+    AlreadyConnected,
+    InvalidPin,
+    InvalidRequest,
+}
+
+#[derive(Default)]
+struct DirectConnectRetryHudState {
+    last_target: Option<SocketAddr>,
+    waiting_status: Option<DirectConnectWaitingStatus>,
+}
+
+impl DirectConnectRetryHudState {
+    fn should_show_connecting(&self, target_addr: SocketAddr) -> bool {
+        self.last_target != Some(target_addr) || self.waiting_status.is_none()
+    }
+
+    fn record_attempt(&mut self, target_addr: SocketAddr) {
+        if self.last_target != Some(target_addr) {
+            self.last_target = Some(target_addr);
+            self.waiting_status = None;
+        }
+    }
+
+    fn record_waiting_status(
+        &mut self,
+        target_addr: SocketAddr,
+        status: DirectConnectWaitingStatus,
+    ) {
+        self.last_target = Some(target_addr);
+        self.waiting_status = Some(status);
+    }
+
+    fn record_transport_error(&mut self) {
+        self.waiting_status = None;
+    }
+
+    fn record_missing_target(&mut self) {
+        self.last_target = None;
+        self.waiting_status = None;
+    }
+}
+
 pub type DecoderCallback = dyn FnMut(Duration, &[u8]) -> bool + Send;
 
 #[derive(Default)]
@@ -148,6 +234,7 @@ pub struct ConnectionContext {
     pub video_frame_metadata_queue: Mutex<VecDeque<(Duration, VideoFrameMetadata)>>,
     pub max_prediction: RwLock<Duration>,
     pub thermal_monitor: Mutex<ThermalMonitor>,
+    hud_message_cache: Mutex<HudMessageCache>,
 }
 
 fn exchange_direct_request(
@@ -192,24 +279,59 @@ pub fn submit_direct_pairing_pin(
     )
 }
 
-fn set_hud_message(event_queue: &Mutex<VecDeque<ClientCoreEvent>>, message: &str) {
-    let manual_target = crate::get_manual_server_address();
-    let local_ip = manual_target
-        .map(crate::sockets::resolve_local_ip_for)
-        .unwrap_or_else(alvr_system_info::local_ip);
+fn set_hud_message_with_resolver<F>(
+    ctx: &ConnectionContext,
+    event_queue: &Mutex<VecDeque<ClientCoreEvent>>,
+    manual_target: Option<SocketAddr>,
+    hostname: &str,
+    message: &str,
+    resolve_local_ip: F,
+) -> bool
+where
+    F: FnOnce(Option<SocketAddr>) -> IpAddr,
+{
+    if !ctx
+        .hud_message_cache
+        .lock()
+        .should_emit(manual_target, hostname, message)
+    {
+        return false;
+    }
+
+    let local_ip = resolve_local_ip(manual_target);
     let target_line = manual_target
         .map(|addr| format!("\nTarget PC: {}", crate::format_manual_server_addr(addr)))
         .unwrap_or_else(|| "\nTarget PC: Not set".to_owned());
     let message = format!(
         "ALVR v{}\nhostname: {}\nIP: {}{target_line}\n\n{message}",
-        *ALVR_VERSION,
-        crate::get_client_hostname(),
-        local_ip,
+        *ALVR_VERSION, hostname, local_ip,
     );
 
     event_queue
         .lock()
         .push_back(ClientCoreEvent::UpdateHudMessage(message));
+    true
+}
+
+fn set_hud_message(
+    ctx: &ConnectionContext,
+    event_queue: &Mutex<VecDeque<ClientCoreEvent>>,
+    message: &str,
+) {
+    let manual_target = crate::get_manual_server_address();
+    let hostname = crate::get_client_hostname();
+    set_hud_message_with_resolver(
+        ctx,
+        event_queue,
+        manual_target,
+        &hostname,
+        message,
+        |target| {
+            target
+                .map(crate::sockets::resolve_local_ip_for)
+                .unwrap_or_else(alvr_system_info::local_ip)
+        },
+    );
 }
 
 fn sleep_while_resumed(lifecycle_state: &RwLock<LifecycleState>, duration: Duration) -> bool {
@@ -236,10 +358,15 @@ pub fn connection_lifecycle_loop(
 ) {
     dbg_connection!("connection_lifecycle_loop: Begin");
 
-    set_hud_message(&event_queue, INITIAL_MESSAGE);
+    set_hud_message(&ctx, &event_queue, INITIAL_MESSAGE);
 
+    let mut was_sleeping = false;
     while *lifecycle_state.read() != LifecycleState::ShuttingDown {
         if *lifecycle_state.read() == LifecycleState::Resumed {
+            if was_sleeping {
+                ctx.hud_message_cache.lock().reset();
+                was_sleeping = false;
+            }
             if let Err(e) = connection_pipeline(
                 capabilities.clone(),
                 Arc::clone(&ctx),
@@ -247,10 +374,12 @@ pub fn connection_lifecycle_loop(
                 Arc::clone(&event_queue),
             ) {
                 let message = format!("Connection error:\n{e}\nCheck the PC for more details");
-                set_hud_message(&event_queue, &message);
+                set_hud_message(&ctx, &event_queue, &message);
                 error!("Connection error: {e}");
             }
         } else {
+            was_sleeping = true;
+            ctx.hud_message_cache.lock().reset();
             debug!("Skip try connection because the device is sleeping");
         }
 
@@ -270,9 +399,11 @@ fn connection_pipeline(
     event_queue: Arc<Mutex<VecDeque<ClientCoreEvent>>>,
 ) -> ConResult {
     dbg_connection!("connection_pipeline: Begin");
+    ctx.hud_message_cache.lock().reset();
 
     let (mut handshake_connection, server_ip) = {
         let hostname = crate::get_client_hostname();
+        let mut retry_hud_state = DirectConnectRetryHudState::default();
 
         loop {
             if *lifecycle_state.read() != LifecycleState::Resumed {
@@ -280,23 +411,28 @@ fn connection_pipeline(
             }
 
             let Some(target_addr) = crate::get_manual_server_address() else {
-                set_hud_message(&event_queue, MISSING_SERVER_IP_MESSAGE);
+                retry_hud_state.record_missing_target();
+                set_hud_message(&ctx, &event_queue, MISSING_SERVER_IP_MESSAGE);
                 if !sleep_while_resumed(&lifecycle_state, DIRECT_CONNECT_RETRY_INTERVAL) {
                     return Ok(());
                 }
                 continue;
             };
 
-            let target_display = crate::format_manual_server_addr(target_addr);
-            set_hud_message(
-                &event_queue,
-                &format!(
-                    "Connecting to {target_display}...\n\
-                    Ensure ALVR & SteamVR are running on PC\n\
-                    and TCP port {} is allowed.",
-                    target_addr.port(),
-                ),
-            );
+            if retry_hud_state.should_show_connecting(target_addr) {
+                let target_display = crate::format_manual_server_addr(target_addr);
+                set_hud_message(
+                    &ctx,
+                    &event_queue,
+                    &format!(
+                        "Connecting to {target_display}...\n\
+                        Ensure ALVR & SteamVR are running on PC\n\
+                        and TCP port {} is allowed.",
+                        target_addr.port(),
+                    ),
+                );
+            }
+            retry_hud_state.record_attempt(target_addr);
 
             match HandshakeConnection::connect_direct(
                 DIRECT_CONNECT_TIMEOUT,
@@ -308,6 +444,7 @@ fn connection_pipeline(
                         hostname: hostname.clone(),
                     };
                     if let Err(e) = direct_conn.send(&request) {
+                        retry_hud_state.record_transport_error();
                         debug!("Failed sending direct connect request to {target_addr}: {e}");
                         if !sleep_while_resumed(&lifecycle_state, DIRECT_CONNECT_RETRY_INTERVAL) {
                             return Ok(());
@@ -318,14 +455,18 @@ fn connection_pipeline(
                     match direct_conn.recv::<DirectConnectResponse>(HANDSHAKE_ACTION_TIMEOUT) {
                         Ok(DirectConnectResponse::Accepted) => {
                             info!("Trusted direct connection accepted by {target_addr}");
-                            set_hud_message(&event_queue, SUCCESS_CONNECT_MESSAGE);
+                            set_hud_message(&ctx, &event_queue, SUCCESS_CONNECT_MESSAGE);
                             break (direct_conn, server_ip);
                         }
                         Ok(DirectConnectResponse::PinRequired) => {
                             info!(
                                 "Device {hostname} is not paired with {target_addr}; waiting for phone launcher pairing"
                             );
-                            set_hud_message(&event_queue, PIN_REQUIRED_MESSAGE);
+                            retry_hud_state.record_waiting_status(
+                                target_addr,
+                                DirectConnectWaitingStatus::PinRequired,
+                            );
+                            set_hud_message(&ctx, &event_queue, PIN_REQUIRED_MESSAGE);
                             if !sleep_while_resumed(&lifecycle_state, PIN_REQUIRED_RETRY_INTERVAL) {
                                 return Ok(());
                             }
@@ -334,7 +475,11 @@ fn connection_pipeline(
                             info!(
                                 "Device {hostname} is waiting for PC Trust confirmation on {target_addr}"
                             );
-                            set_hud_message(&event_queue, PENDING_TRUST_MESSAGE);
+                            retry_hud_state.record_waiting_status(
+                                target_addr,
+                                DirectConnectWaitingStatus::PendingTrust,
+                            );
+                            set_hud_message(&ctx, &event_queue, PENDING_TRUST_MESSAGE);
                             if !sleep_while_resumed(&lifecycle_state, DIRECT_CONNECT_RETRY_INTERVAL)
                             {
                                 return Ok(());
@@ -344,7 +489,11 @@ fn connection_pipeline(
                             info!(
                                 "Server {target_addr} reports client is already connected; retrying"
                             );
-                            set_hud_message(&event_queue, ALREADY_CONNECTED_MESSAGE);
+                            retry_hud_state.record_waiting_status(
+                                target_addr,
+                                DirectConnectWaitingStatus::AlreadyConnected,
+                            );
+                            set_hud_message(&ctx, &event_queue, ALREADY_CONNECTED_MESSAGE);
                             if !sleep_while_resumed(&lifecycle_state, DIRECT_CONNECT_RETRY_INTERVAL)
                             {
                                 return Ok(());
@@ -352,14 +501,23 @@ fn connection_pipeline(
                         }
                         Ok(DirectConnectResponse::InvalidPin) => {
                             warn!("Unexpected InvalidPin on trusted Connect from {target_addr}");
-                            set_hud_message(&event_queue, PIN_REQUIRED_MESSAGE);
+                            retry_hud_state.record_waiting_status(
+                                target_addr,
+                                DirectConnectWaitingStatus::InvalidPin,
+                            );
+                            set_hud_message(&ctx, &event_queue, PIN_REQUIRED_MESSAGE);
                             if !sleep_while_resumed(&lifecycle_state, PIN_REQUIRED_RETRY_INTERVAL) {
                                 return Ok(());
                             }
                         }
                         Ok(DirectConnectResponse::InvalidRequest(reason)) => {
                             warn!("Direct connection rejected by {target_addr}: {reason}");
+                            retry_hud_state.record_waiting_status(
+                                target_addr,
+                                DirectConnectWaitingStatus::InvalidRequest,
+                            );
                             set_hud_message(
+                                &ctx,
                                 &event_queue,
                                 &format!("Connection rejected:\n{reason}"),
                             );
@@ -368,6 +526,7 @@ fn connection_pipeline(
                             }
                         }
                         Err(e) => {
+                            retry_hud_state.record_transport_error();
                             debug!("Direct handshake response from {target_addr} failed: {e}");
                             if !sleep_while_resumed(&lifecycle_state, DIRECT_CONNECT_RETRY_INTERVAL)
                             {
@@ -377,6 +536,7 @@ fn connection_pipeline(
                     }
                 }
                 Err(e) => {
+                    retry_hud_state.record_transport_error();
                     debug!("Direct TCP connect to {target_addr} failed: {e}");
                     if !sleep_while_resumed(&lifecycle_state, DIRECT_CONNECT_RETRY_INTERVAL) {
                         return Ok(());
@@ -454,18 +614,18 @@ fn connection_pipeline(
         Ok(ServerConnectionResult::Connected(socket)) => socket,
         Ok(ServerConnectionResult::Restarting) => {
             info!("Server restarting");
-            set_hud_message(&event_queue, SERVER_RESTART_MESSAGE);
+            set_hud_message(&ctx, &event_queue, SERVER_RESTART_MESSAGE);
             return Ok(());
         }
         Err(e) => {
             info!("Disconnected from server. Cause: {e}");
-            set_hud_message(&event_queue, SERVER_DISCONNECTED_MESSAGE);
+            set_hud_message(&ctx, &event_queue, SERVER_DISCONNECTED_MESSAGE);
             return Ok(());
         }
     };
 
     info!("Stream starting");
-    set_hud_message(&event_queue, STREAM_STARTING_MESSAGE);
+    set_hud_message(&ctx, &event_queue, STREAM_STARTING_MESSAGE);
     info!("Connected to server");
 
     let preferred_transports = settings.connection.preferred_stream_transports;
@@ -504,7 +664,7 @@ fn connection_pipeline(
                     Err(ConnectionError::TryAgain(_)) => continue,
                     Err(ConnectionError::Other(e)) => {
                         error!("Video receiver stopped: {e}");
-                        set_hud_message(&event_queue, SERVER_DISCONNECTED_MESSAGE);
+                        set_hud_message(&ctx, &event_queue, SERVER_DISCONNECTED_MESSAGE);
                         *ctx.state.write() = ConnectionState::Disconnecting;
                         ctx.disconnected_notif.notify_one();
                         return;
@@ -523,7 +683,7 @@ fn connection_pipeline(
                             MAX_CONSECUTIVE_VIDEO_PARSE_ERRORS
                         );
                         if should_disconnect {
-                            set_hud_message(&event_queue, VIDEO_PARSE_ERROR_MESSAGE);
+                            set_hud_message(&ctx, &event_queue, VIDEO_PARSE_ERROR_MESSAGE);
                             *ctx.state.write() = ConnectionState::Disconnecting;
                             ctx.disconnected_notif.notify_one();
                             return;
@@ -758,7 +918,7 @@ fn connection_pipeline(
                     && let Err(e) = sender.send_header(&packet)
                 {
                     info!("Disconnected from server. Cause: {e:?}");
-                    set_hud_message(&event_queue, SERVER_DISCONNECTED_MESSAGE);
+                    set_hud_message(&ctx, &event_queue, SERVER_DISCONNECTED_MESSAGE);
 
                     break;
                 }
@@ -823,7 +983,7 @@ fn connection_pipeline(
                     }
                     Ok(ServerControlPacket::Restarting) => {
                         info!("{SERVER_RESTART_MESSAGE}");
-                        set_hud_message(&event_queue, SERVER_RESTART_MESSAGE);
+                        set_hud_message(&ctx, &event_queue, SERVER_RESTART_MESSAGE);
                         disconnect_notif.notify_one();
                     }
                     Ok(ServerControlPacket::RealTimeConfig(config)) => {
@@ -841,7 +1001,7 @@ fn connection_pipeline(
                     Err(ConnectionError::TryAgain(_)) => {
                         if Instant::now() > disconnection_deadline {
                             info!("{CONNECTION_TIMEOUT_MESSAGE}");
-                            set_hud_message(&event_queue, CONNECTION_TIMEOUT_MESSAGE);
+                            set_hud_message(&ctx, &event_queue, CONNECTION_TIMEOUT_MESSAGE);
                             disconnect_notif.notify_one();
                         } else {
                             continue;
@@ -849,7 +1009,7 @@ fn connection_pipeline(
                     }
                     Err(e) => {
                         info!("{SERVER_DISCONNECTED_MESSAGE} Cause: {e}");
-                        set_hud_message(&event_queue, SERVER_DISCONNECTED_MESSAGE);
+                        set_hud_message(&ctx, &event_queue, SERVER_DISCONNECTED_MESSAGE);
                         disconnect_notif.notify_one();
                     }
                 }
@@ -879,7 +1039,7 @@ fn connection_pipeline(
                     Err(ConnectionError::TryAgain(_)) => continue,
                     Err(e) => {
                         info!("Disconnected from server. Cause: {e}");
-                        set_hud_message(&event_queue, SERVER_DISCONNECTED_MESSAGE);
+                        set_hud_message(&ctx, &event_queue, SERVER_DISCONNECTED_MESSAGE);
                         disconnect_notif.notify_one();
 
                         return;
@@ -964,4 +1124,263 @@ fn connection_pipeline(
     dbg_connection!("connection_pipeline: End");
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::net::Ipv4Addr;
+
+    fn test_addr(last_octet: u8) -> SocketAddr {
+        SocketAddr::new(IpAddr::V4(Ipv4Addr::new(192, 168, 1, last_octet)), 9943)
+    }
+
+    fn drain_hud_messages(event_queue: &Mutex<VecDeque<ClientCoreEvent>>) -> Vec<String> {
+        let mut queue = event_queue.lock();
+        let mut messages = Vec::new();
+        while let Some(event) = queue.pop_front() {
+            if let ClientCoreEvent::UpdateHudMessage(message) = event {
+                messages.push(message);
+            }
+        }
+        messages
+    }
+
+    #[test]
+    fn hud_deduplication_skips_probe_and_event_for_identical_key() {
+        let ctx = ConnectionContext::default();
+        let event_queue = Mutex::new(VecDeque::new());
+        let target = Some(test_addr(10));
+        let mut probe_count = 0;
+        let resolver = |_| {
+            probe_count += 1;
+            IpAddr::V4(Ipv4Addr::new(192, 168, 1, 20))
+        };
+
+        assert!(set_hud_message_with_resolver(
+            &ctx,
+            &event_queue,
+            target,
+            "huawei.client",
+            PENDING_TRUST_MESSAGE,
+            &mut { resolver },
+        ));
+        assert!(!set_hud_message_with_resolver(
+            &ctx,
+            &event_queue,
+            target,
+            "huawei.client",
+            PENDING_TRUST_MESSAGE,
+            |_| {
+                probe_count += 1;
+                IpAddr::V4(Ipv4Addr::new(192, 168, 1, 20))
+            },
+        ));
+        assert_eq!(probe_count, 1);
+        assert_eq!(drain_hud_messages(&event_queue).len(), 1);
+
+        // Changing target, hostname, or message triggers a new probe and HUD event.
+        assert!(set_hud_message_with_resolver(
+            &ctx,
+            &event_queue,
+            Some(test_addr(11)),
+            "huawei.client",
+            PENDING_TRUST_MESSAGE,
+            |_| {
+                probe_count += 1;
+                IpAddr::V4(Ipv4Addr::new(192, 168, 1, 20))
+            },
+        ));
+        assert!(set_hud_message_with_resolver(
+            &ctx,
+            &event_queue,
+            Some(test_addr(11)),
+            "huawei-2.client",
+            PENDING_TRUST_MESSAGE,
+            |_| {
+                probe_count += 1;
+                IpAddr::V4(Ipv4Addr::new(192, 168, 1, 20))
+            },
+        ));
+        assert!(set_hud_message_with_resolver(
+            &ctx,
+            &event_queue,
+            Some(test_addr(11)),
+            "huawei-2.client",
+            PIN_REQUIRED_MESSAGE,
+            |_| {
+                probe_count += 1;
+                IpAddr::V4(Ipv4Addr::new(192, 168, 1, 20))
+            },
+        ));
+        assert_eq!(probe_count, 4);
+        assert_eq!(drain_hud_messages(&event_queue).len(), 3);
+
+        // Resetting the cache (e.g., on sleep/resume or new pipeline run) forces re-emission.
+        ctx.hud_message_cache.lock().reset();
+        assert!(set_hud_message_with_resolver(
+            &ctx,
+            &event_queue,
+            Some(test_addr(11)),
+            "huawei-2.client",
+            PIN_REQUIRED_MESSAGE,
+            |_| {
+                probe_count += 1;
+                IpAddr::V4(Ipv4Addr::new(192, 168, 1, 20))
+            },
+        ));
+        assert_eq!(probe_count, 5);
+        assert_eq!(drain_hud_messages(&event_queue).len(), 1);
+    }
+
+    #[test]
+    fn repeated_waiting_states_emit_single_hud_update_without_connecting_overwrite() {
+        let statuses = [
+            (
+                DirectConnectWaitingStatus::PendingTrust,
+                PENDING_TRUST_MESSAGE,
+            ),
+            (
+                DirectConnectWaitingStatus::PinRequired,
+                PIN_REQUIRED_MESSAGE,
+            ),
+            (
+                DirectConnectWaitingStatus::AlreadyConnected,
+                ALREADY_CONNECTED_MESSAGE,
+            ),
+            (DirectConnectWaitingStatus::InvalidPin, PIN_REQUIRED_MESSAGE),
+            (
+                DirectConnectWaitingStatus::InvalidRequest,
+                "Connection rejected:\nunsupported client",
+            ),
+        ];
+
+        for (status, status_message) in statuses {
+            let ctx = ConnectionContext::default();
+            let event_queue = Mutex::new(VecDeque::new());
+            let mut retry_state = DirectConnectRetryHudState::default();
+            let target = test_addr(42);
+            let mut probe_count = 0;
+
+            // First attempt emits "Connecting to ..." and then the waiting status.
+            assert!(retry_state.should_show_connecting(target));
+            set_hud_message_with_resolver(
+                &ctx,
+                &event_queue,
+                Some(target),
+                "huawei.client",
+                "Connecting to 192.168.1.42...",
+                |_| {
+                    probe_count += 1;
+                    IpAddr::V4(Ipv4Addr::new(192, 168, 1, 20))
+                },
+            );
+            retry_state.record_attempt(target);
+            retry_state.record_waiting_status(target, status);
+            set_hud_message_with_resolver(
+                &ctx,
+                &event_queue,
+                Some(target),
+                "huawei.client",
+                status_message,
+                |_| {
+                    probe_count += 1;
+                    IpAddr::V4(Ipv4Addr::new(192, 168, 1, 20))
+                },
+            );
+            assert_eq!(drain_hud_messages(&event_queue).len(), 2);
+            assert_eq!(probe_count, 2);
+
+            // Subsequent retries with the same waiting status skip "Connecting to ..." and emit no new HUD updates.
+            for _ in 0..3 {
+                assert!(!retry_state.should_show_connecting(target));
+                retry_state.record_attempt(target);
+                retry_state.record_waiting_status(target, status);
+                set_hud_message_with_resolver(
+                    &ctx,
+                    &event_queue,
+                    Some(target),
+                    "huawei.client",
+                    status_message,
+                    |_| {
+                        probe_count += 1;
+                        IpAddr::V4(Ipv4Addr::new(192, 168, 1, 20))
+                    },
+                );
+            }
+            assert!(drain_hud_messages(&event_queue).is_empty());
+            assert_eq!(probe_count, 2);
+        }
+    }
+
+    #[test]
+    fn target_change_or_transport_error_restores_connecting_message() {
+        let ctx = ConnectionContext::default();
+        let event_queue = Mutex::new(VecDeque::new());
+        let mut retry_state = DirectConnectRetryHudState::default();
+        let target_a = test_addr(42);
+        let target_b = test_addr(43);
+
+        // Initial waiting state on target A.
+        assert!(retry_state.should_show_connecting(target_a));
+        retry_state.record_attempt(target_a);
+        retry_state.record_waiting_status(target_a, DirectConnectWaitingStatus::PendingTrust);
+        set_hud_message_with_resolver(
+            &ctx,
+            &event_queue,
+            Some(target_a),
+            "huawei.client",
+            PENDING_TRUST_MESSAGE,
+            |_| IpAddr::V4(Ipv4Addr::new(192, 168, 1, 20)),
+        );
+        assert_eq!(drain_hud_messages(&event_queue).len(), 1);
+        assert!(!retry_state.should_show_connecting(target_a));
+
+        // Target change restores "Connecting to ...".
+        assert!(retry_state.should_show_connecting(target_b));
+        set_hud_message_with_resolver(
+            &ctx,
+            &event_queue,
+            Some(target_b),
+            "huawei.client",
+            "Connecting to 192.168.1.43...",
+            |_| IpAddr::V4(Ipv4Addr::new(192, 168, 1, 20)),
+        );
+        retry_state.record_attempt(target_b);
+        retry_state.record_waiting_status(target_b, DirectConnectWaitingStatus::PinRequired);
+        set_hud_message_with_resolver(
+            &ctx,
+            &event_queue,
+            Some(target_b),
+            "huawei.client",
+            PIN_REQUIRED_MESSAGE,
+            |_| IpAddr::V4(Ipv4Addr::new(192, 168, 1, 20)),
+        );
+        let messages = drain_hud_messages(&event_queue);
+        assert_eq!(messages.len(), 2);
+        assert!(messages[0].contains("Connecting to 192.168.1.43..."));
+        assert!(messages[1].contains(PIN_REQUIRED_MESSAGE));
+        assert!(!retry_state.should_show_connecting(target_b));
+
+        // Transport error clears waiting state so the next retry restores "Connecting to ...".
+        retry_state.record_transport_error();
+        assert!(retry_state.should_show_connecting(target_b));
+        set_hud_message_with_resolver(
+            &ctx,
+            &event_queue,
+            Some(target_b),
+            "huawei.client",
+            "Connecting to 192.168.1.43...",
+            |_| IpAddr::V4(Ipv4Addr::new(192, 168, 1, 20)),
+        );
+        let messages = drain_hud_messages(&event_queue);
+        assert_eq!(messages.len(), 1);
+        assert!(messages[0].contains("Connecting to 192.168.1.43..."));
+
+        // Clearing target also resets state so re-entering the same target shows "Connecting to ...".
+        retry_state.record_waiting_status(target_b, DirectConnectWaitingStatus::AlreadyConnected);
+        assert!(!retry_state.should_show_connecting(target_b));
+        retry_state.record_missing_target();
+        assert!(retry_state.should_show_connecting(target_b));
+    }
 }

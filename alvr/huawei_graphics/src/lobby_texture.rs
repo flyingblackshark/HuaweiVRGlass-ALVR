@@ -2,11 +2,20 @@ use glyph_brush_layout::{
     FontId, GlyphPositioner, HorizontalAlign, Layout, SectionGeometry, SectionText, VerticalAlign,
     ab_glyph::{Font, FontRef, ScaleFont},
 };
+use std::sync::OnceLock;
 
 pub const HUAWEI_LOBBY_TEXTURE_SIDE: usize = 1552;
 const HUAWEI_LOBBY_DESIGN_SIDE: f32 = 1024.0;
 const HUAWEI_LOBBY_FONT_SIZE: f32 = 41.0;
 const HUAWEI_LOBBY_CONTENT_SCALE: f32 = 0.62;
+
+fn lobby_font() -> &'static FontRef<'static> {
+    static LOBBY_FONT: OnceLock<FontRef<'static>> = OnceLock::new();
+    LOBBY_FONT.get_or_init(|| {
+        FontRef::try_from_slice(include_bytes!("../resources/NotoSansCJKsc-HuaweiLobby.otf"))
+            .expect("embedded Huawei lobby font should be valid")
+    })
+}
 
 pub fn render_huawei_lobby_texture(message: &str) -> Vec<u8> {
     let side = HUAWEI_LOBBY_TEXTURE_SIDE;
@@ -52,12 +61,10 @@ pub fn render_huawei_lobby_texture(message: &str) -> Vec<u8> {
         [44, 178, 199],
     );
 
-    let font =
-        FontRef::try_from_slice(include_bytes!("../resources/NotoSansCJKsc-HuaweiLobby.otf"))
-            .unwrap();
+    let font = lobby_font();
     draw_text(
         &mut buffer,
-        &font,
+        font,
         "HUAWEI VR GLASS · ALVR",
         (scaled_coord(184.0), scaled_coord(170.0)),
         (scaled_size(690.0), scaled_size(62.0)),
@@ -68,7 +75,7 @@ pub fn render_huawei_lobby_texture(message: &str) -> Vec<u8> {
     );
     draw_text(
         &mut buffer,
-        &font,
+        font,
         "正在准备电脑 VR 串流",
         (scaled_coord(146.0), scaled_coord(240.0)),
         (scaled_size(730.0), scaled_size(88.0)),
@@ -79,7 +86,7 @@ pub fn render_huawei_lobby_texture(message: &str) -> Vec<u8> {
     );
     draw_text(
         &mut buffer,
-        &font,
+        font,
         message,
         (scaled_coord(146.0), scaled_coord(348.0)),
         (scaled_size(730.0), scaled_size(360.0)),
@@ -99,7 +106,7 @@ pub fn render_huawei_lobby_texture(message: &str) -> Vec<u8> {
     );
     draw_text(
         &mut buffer,
-        &font,
+        font,
         "请保持电脑端 ALVR Dashboard 与 SteamVR 运行",
         (scaled_coord(146.0), scaled_coord(803.0)),
         (scaled_size(730.0), scaled_size(64.0)),
@@ -248,5 +255,23 @@ mod tests {
             + HUAWEI_LOBBY_TEXTURE_SIDE / 2)
             * 4;
         assert_ne!(&pixels[0..3], &pixels[center_offset..center_offset + 3]);
+    }
+
+    #[test]
+    fn reuses_cached_font_across_repeated_renders() {
+        let first_font = lobby_font();
+        let second_font = lobby_font();
+        assert!(std::ptr::eq(first_font, second_font));
+
+        let first_render = render_huawei_lobby_texture("Waiting for PC Trust confirmation...");
+        let second_render = render_huawei_lobby_texture("Waiting for PC Trust confirmation...");
+        let third_render = render_huawei_lobby_texture("PIN verified!\nClick Trust on PC.");
+
+        assert_eq!(first_render, second_render);
+        assert_eq!(
+            third_render.len(),
+            HUAWEI_LOBBY_TEXTURE_SIDE * HUAWEI_LOBBY_TEXTURE_SIDE * 4
+        );
+        assert_ne!(first_render, third_render);
     }
 }
