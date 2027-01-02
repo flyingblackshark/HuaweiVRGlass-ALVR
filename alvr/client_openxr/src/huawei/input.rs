@@ -732,10 +732,7 @@ mod tests {
 
         // Left hand throttled during cooldown window, then fires once after 45 ms
         limiter.enqueue(0, Duration::from_millis(10), 0.0, 0.25);
-        assert_eq!(
-            limiter.take_ready(0, t0 + Duration::from_millis(20)),
-            None
-        );
+        assert_eq!(limiter.take_ready(0, t0 + Duration::from_millis(20)), None);
         let second = limiter
             .take_ready(0, t0 + HUAWEI_HAPTIC_MIN_INTERVAL)
             .unwrap();
@@ -745,7 +742,10 @@ mod tests {
         limiter.report_error(0, t0 + HUAWEI_HAPTIC_MIN_INTERVAL);
         limiter.enqueue(0, Duration::from_millis(30), 0.0, 0.6);
         assert_eq!(
-            limiter.take_ready(0, t0 + HUAWEI_HAPTIC_MIN_INTERVAL + Duration::from_millis(100)),
+            limiter.take_ready(
+                0,
+                t0 + HUAWEI_HAPTIC_MIN_INTERVAL + Duration::from_millis(100)
+            ),
             None
         );
         assert!(
