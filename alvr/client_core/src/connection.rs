@@ -79,10 +79,15 @@ const HANDSHAKE_ACTION_TIMEOUT: Duration = Duration::from_secs(2);
 const STREAMING_RECV_TIMEOUT: Duration = Duration::from_millis(500);
 const IDR_REQUEST_COOLDOWN: Duration = Duration::from_millis(250);
 const SLEEP_POLL_STEP: Duration = Duration::from_millis(100);
+const AUDIO_RETRY_INITIAL_BACKOFF: Duration = Duration::from_millis(100);
+const AUDIO_RETRY_MAX_BACKOFF: Duration = Duration::from_secs(5);
+const AUDIO_RETRY_HEALTHY_RUN_THRESHOLD: Duration = Duration::from_secs(5);
+const AUDIO_RETRY_SLEEP_SLICE: Duration = Duration::from_millis(50);
 
 const MAX_UNREAD_PACKETS: usize = 10; // Applies per stream
 const VIDEO_FRAME_METADATA_HISTORY_SIZE: usize = 128;
 const MAX_CONSECUTIVE_VIDEO_PARSE_ERRORS: usize = 5;
+const MAX_CONSECUTIVE_AUDIO_CONFIG_MISMATCHES: usize = 3;
 
 struct IdrRequestCooldown {
     cooldown: Duration,
@@ -130,6 +135,155 @@ impl VideoParseErrorTracker {
 
     fn consecutive_errors(&self) -> usize {
         self.consecutive_errors
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(not(any(target_os = "android", test)), allow(dead_code))]
+pub(crate) enum AudioLoopError {
+    Retryable(String),
+    ConfigMismatch(String),
+    Fatal(String),
+}
+
+impl std::fmt::Display for AudioLoopError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Retryable(msg) | Self::ConfigMismatch(msg) | Self::Fatal(msg) => f.write_str(msg),
+        }
+    }
+}
+
+impl std::error::Error for AudioLoopError {}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AudioRetryAction {
+    RetryAfter(Duration),
+    Stop,
+}
+
+struct AudioRetryBackoff {
+    initial_delay: Duration,
+    max_delay: Duration,
+    healthy_run_threshold: Duration,
+    max_config_mismatches: usize,
+    next_delay: Duration,
+    consecutive_config_mismatches: usize,
+}
+
+impl AudioRetryBackoff {
+    fn new() -> Self {
+        Self {
+            initial_delay: AUDIO_RETRY_INITIAL_BACKOFF,
+            max_delay: AUDIO_RETRY_MAX_BACKOFF,
+            healthy_run_threshold: AUDIO_RETRY_HEALTHY_RUN_THRESHOLD,
+            max_config_mismatches: MAX_CONSECUTIVE_AUDIO_CONFIG_MISMATCHES,
+            next_delay: AUDIO_RETRY_INITIAL_BACKOFF,
+            consecutive_config_mismatches: 0,
+        }
+    }
+
+    #[cfg(test)]
+    fn with_config(
+        initial_delay: Duration,
+        max_delay: Duration,
+        healthy_run_threshold: Duration,
+        max_config_mismatches: usize,
+    ) -> Self {
+        Self {
+            initial_delay,
+            max_delay,
+            healthy_run_threshold,
+            max_config_mismatches,
+            next_delay: initial_delay,
+            consecutive_config_mismatches: 0,
+        }
+    }
+
+    fn record_success(&mut self) {
+        self.next_delay = self.initial_delay;
+        self.consecutive_config_mismatches = 0;
+    }
+
+    fn record_error(&mut self, err: &AudioLoopError, run_duration: Duration) -> AudioRetryAction {
+        if run_duration >= self.healthy_run_threshold {
+            self.record_success();
+        }
+
+        match err {
+            AudioLoopError::Fatal(_) => AudioRetryAction::Stop,
+            AudioLoopError::ConfigMismatch(_) => {
+                self.consecutive_config_mismatches += 1;
+                if self.consecutive_config_mismatches >= self.max_config_mismatches {
+                    return AudioRetryAction::Stop;
+                }
+                let delay = self.next_delay;
+                self.next_delay = self.next_delay.saturating_mul(2).min(self.max_delay);
+                AudioRetryAction::RetryAfter(delay)
+            }
+            AudioLoopError::Retryable(_) => {
+                self.consecutive_config_mismatches = 0;
+                let delay = self.next_delay;
+                self.next_delay = self.next_delay.saturating_mul(2).min(self.max_delay);
+                AudioRetryAction::RetryAfter(delay)
+            }
+        }
+    }
+}
+
+fn sleep_while_predicate(
+    mut should_continue: impl FnMut() -> bool,
+    duration: Duration,
+    slice: Duration,
+) -> bool {
+    let start = Instant::now();
+    while start.elapsed() < duration {
+        if !should_continue() {
+            return false;
+        }
+        let remaining = duration.saturating_sub(start.elapsed());
+        thread::sleep(remaining.min(slice));
+    }
+    should_continue()
+}
+
+fn run_audio_retry_loop<F>(
+    stream_name: &str,
+    stop_on_ok: bool,
+    mut is_running: impl FnMut() -> bool,
+    mut run_once: F,
+    mut backoff: AudioRetryBackoff,
+) where
+    F: FnMut() -> Result<(), AudioLoopError>,
+{
+    while is_running() {
+        let attempt_start = Instant::now();
+        match run_once() {
+            Ok(()) => {
+                backoff.record_success();
+                if stop_on_ok {
+                    break;
+                }
+            }
+            Err(err) => {
+                let run_duration = attempt_start.elapsed();
+                match backoff.record_error(&err, run_duration) {
+                    AudioRetryAction::Stop => {
+                        error!("Fatal {stream_name} error, stopping stream: {err}");
+                        break;
+                    }
+                    AudioRetryAction::RetryAfter(delay) => {
+                        error!(
+                            "{stream_name} error: {err}. Retrying in {} ms",
+                            delay.as_millis()
+                        );
+                        if !sleep_while_predicate(&mut is_running, delay, AUDIO_RETRY_SLEEP_SLICE) {
+                            break;
+                        }
+                    }
+                }
+            }
+        }
     }
 }
 
@@ -626,26 +780,36 @@ fn connection_pipeline(
         thread::spawn({
             let ctx = Arc::clone(&ctx);
             move || {
-                while is_streaming(&ctx) {
-                    #[cfg(target_os = "android")]
-                    let res = audio::play_audio_loop(
-                        || is_streaming(&ctx),
-                        2,
-                        negotiated_config.game_audio_sample_rate,
-                        config.buffering.clone(),
-                        &mut game_audio_receiver,
-                    );
-                    #[cfg(not(target_os = "android"))]
-                    let res = audio::play_audio_loop(
-                        || is_streaming(&ctx),
-                        &device,
-                        2,
-                        negotiated_config.game_audio_sample_rate,
-                        config.buffering.clone(),
-                        &mut game_audio_receiver,
-                    );
-                    alvr_common::show_err(res);
-                }
+                run_audio_retry_loop(
+                    "Game audio playback",
+                    false,
+                    || is_streaming(&ctx),
+                    || {
+                        #[cfg(target_os = "android")]
+                        {
+                            audio::play_audio_loop(
+                                || is_streaming(&ctx),
+                                2,
+                                negotiated_config.game_audio_sample_rate,
+                                config.buffering.clone(),
+                                &mut game_audio_receiver,
+                            )
+                        }
+                        #[cfg(not(target_os = "android"))]
+                        {
+                            audio::play_audio_loop(
+                                || is_streaming(&ctx),
+                                &device,
+                                2,
+                                negotiated_config.game_audio_sample_rate,
+                                config.buffering.clone(),
+                                &mut game_audio_receiver,
+                            )
+                            .map_err(|e| AudioLoopError::Retryable(e.to_string()))
+                        }
+                    },
+                    AudioRetryBackoff::new(),
+                );
             }
         })
     } else {
@@ -662,33 +826,36 @@ fn connection_pipeline(
         thread::spawn({
             let ctx = Arc::clone(&ctx);
             move || {
-                while is_streaming(&ctx) {
-                    let ctx = Arc::clone(&ctx);
-                    #[cfg(target_os = "android")]
-                    let res = audio::record_audio_blocking(
-                        Arc::new(move || is_streaming(&ctx)),
-                        microphone_sender.clone(),
-                        microphone_sample_rate,
-                        1,
-                        false,
-                    );
-                    #[cfg(not(target_os = "android"))]
-                    let res = audio::record_audio_blocking(
-                        Arc::new(move || is_streaming(&ctx)),
-                        microphone_sender.clone(),
-                        &device,
-                        1,
-                        false,
-                    );
-                    match res {
-                        Ok(()) => break,
-                        Err(e) => {
-                            error!("Audio record error: {e}");
-
-                            continue;
+                run_audio_retry_loop(
+                    "Audio record",
+                    true,
+                    || is_streaming(&ctx),
+                    || {
+                        let ctx = Arc::clone(&ctx);
+                        #[cfg(target_os = "android")]
+                        {
+                            audio::record_audio_blocking(
+                                Arc::new(move || is_streaming(&ctx)),
+                                microphone_sender.clone(),
+                                microphone_sample_rate,
+                                1,
+                                false,
+                            )
                         }
-                    }
-                }
+                        #[cfg(not(target_os = "android"))]
+                        {
+                            audio::record_audio_blocking(
+                                Arc::new(move || is_streaming(&ctx)),
+                                microphone_sender.clone(),
+                                &device,
+                                1,
+                                false,
+                            )
+                            .map_err(|e| AudioLoopError::Retryable(e.to_string()))
+                        }
+                    },
+                    AudioRetryBackoff::new(),
+                );
             }
         })
     } else {
@@ -964,4 +1131,184 @@ fn connection_pipeline(
     dbg_connection!("connection_pipeline: End");
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::AtomicUsize;
+
+    #[test]
+    fn audio_retry_backoff_grows_exponentially_and_caps_at_max() {
+        let mut backoff = AudioRetryBackoff::new();
+        let err = AudioLoopError::Retryable("Disconnected".to_owned());
+        let short_run = Duration::from_millis(10);
+
+        let expected_ms = [100, 200, 400, 800, 1600, 3200, 5000, 5000];
+        for ms in expected_ms {
+            assert_eq!(
+                backoff.record_error(&err, short_run),
+                AudioRetryAction::RetryAfter(Duration::from_millis(ms))
+            );
+        }
+    }
+
+    #[test]
+    fn audio_retry_backoff_resets_after_healthy_run_and_ok() {
+        let mut backoff = AudioRetryBackoff::new();
+        let err = AudioLoopError::Retryable("Unavailable".to_owned());
+
+        assert_eq!(
+            backoff.record_error(&err, Duration::from_millis(10)),
+            AudioRetryAction::RetryAfter(Duration::from_millis(100))
+        );
+        assert_eq!(
+            backoff.record_error(&err, Duration::from_millis(10)),
+            AudioRetryAction::RetryAfter(Duration::from_millis(200))
+        );
+
+        // Running cleanly for at least the healthy threshold resets backoff before computing delay.
+        assert_eq!(
+            backoff.record_error(&err, AUDIO_RETRY_HEALTHY_RUN_THRESHOLD),
+            AudioRetryAction::RetryAfter(Duration::from_millis(100))
+        );
+        assert_eq!(
+            backoff.record_error(&err, Duration::from_millis(10)),
+            AudioRetryAction::RetryAfter(Duration::from_millis(200))
+        );
+
+        // Explicit Ok(()) resets backoff as well.
+        backoff.record_success();
+        assert_eq!(
+            backoff.record_error(&err, Duration::from_millis(10)),
+            AudioRetryAction::RetryAfter(Duration::from_millis(100))
+        );
+    }
+
+    #[test]
+    fn audio_retry_backoff_stops_on_fatal_and_repeated_config_mismatch() {
+        let mut backoff = AudioRetryBackoff::new();
+        let fatal = AudioLoopError::Fatal("Missing RECORD_AUDIO permission".to_owned());
+        assert_eq!(
+            backoff.record_error(&fatal, Duration::ZERO),
+            AudioRetryAction::Stop
+        );
+
+        let mismatch = AudioLoopError::ConfigMismatch("Invalid audio configuration".to_owned());
+        assert_eq!(
+            backoff.record_error(&mismatch, Duration::from_millis(10)),
+            AudioRetryAction::RetryAfter(Duration::from_millis(100))
+        );
+        assert_eq!(
+            backoff.record_error(&mismatch, Duration::from_millis(10)),
+            AudioRetryAction::RetryAfter(Duration::from_millis(200))
+        );
+        // Third consecutive config mismatch escalates to permanent stop.
+        assert_eq!(
+            backoff.record_error(&mismatch, Duration::from_millis(10)),
+            AudioRetryAction::Stop
+        );
+
+        // A healthy run resets the consecutive mismatch counter.
+        assert_eq!(
+            backoff.record_error(&mismatch, AUDIO_RETRY_HEALTHY_RUN_THRESHOLD),
+            AudioRetryAction::RetryAfter(Duration::from_millis(100))
+        );
+    }
+
+    #[test]
+    fn audio_retry_loop_exits_immediately_on_fatal_error() {
+        let attempts = Arc::new(AtomicUsize::new(0));
+        let start = Instant::now();
+
+        run_audio_retry_loop(
+            "Test audio",
+            true,
+            || true,
+            || {
+                attempts.fetch_add(1, Ordering::SeqCst);
+                Err(AudioLoopError::Fatal(
+                    "Missing Android RECORD_AUDIO permission".to_owned(),
+                ))
+            },
+            AudioRetryBackoff::new(),
+        );
+
+        assert_eq!(attempts.load(Ordering::SeqCst), 1);
+        assert!(
+            start.elapsed() < Duration::from_millis(100),
+            "Fatal error should exit immediately without sleeping"
+        );
+    }
+
+    #[test]
+    fn audio_retry_loop_wakes_promptly_on_disconnect() {
+        let running = Arc::new(AtomicBool::new(true));
+        let attempts = Arc::new(AtomicUsize::new(0));
+
+        let handle = thread::spawn({
+            let running = Arc::clone(&running);
+            let attempts = Arc::clone(&attempts);
+            move || {
+                run_audio_retry_loop(
+                    "Test audio",
+                    false,
+                    || running.load(Ordering::Acquire),
+                    || {
+                        attempts.fetch_add(1, Ordering::SeqCst);
+                        Err(AudioLoopError::Retryable("Disconnected".to_owned()))
+                    },
+                    // Start directly at the 5s cap to verify disconnect interrupts long sleeps.
+                    AudioRetryBackoff::with_config(
+                        AUDIO_RETRY_MAX_BACKOFF,
+                        AUDIO_RETRY_MAX_BACKOFF,
+                        AUDIO_RETRY_HEALTHY_RUN_THRESHOLD,
+                        MAX_CONSECUTIVE_AUDIO_CONFIG_MISMATCHES,
+                    ),
+                );
+            }
+        });
+
+        while attempts.load(Ordering::SeqCst) == 0 {
+            thread::sleep(Duration::from_millis(5));
+        }
+
+        let disconnect_start = Instant::now();
+        running.store(false, Ordering::Release);
+        handle.join().unwrap();
+        let join_elapsed = disconnect_start.elapsed();
+
+        assert_eq!(attempts.load(Ordering::SeqCst), 1);
+        assert!(
+            join_elapsed < Duration::from_millis(300),
+            "Disconnect during 5s backoff should wake within ~50ms slice, took {join_elapsed:?}"
+        );
+    }
+
+    #[test]
+    fn audio_retry_loop_recovers_after_transient_error() {
+        let attempts = Arc::new(AtomicUsize::new(0));
+
+        run_audio_retry_loop(
+            "Test audio",
+            true,
+            || true,
+            || {
+                let n = attempts.fetch_add(1, Ordering::SeqCst);
+                if n < 2 {
+                    Err(AudioLoopError::Retryable("Disconnected".to_owned()))
+                } else {
+                    Ok(())
+                }
+            },
+            AudioRetryBackoff::with_config(
+                Duration::from_millis(5),
+                Duration::from_millis(20),
+                Duration::from_millis(50),
+                3,
+            ),
+        );
+
+        assert_eq!(attempts.load(Ordering::SeqCst), 3);
+    }
 }

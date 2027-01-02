@@ -99,6 +99,42 @@ pub fn try_get_permission(permission: &str) {
     try_get_permissions(&[permission]);
 }
 
+/// Checks whether the given Android permission is currently granted without prompting the user.
+pub fn has_permission(permission: &str) -> bool {
+    match vm().attach_current_thread(|env| -> JniResult<bool> {
+        let permission_jstr = match env.new_string(permission) {
+            Ok(s) => s,
+            Err(err) => {
+                let msg = jni_err(env, "new_string(permission)", err);
+                warn!("Failed to allocate permission string for {permission}: {msg}");
+                return Ok(false);
+            }
+        };
+        match env
+            .call_method(
+                unsafe { JObject::global_kind_from_raw(context()) },
+                jni_str!("checkSelfPermission"),
+                jni_sig!("(Ljava/lang/String;)I"),
+                &[(&permission_jstr).into()],
+            )
+            .and_then(|value| value.i())
+        {
+            Ok(status) => Ok(status == 0),
+            Err(err) => {
+                let msg = jni_err(env, "Context.checkSelfPermission", err);
+                warn!("Failed to check Android permission {permission}: {msg}");
+                Ok(false)
+            }
+        }
+    }) {
+        Ok(granted) => granted,
+        Err(err) => {
+            warn!("Failed to attach thread for permission check ({permission}): {err}");
+            false
+        }
+    }
+}
+
 pub fn build_string(ty: &CStr) -> String {
     vm().attach_current_thread(|env| {
         let jname = env
