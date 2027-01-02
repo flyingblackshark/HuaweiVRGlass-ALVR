@@ -1,14 +1,11 @@
-use crate::audio_buffer::{
-    IngestEvent, OutputPerformanceMode, PlaybackShared, playback_channel,
-    select_output_performance_mode, spsc_channel,
+use crate::{
+    audio_buffer::{
+        IngestEvent, OutputPerformanceMode, PlaybackShared, playback_channel,
+        select_output_performance_mode, spsc_channel,
+    },
+    connection::AudioLoopError,
 };
-use alvr_common::{
-    ConnectionError,
-    anyhow::{Result, bail},
-    info,
-    parking_lot::Mutex,
-    warn,
-};
+use alvr_common::{ConnectionError, info, parking_lot::Mutex, warn};
 use alvr_session::AudioBufferingConfig;
 use alvr_sockets::{StreamReceiver, StreamSender};
 use ndk::audio::{
@@ -26,6 +23,16 @@ fn to_aaudio_performance_mode(mode: OutputPerformanceMode) -> AudioPerformanceMo
     match mode {
         OutputPerformanceMode::LowLatency => AudioPerformanceMode::LowLatency,
         OutputPerformanceMode::None => AudioPerformanceMode::None,
+    }
+}
+
+fn classify_aaudio_error(context: &str, err: AudioError) -> AudioLoopError {
+    match err {
+        AudioError::InvalidFormat
+        | AudioError::InvalidRate
+        | AudioError::IllegalArgument
+        | AudioError::Unimplemented => AudioLoopError::Fatal(format!("{context}: {err}")),
+        _ => AudioLoopError::Retryable(format!("{context}: {err}")),
     }
 }
 
@@ -71,14 +78,22 @@ pub fn record_audio_blocking(
     sample_rate: u32,
     channels_count: u16,
     mute: bool,
-) -> Result<()> {
+) -> Result<(), AudioLoopError> {
     assert_eq!(
         channels_count, 1,
         "This code only supports mono microphone input"
     );
 
     if sample_rate < 8_000 {
-        bail!("Invalid microphone sample rate: {sample_rate}");
+        return Err(AudioLoopError::Fatal(format!(
+            "Invalid microphone sample rate: {sample_rate}"
+        )));
+    }
+
+    if !alvr_system_info::has_permission(alvr_system_info::MICROPHONE_PERMISSION) {
+        return Err(AudioLoopError::Fatal(
+            "Missing Android RECORD_AUDIO permission".to_owned(),
+        ));
     }
 
     let error = Arc::new(Mutex::new(None::<AudioError>));
@@ -87,7 +102,8 @@ pub fn record_audio_blocking(
         (sample_rate as usize * INPUT_RING_DURATION_MS / 1000) * mem::size_of::<i16>();
     let (mut ring_producer, mut ring_consumer) = spsc_channel::<u8>(ring_capacity_bytes);
 
-    let stream = AudioStreamBuilder::new()?
+    let stream = AudioStreamBuilder::new()
+        .map_err(|e| classify_aaudio_error("Failed to create AAudio input builder", e))?
         .direction(AudioDirection::Input)
         .channel_count(1)
         .sample_rate(sample_rate as _)
@@ -110,17 +126,25 @@ pub fn record_audio_blocking(
             let error = Arc::clone(&error);
             Box::new(move |_, e| *error.lock() = Some(e))
         })
-        .open_stream()?;
+        .open_stream()
+        .map_err(|e| classify_aaudio_error("Failed to open AAudio input stream", e))?;
 
     // If configuration changed, the stream must be restarted
     if stream.channel_count() != 1
         || stream.sample_rate() != sample_rate as i32
         || stream.format() != AudioFormat::PCM_I16
     {
-        bail!("Invalid audio configuration");
+        return Err(AudioLoopError::ConfigMismatch(format!(
+            "Invalid microphone audio configuration (channels={}, rate={}, format={:?})",
+            stream.channel_count(),
+            stream.sample_rate(),
+            stream.format()
+        )));
     }
 
-    stream.request_start()?;
+    stream
+        .request_start()
+        .map_err(|e| classify_aaudio_error("Failed to start AAudio input stream", e))?;
 
     let chunk_bytes = ((sample_rate as usize / 100).max(64)) * mem::size_of::<i16>();
     let mut send_buffer = vec![0u8; chunk_bytes];
@@ -143,11 +167,13 @@ pub fn record_audio_blocking(
     }
 
     // Note: request_stop() is asynchronous, and must be called always, even on error
-    stream.request_stop()?;
+    let stop_res = stream.request_stop();
 
     if let Some(e) = *error.lock() {
-        return Err(e.into());
+        return Err(classify_aaudio_error("AAudio input stream error", e));
     }
+
+    stop_res.map_err(|e| classify_aaudio_error("Failed to stop AAudio input stream", e))?;
 
     Ok(())
 }
@@ -158,10 +184,11 @@ fn open_output_stream(
     sample_rate: u32,
     performance_mode: AudioPerformanceMode,
     format: AudioFormat,
-) -> Result<AudioStream> {
+) -> Result<AudioStream, AudioLoopError> {
     let mut consumer = shared.make_consumer();
 
-    let builder = AudioStreamBuilder::new()?
+    let builder = AudioStreamBuilder::new()
+        .map_err(|e| classify_aaudio_error("Failed to create AAudio output builder", e))?
         .direction(AudioDirection::Output)
         .channel_count(2)
         .sample_rate(sample_rate as _)
@@ -187,23 +214,29 @@ fn open_output_stream(
                 }
                 AudioCallbackResult::Continue
             }),
-            other => bail!("Unsupported requested AAudio output format: {other:?}"),
+            other => {
+                return Err(AudioLoopError::Fatal(format!(
+                    "Unsupported requested AAudio output format: {other:?}"
+                )));
+            }
         })
         .error_callback(Box::new(move |_, e| *error.lock() = Some(e)));
 
-    let stream = builder.open_stream()?;
+    let stream = builder
+        .open_stream()
+        .map_err(|e| classify_aaudio_error("Failed to open AAudio output stream", e))?;
 
     // If configuration changed, the stream must be restarted
     if stream.channel_count() != 2
         || stream.sample_rate() != sample_rate as i32
         || stream.format() != format
     {
-        bail!(
+        return Err(AudioLoopError::ConfigMismatch(format!(
             "Invalid audio configuration (channels={}, rate={}, format={:?})",
             stream.channel_count(),
             stream.sample_rate(),
             stream.format()
-        );
+        )));
     }
 
     Ok(stream)
@@ -215,13 +248,15 @@ pub fn play_audio_loop(
     sample_rate: u32,
     config: AudioBufferingConfig,
     receiver: &mut StreamReceiver<()>,
-) -> Result<()> {
+) -> Result<(), AudioLoopError> {
     assert_eq!(channels_count, 2, "This code only supports stereo output");
 
     // the client sends invalid sample rates sometimes, and we crash if we try and use one
     // (batch_frames_count ends up zero and the audio callback gets confused)
     if sample_rate < 8_000 {
-        bail!("Invalid audio sample rate");
+        return Err(AudioLoopError::Fatal(format!(
+            "Invalid audio sample rate: {sample_rate}"
+        )));
     }
 
     let fade_frames_count = (sample_rate as usize * config.batch_ms as usize / 1000).max(1);
@@ -263,7 +298,9 @@ pub fn play_audio_loop(
         stream.buffer_capacity_in_frames()
     );
 
-    stream.request_start()?;
+    stream
+        .request_start()
+        .map_err(|e| classify_aaudio_error("Failed to start AAudio output stream", e))?;
 
     while is_running() && error.lock().is_none() {
         let data = match receiver.recv(RECEIVE_TIMEOUT) {
@@ -286,11 +323,13 @@ pub fn play_audio_loop(
     }
 
     // Note: request_stop() is asynchronous, and must be called always, even on error
-    stream.request_stop()?;
+    let stop_res = stream.request_stop();
 
     if let Some(e) = *error.lock() {
-        return Err(e.into());
+        return Err(classify_aaudio_error("AAudio output stream error", e));
     }
+
+    stop_res.map_err(|e| classify_aaudio_error("Failed to stop AAudio output stream", e))?;
 
     Ok(())
 }
