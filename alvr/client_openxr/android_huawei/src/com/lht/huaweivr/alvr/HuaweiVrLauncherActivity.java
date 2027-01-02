@@ -16,8 +16,11 @@ import android.os.Build;
 import android.os.Bundle;
 import android.os.Handler;
 import android.os.Looper;
+import android.os.SystemClock;
+import android.text.Editable;
 import android.text.InputFilter;
 import android.text.InputType;
+import android.text.TextWatcher;
 import android.util.Log;
 import android.view.Gravity;
 import android.view.View;
@@ -39,7 +42,7 @@ public final class HuaweiVrLauncherActivity extends Activity {
     private static final String TAG = "HuaweiVrLauncher";
     private static final int STORAGE_PERMISSION_REQUEST = 8477;
     private static final int PAIRING_PIN_LENGTH = 6;
-    private static final long TRUST_POLL_INTERVAL_MS = 1000L;
+    private static final long TRUST_POLL_INTERVAL_MS = TrustPollPolicy.DEFAULT_BASE_INTERVAL_MS;
 
     // Status codes matching Rust JNI in alvr/client_openxr/src/huawei/activity.rs
     private static final int PAIR_STATUS_TRUSTED = 0;
@@ -69,14 +72,19 @@ public final class HuaweiVrLauncherActivity extends Activity {
 
     private final Handler mainHandler = new Handler(Looper.getMainLooper());
     private final ExecutorService networkExecutor = Executors.newSingleThreadExecutor();
+    private final TrustPollPolicy trustPollPolicy = TrustPollPolicy.createDefault();
 
     private boolean nativeLibraryLoaded;
+    private boolean activityStarted;
     private boolean activityDestroyed;
     private String clientHostname;
     private String trustedServerIp;
     private String pollingServerIp;
     private int pollingLaunchMode = LAUNCH_NONE;
     private int pollingGeneration;
+    private Runnable pendingTrustPollRunnable;
+    private String pausedPollingServerIp;
+    private int pausedPollingLaunchMode = LAUNCH_NONE;
 
     private EditText serverIpInput;
     private TextView connectionStatusView;
@@ -106,8 +114,38 @@ public final class HuaweiVrLauncherActivity extends Activity {
     }
 
     @Override
+    protected void onStart() {
+        super.onStart();
+        activityStarted = true;
+        if (activityDestroyed || pausedPollingServerIp == null) {
+            return;
+        }
+        String resumeIp = pausedPollingServerIp;
+        int resumeLaunchMode = pausedPollingLaunchMode;
+        clearPausedTrustPolling();
+
+        String currentIp = getCurrentInputServerIp();
+        if (trustedServerIp == null && resumeIp.equals(currentIp)) {
+            startTrustPolling(resumeIp, resumeLaunchMode);
+        }
+    }
+
+    @Override
+    protected void onStop() {
+        activityStarted = false;
+        if (!activityDestroyed && !isFinishing() && pollingServerIp != null) {
+            pausedPollingServerIp = pollingServerIp;
+            pausedPollingLaunchMode = pollingLaunchMode;
+        }
+        stopTrustPolling();
+        super.onStop();
+    }
+
+    @Override
     protected void onDestroy() {
         activityDestroyed = true;
+        activityStarted = false;
+        clearPausedTrustPolling();
         stopTrustPolling();
         dismissActivePinDialog();
         networkExecutor.shutdownNow();
@@ -296,6 +334,26 @@ public final class HuaweiVrLauncherActivity extends Activity {
             }
             return false;
         });
+        serverIpInput.addTextChangedListener(new TextWatcher() {
+            @Override
+            public void beforeTextChanged(CharSequence s, int start, int count, int after) {
+            }
+
+            @Override
+            public void onTextChanged(CharSequence s, int start, int before, int count) {
+            }
+
+            @Override
+            public void afterTextChanged(Editable s) {
+                String currentIp = s == null ? "" : s.toString().trim();
+                if (pausedPollingServerIp != null && !currentIp.equals(pausedPollingServerIp)) {
+                    clearPausedTrustPolling();
+                }
+                if (pollingServerIp != null && !currentIp.equals(pollingServerIp)) {
+                    stopTrustPolling();
+                }
+            }
+        });
         LinearLayout.LayoutParams inputParams = matchWrapParams();
         inputParams.topMargin = dp(6);
         card.addView(serverIpInput, inputParams);
@@ -329,6 +387,7 @@ public final class HuaweiVrLauncherActivity extends Activity {
         clearButton.setMinHeight(dp(44));
         clearButton.setBackground(roundedBackground(COLOR_SECONDARY_BTN, 12));
         clearButton.setOnClickListener(view -> {
+            clearPausedTrustPolling();
             stopTrustPolling();
             trustedServerIp = null;
             serverIpInput.setText("");
@@ -389,6 +448,7 @@ public final class HuaweiVrLauncherActivity extends Activity {
             return;
         }
 
+        clearPausedTrustPolling();
         stopTrustPolling();
         setPairingBusy(true);
         setStatusMessage("正在连接电脑 " + ip + " 检查信任状态...", COLOR_PRIMARY);
@@ -408,6 +468,7 @@ public final class HuaweiVrLauncherActivity extends Activity {
     private void handlePairingCheckResult(String ip, int status, int launchMode) {
         switch (status) {
             case PAIR_STATUS_TRUSTED:
+                clearPausedTrustPolling();
                 trustedServerIp = ip;
                 setStatusMessage(
                         "已受电脑信任（" + ip + "），可以直接进入 VR，后续不再需要 PIN 码。",
@@ -420,6 +481,7 @@ public final class HuaweiVrLauncherActivity extends Activity {
                 break;
 
             case PAIR_STATUS_PIN_REQUIRED:
+                clearPausedTrustPolling();
                 trustedServerIp = null;
                 setStatusMessage(
                         "该电脑尚未信任本手机，请在弹窗中输入电脑端显示的 6 位 PIN 码。",
@@ -539,6 +601,8 @@ public final class HuaweiVrLauncherActivity extends Activity {
 
                             case PAIR_STATUS_TRUSTED:
                                 dialog.dismiss();
+                                clearPausedTrustPolling();
+                                stopTrustPolling();
                                 trustedServerIp = serverIp;
                                 setStatusMessage(
                                         "电脑已信任本设备（" + serverIp + "），后续直连不再需要 PIN 码。",
@@ -580,70 +644,156 @@ public final class HuaweiVrLauncherActivity extends Activity {
     }
 
     private void startTrustPolling(String serverIp, int launchMode) {
+        clearPausedTrustPolling();
         stopTrustPolling();
+        if (activityDestroyed || isFinishing()) {
+            return;
+        }
+        if (!activityStarted) {
+            pausedPollingServerIp = serverIp;
+            pausedPollingLaunchMode = launchMode;
+            return;
+        }
         pollingServerIp = serverIp;
         pollingLaunchMode = launchMode;
+        trustPollPolicy.reset(SystemClock.elapsedRealtime());
         final int generation = ++pollingGeneration;
-        scheduleNextTrustPoll(serverIp, generation);
+        scheduleNextTrustPoll(serverIp, generation, TRUST_POLL_INTERVAL_MS);
     }
 
-    private void scheduleNextTrustPoll(String serverIp, int generation) {
-        mainHandler.postDelayed(() -> {
-            if (activityDestroyed || generation != pollingGeneration || !serverIp.equals(pollingServerIp)) {
-                return;
-            }
-            networkExecutor.execute(() -> {
-                int status = nativeCheckPairingStatus(serverIp, clientHostname);
-                mainHandler.post(() -> {
-                    if (activityDestroyed || generation != pollingGeneration) {
-                        return;
-                    }
-                    switch (status) {
-                        case PAIR_STATUS_TRUSTED:
-                            int pendingLaunch = pollingLaunchMode;
-                            stopTrustPolling();
-                            trustedServerIp = serverIp;
-                            setStatusMessage(
-                                    "配对成功！电脑已信任本设备，之后连接不再需要 PIN 码。",
-                                    COLOR_SUCCESS);
-                            Toast.makeText(
-                                    this,
-                                    "配对成功！电脑已信任本设备。",
-                                    Toast.LENGTH_LONG).show();
-                            if (pendingLaunch != LAUNCH_NONE) {
-                                executeLaunch(pendingLaunch);
+    private void scheduleNextTrustPoll(final String serverIp, final int generation, long delayMs) {
+        if (pendingTrustPollRunnable != null) {
+            mainHandler.removeCallbacks(pendingTrustPollRunnable);
+            pendingTrustPollRunnable = null;
+        }
+        final Runnable pollRunnable = new Runnable() {
+            @Override
+            public void run() {
+                if (pendingTrustPollRunnable == this) {
+                    pendingTrustPollRunnable = null;
+                }
+                if (activityDestroyed
+                        || !activityStarted
+                        || generation != pollingGeneration
+                        || !serverIp.equals(pollingServerIp)) {
+                    return;
+                }
+                networkExecutor.execute(() -> {
+                    int status = nativeCheckPairingStatus(serverIp, clientHostname);
+                    mainHandler.post(() -> {
+                        if (activityDestroyed
+                                || !activityStarted
+                                || generation != pollingGeneration
+                                || !serverIp.equals(pollingServerIp)) {
+                            return;
+                        }
+                        switch (status) {
+                            case PAIR_STATUS_TRUSTED:
+                                int pendingLaunch = pollingLaunchMode;
+                                clearPausedTrustPolling();
+                                stopTrustPolling();
+                                trustedServerIp = serverIp;
+                                setStatusMessage(
+                                        "配对成功！电脑已信任本设备，之后连接不再需要 PIN 码。",
+                                        COLOR_SUCCESS);
+                                Toast.makeText(
+                                        HuaweiVrLauncherActivity.this,
+                                        "配对成功！电脑已信任本设备。",
+                                        Toast.LENGTH_LONG).show();
+                                if (pendingLaunch != LAUNCH_NONE) {
+                                    executeLaunch(pendingLaunch);
+                                }
+                                break;
+
+                            case PAIR_STATUS_PENDING_TRUST: {
+                                TrustPollPolicy.Decision decision =
+                                        trustPollPolicy.onPendingTrust(SystemClock.elapsedRealtime());
+                                if (decision.action == TrustPollPolicy.ACTION_CONTINUE) {
+                                    setStatusMessage(
+                                            "PIN 码已验证，等待电脑端弹窗点击“信任”...",
+                                            COLOR_WARNING);
+                                    scheduleNextTrustPoll(serverIp, generation, decision.nextDelayMs);
+                                } else {
+                                    clearPausedTrustPolling();
+                                    stopTrustPolling();
+                                    setStatusMessage(
+                                            "等待电脑端确认信任超时，请在电脑端确认后重新点击“配对 / 检查连接”。",
+                                            COLOR_WARNING);
+                                    Toast.makeText(
+                                            HuaweiVrLauncherActivity.this,
+                                            "等待电脑确认信任超时，请重试。",
+                                            Toast.LENGTH_LONG).show();
+                                }
+                                break;
                             }
-                            break;
 
-                        case PAIR_STATUS_PENDING_TRUST:
-                            setStatusMessage(
-                                    "PIN 码已验证，等待电脑端弹窗点击“信任”...",
-                                    COLOR_WARNING);
-                            scheduleNextTrustPoll(serverIp, generation);
-                            break;
+                            case PAIR_STATUS_PIN_REQUIRED:
+                                clearPausedTrustPolling();
+                                stopTrustPolling();
+                                setStatusMessage(
+                                        "电脑端拒绝了本次信任请求，如需连接请重新点击“配对 / 检查连接”。",
+                                        COLOR_ERROR);
+                                Toast.makeText(
+                                        HuaweiVrLauncherActivity.this,
+                                        "电脑端拒绝了此次信任请求。",
+                                        Toast.LENGTH_LONG).show();
+                                break;
 
-                        case PAIR_STATUS_PIN_REQUIRED:
-                            stopTrustPolling();
-                            setStatusMessage(
-                                    "电脑端拒绝了本次信任请求，如需连接请重新点击“配对 / 检查连接”。",
-                                    COLOR_ERROR);
-                            Toast.makeText(this, "电脑端拒绝了此次信任请求。", Toast.LENGTH_LONG).show();
-                            break;
-
-                        default:
-                            // Temporary disconnect while PC restarts or switches; keep polling briefly.
-                            scheduleNextTrustPoll(serverIp, generation);
-                            break;
-                    }
+                            default: {
+                                TrustPollPolicy.Decision decision =
+                                        trustPollPolicy.onError(SystemClock.elapsedRealtime());
+                                if (decision.action == TrustPollPolicy.ACTION_CONTINUE) {
+                                    scheduleNextTrustPoll(serverIp, generation, decision.nextDelayMs);
+                                } else {
+                                    clearPausedTrustPolling();
+                                    stopTrustPolling();
+                                    if (decision.action == TrustPollPolicy.ACTION_STOP_TIMEOUT) {
+                                        setStatusMessage(
+                                                "等待电脑端确认信任超时，请在电脑端确认后重新点击“配对 / 检查连接”。",
+                                                COLOR_WARNING);
+                                        Toast.makeText(
+                                                HuaweiVrLauncherActivity.this,
+                                                "等待电脑确认信任超时，请重试。",
+                                                Toast.LENGTH_LONG).show();
+                                    } else {
+                                        setStatusMessage(
+                                                "多次无法连接 " + serverIp
+                                                        + "，已停止轮询，请确认电脑端 ALVR 正在运行后重新点击“配对 / 检查连接”。",
+                                                COLOR_ERROR);
+                                        Toast.makeText(
+                                                HuaweiVrLauncherActivity.this,
+                                                "无法连接电脑，已停止自动检查，请重试。",
+                                                Toast.LENGTH_LONG).show();
+                                    }
+                                }
+                                break;
+                            }
+                        }
+                    });
                 });
-            });
-        }, TRUST_POLL_INTERVAL_MS);
+            }
+        };
+        pendingTrustPollRunnable = pollRunnable;
+        mainHandler.postDelayed(pollRunnable, delayMs);
     }
 
     private void stopTrustPolling() {
         pollingGeneration++;
+        if (pendingTrustPollRunnable != null) {
+            mainHandler.removeCallbacks(pendingTrustPollRunnable);
+            pendingTrustPollRunnable = null;
+        }
         pollingServerIp = null;
         pollingLaunchMode = LAUNCH_NONE;
+    }
+
+    private void clearPausedTrustPolling() {
+        pausedPollingServerIp = null;
+        pausedPollingLaunchMode = LAUNCH_NONE;
+    }
+
+    private String getCurrentInputServerIp() {
+        return serverIpInput == null ? "" : serverIpInput.getText().toString().trim();
     }
 
     private void dismissActivePinDialog() {
@@ -688,6 +838,7 @@ public final class HuaweiVrLauncherActivity extends Activity {
         }
 
         if (!rawIp.equals(loadSavedServerIp())) {
+            clearPausedTrustPolling();
             trustedServerIp = null;
             saveServerIp(rawIp);
         }
@@ -695,6 +846,8 @@ public final class HuaweiVrLauncherActivity extends Activity {
     }
 
     private void executeLaunch(int launchMode) {
+        clearPausedTrustPolling();
+        stopTrustPolling();
         if (launchMode == LAUNCH_HUAWEI_PROMPT) {
             launchHuaweiPrompt();
         } else if (launchMode == LAUNCH_DIRECT_VR) {
@@ -975,5 +1128,106 @@ public final class HuaweiVrLauncherActivity extends Activity {
 
     private int dp(int value) {
         return Math.round(value * getResources().getDisplayMetrics().density);
+    }
+
+    /** Pure backoff, retry-cap, and timeout policy for foreground trust polling. */
+    static final class TrustPollPolicy {
+        static final long DEFAULT_BASE_INTERVAL_MS = 1000L;
+        static final long DEFAULT_MAX_BACKOFF_MS = 16_000L;
+        static final int DEFAULT_MAX_CONSECUTIVE_ERRORS = 5;
+        static final long DEFAULT_TIMEOUT_MS = 120_000L;
+
+        static final int ACTION_CONTINUE = 0;
+        static final int ACTION_STOP_TIMEOUT = 1;
+        static final int ACTION_STOP_MAX_ERRORS = 2;
+
+        private final long baseIntervalMs;
+        private final long maxBackoffMs;
+        private final int maxConsecutiveErrors;
+        private final long timeoutMs;
+
+        private long startedAtMs;
+        private int consecutiveErrors;
+
+        TrustPollPolicy(
+                long baseIntervalMs,
+                long maxBackoffMs,
+                int maxConsecutiveErrors,
+                long timeoutMs) {
+            this.baseIntervalMs = baseIntervalMs;
+            this.maxBackoffMs = maxBackoffMs;
+            this.maxConsecutiveErrors = maxConsecutiveErrors;
+            this.timeoutMs = timeoutMs;
+        }
+
+        static TrustPollPolicy createDefault() {
+            return new TrustPollPolicy(
+                    DEFAULT_BASE_INTERVAL_MS,
+                    DEFAULT_MAX_BACKOFF_MS,
+                    DEFAULT_MAX_CONSECUTIVE_ERRORS,
+                    DEFAULT_TIMEOUT_MS);
+        }
+
+        void reset(long nowMs) {
+            this.startedAtMs = nowMs;
+            this.consecutiveErrors = 0;
+        }
+
+        int getConsecutiveErrors() {
+            return consecutiveErrors;
+        }
+
+        Decision onPendingTrust(long nowMs) {
+            consecutiveErrors = 0;
+            if (isTimedOut(nowMs)) {
+                return Decision.stop(ACTION_STOP_TIMEOUT);
+            }
+            return Decision.retry(baseIntervalMs);
+        }
+
+        Decision onError(long nowMs) {
+            consecutiveErrors++;
+            if (isTimedOut(nowMs)) {
+                return Decision.stop(ACTION_STOP_TIMEOUT);
+            }
+            if (consecutiveErrors >= maxConsecutiveErrors) {
+                return Decision.stop(ACTION_STOP_MAX_ERRORS);
+            }
+            return Decision.retry(computeBackoffDelayMs(consecutiveErrors));
+        }
+
+        long computeBackoffDelayMs(int errorCount) {
+            if (errorCount <= 0) {
+                return baseIntervalMs;
+            }
+            int shift = Math.min(errorCount, 30);
+            long multiplier = 1L << shift;
+            if (baseIntervalMs > maxBackoffMs / multiplier) {
+                return maxBackoffMs;
+            }
+            return Math.min(baseIntervalMs * multiplier, maxBackoffMs);
+        }
+
+        private boolean isTimedOut(long nowMs) {
+            return nowMs - startedAtMs >= timeoutMs;
+        }
+
+        static final class Decision {
+            final int action;
+            final long nextDelayMs;
+
+            private Decision(int action, long nextDelayMs) {
+                this.action = action;
+                this.nextDelayMs = nextDelayMs;
+            }
+
+            static Decision retry(long delayMs) {
+                return new Decision(ACTION_CONTINUE, delayMs);
+            }
+
+            static Decision stop(int action) {
+                return new Decision(action, 0L);
+            }
+        }
     }
 }
