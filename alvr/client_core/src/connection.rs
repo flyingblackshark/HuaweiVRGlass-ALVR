@@ -154,9 +154,12 @@ fn exchange_direct_request(
     target_addr: SocketAddr,
     request: &DirectConnectRequest,
 ) -> Result<DirectConnectResponse, String> {
-    let (mut conn, _) =
-        HandshakeConnection::connect_direct(PAIRING_PROBE_TIMEOUT, PAIRING_PROBE_TIMEOUT, target_addr)
-            .map_err(|e| format!("无法连接电脑 {target_addr}：{e}"))?;
+    let (mut conn, _) = HandshakeConnection::connect_direct(
+        PAIRING_PROBE_TIMEOUT,
+        PAIRING_PROBE_TIMEOUT,
+        target_addr,
+    )
+    .map_err(|e| format!("无法连接电脑 {target_addr}：{e}"))?;
     conn.send(request)
         .map_err(|e| format!("发送配对请求失败：{e}"))?;
     conn.recv::<DirectConnectResponse>(PAIRING_PROBE_TIMEOUT)
@@ -566,7 +569,8 @@ fn connection_pipeline(
                 // its first IDR (or after packet loss / saturation). Always gate on an IDR frame
                 // after fresh decoder creation, and enforce IDR recovery on Huawei.
                 let must_wait_for_idr = (awaiting_first_idr && !header.is_idr)
-                    || (stream_corrupted && (settings.connection.avoid_video_glitching || is_huawei));
+                    || (stream_corrupted
+                        && (settings.connection.avoid_video_glitching || is_huawei));
 
                 if !must_wait_for_idr {
                     // Metadata must be available before the decoder can return this frame.
