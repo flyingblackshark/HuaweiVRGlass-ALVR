@@ -160,6 +160,12 @@ void CEncoder::Initialize(std::shared_ptr<CD3DRender> d3dRender) {
                 } catch (Exception e) {
                     vplException = e;
                     m_videoEncoder.reset();
+                    if (vendor == GpuVendor::Intel) {
+                        Warn(
+                            "Intel oneVPL encoder initialization failed on Intel adapter: %s\n",
+                            vplException.what()
+                        );
+                    }
                 }
                 break;
             }
@@ -168,6 +174,12 @@ void CEncoder::Initialize(std::shared_ptr<CD3DRender> d3dRender) {
 
 #ifdef ALVR_GPL
     if (!initialized) {
+        if (vendor != GpuVendor::Intel && vplException.what()[0] != '\0') {
+            Warn(
+                "Falling back to software encoder; Intel oneVPL initialization failed: %s\n",
+                vplException.what()
+            );
+        }
         try {
             Debug("Try to use VideoEncoderSW.\n");
             m_videoEncoder

@@ -100,6 +100,21 @@ $env:LIBCLANG_PATH = $libclangPath
 
 Push-Location $repoRoot
 try {
+    $libvplRoot = Join-Path $repoRoot 'deps\windows\libvpl\alvr_build'
+    $missingLibvplPaths = @()
+    if (-not (Test-Path -LiteralPath (Join-Path $libvplRoot 'include') -PathType Container)) {
+        $missingLibvplPaths += Join-Path $libvplRoot 'include'
+    }
+    if (-not (Test-Path -LiteralPath (Join-Path $libvplRoot 'lib') -PathType Container)) {
+        $missingLibvplPaths += Join-Path $libvplRoot 'lib'
+    }
+    if (-not (Test-Path -LiteralPath (Join-Path $libvplRoot 'bin\libvpl.dll') -PathType Leaf)) {
+        $missingLibvplPaths += Join-Path $libvplRoot 'bin\libvpl.dll'
+    }
+    if ($missingLibvplPaths.Count -gt 0) {
+        throw "缺少 Windows libvpl 依赖（$($missingLibvplPaths -join '、')）；请先运行 'cargo xtask prepare-deps --platform windows' 准备依赖。"
+    }
+
     $buildArguments = @('xtask', 'build-streamer')
     if ($Configuration -eq 'Release') {
         $buildArguments += '--release'
@@ -125,6 +140,11 @@ try {
     if (Test-Path -LiteralPath $materialLicense -PathType Leaf) {
         Copy-Item -LiteralPath $materialLicense -Destination (Join-Path $licensesDirectory 'Material-Symbols-Apache-2.0.txt') -Force
     }
+    $libvplLicense = Join-Path $libvplRoot 'share\vpl\licensing\license.txt'
+    if (-not (Test-Path -LiteralPath $libvplLicense -PathType Leaf)) {
+        throw "缺少 libvpl 许可证文件：$libvplLicense；请先运行 'cargo xtask prepare-deps --platform windows' 准备依赖。"
+    }
+    Copy-Item -LiteralPath $libvplLicense -Destination (Join-Path $licensesDirectory 'libvpl.txt') -Force
     Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'README.md') -Destination (Join-Path $streamerDirectory '华为专版说明.md') -Force
     Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'apply-verified-profile.ps1') -Destination (Join-Path $streamerDirectory '应用华为已验收配置.ps1') -Force
 

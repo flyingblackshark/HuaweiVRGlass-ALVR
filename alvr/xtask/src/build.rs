@@ -205,7 +205,9 @@ pub fn build_streamer(
             afs::deps_dir().join("windows/libvpl/alvr_build/bin/libvpl.dll"),
             build_layout.openvr_driver_lib_dir(),
         )
-        .unwrap();
+        .expect(
+            "Failed to copy deps/windows/libvpl/alvr_build/bin/libvpl.dll. Run `cargo xtask prepare-deps --platform windows` first.",
+        );
     } else if cfg!(target_os = "linux") {
         // build compositor wrapper
         let _push_guard = sh.push_dir(afs::crate_dir("vrcompositor_wrapper"));

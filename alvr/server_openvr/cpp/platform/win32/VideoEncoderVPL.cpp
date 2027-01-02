@@ -557,7 +557,8 @@ void VideoEncoderVPL::Initialize() {
 void VideoEncoderVPL::CreateSession(const DXGI_ADAPTER_DESC& adapterDesc, int32_t adapterIndex) {
     m_loader = MFXLoad();
     if (!m_loader) {
-        throw MakeException("MFXLoad failed: Intel oneVPL runtime not found");
+        throw MakeException("MFXLoad failed: Intel oneVPL runtime not found. "
+                            "Check that libvpl.dll is deployed alongside the driver and loadable.");
     }
 
     auto configureBaseFilters = [this](mfxLoader loader) {
@@ -660,7 +661,10 @@ void VideoEncoderVPL::CreateSession(const DXGI_ADAPTER_DESC& adapterDesc, int32_
         MFXUnload(m_loader);
         m_loader = MFXLoad();
         if (!m_loader) {
-            throw MakeException("MFXLoad failed on DXGIAdapterIndex retry");
+            throw MakeException(
+                "MFXLoad failed on DXGIAdapterIndex retry. "
+                "Check that libvpl.dll is deployed alongside the driver and loadable."
+            );
         }
         configureBaseFilters(m_loader);
         AddConfigFilterU32(m_loader, "DXGIAdapterIndex", static_cast<mfxU32>(adapterIndex));
@@ -678,7 +682,9 @@ void VideoEncoderVPL::CreateSession(const DXGI_ADAPTER_DESC& adapterDesc, int32_
     }
 
     throw MakeException(
-        "No compatible Intel oneVPL D3D11 hardware implementation found for codec %d", m_codec
+        "No compatible Intel oneVPL D3D11 hardware implementation found for codec %d. "
+        "Ensure Intel graphics driver with oneVPL GPU runtime is installed.",
+        m_codec
     );
 }
 

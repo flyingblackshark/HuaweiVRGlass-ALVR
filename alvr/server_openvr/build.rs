@@ -121,6 +121,23 @@ fn main() {
         let vpl_path = alvr_filesystem::deps_dir().join("windows/libvpl/alvr_build");
         let vpl_include_path = vpl_path.join("include");
         let vpl_lib_path = vpl_path.join("lib");
+        let vpl_dll_path = vpl_path.join("bin/libvpl.dll");
+
+        assert!(
+            vpl_include_path.exists(),
+            "Missing libvpl include directory at {}. Run `cargo xtask prepare-deps --platform windows` first.",
+            vpl_include_path.display()
+        );
+        assert!(
+            vpl_lib_path.exists(),
+            "Missing libvpl library directory at {}. Run `cargo xtask prepare-deps --platform windows` first.",
+            vpl_lib_path.display()
+        );
+        assert!(
+            vpl_dll_path.exists(),
+            "Missing libvpl runtime DLL at {}. Run `cargo xtask prepare-deps --platform windows` first.",
+            vpl_dll_path.display()
+        );
 
         println!(
             "cargo:rustc-link-search=native={}",
