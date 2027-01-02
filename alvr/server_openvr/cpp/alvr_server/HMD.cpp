@@ -149,18 +149,59 @@ bool Hmd::activate() {
                 }
             }
 
+            const uint64_t adapterLuid = CD3DRender::PackAdapterLuid(adapterInfo.adapterLuid);
+
             Info(
-                "Using adapter #%d: %ls (Vendor: %s 0x%04X, DeviceId: 0x%04X, DedicatedVRAM: %llu "
-                "MiB, Mode: %s)%s\n",
+                "Using adapter #%d: %ls (Vendor: %s 0x%04X, DeviceId: 0x%04X, LUID: 0x%016llX, "
+                "DedicatedVRAM: %llu MiB, Mode: %s)%s\n",
                 adapterInfo.adapterIndex,
                 m_adapterName.c_str(),
                 GpuVendorName(vendor),
                 adapterInfo.vendorId,
                 adapterInfo.deviceId,
+                static_cast<unsigned long long>(adapterLuid),
                 static_cast<unsigned long long>(adapterInfo.dedicatedVideoMemory / (1024 * 1024)),
                 Settings_Instance()->m_nAdapterIndex < 0 ? "auto-high-performance" : "manual",
                 intelClass
             );
+
+            if (adapterInfo.adapterLuid.LowPart == 0 && adapterInfo.adapterLuid.HighPart == 0) {
+                Warn("Skipping Prop_GraphicsAdapterLuid_Uint64 publication because active adapter "
+                     "LUID is zero.\n");
+            } else {
+                vr::ETrackedPropertyError existingLuidError = vr::TrackedProp_Success;
+                const uint64_t existingLuid = vr_properties->GetUint64Property(
+                    this->prop_container, vr::Prop_GraphicsAdapterLuid_Uint64, &existingLuidError
+                );
+                if (existingLuidError == vr::TrackedProp_Success) {
+                    Info(
+                        "Preserving existing Prop_GraphicsAdapterLuid_Uint64 override: 0x%016llX "
+                        "(active adapter LUID: 0x%016llX)\n",
+                        static_cast<unsigned long long>(existingLuid),
+                        static_cast<unsigned long long>(adapterLuid)
+                    );
+                } else {
+                    const vr::ETrackedPropertyError setLuidError = vr_properties->SetUint64Property(
+                        this->prop_container, vr::Prop_GraphicsAdapterLuid_Uint64, adapterLuid
+                    );
+                    if (setLuidError != vr::TrackedProp_Success) {
+                        const char* errorName = vr::VRPropertiesRaw()
+                            ? vr::VRPropertiesRaw()->GetPropErrorNameFromEnum(setLuidError)
+                            : "UnknownError";
+                        Warn(
+                            "Failed to set Prop_GraphicsAdapterLuid_Uint64 (0x%016llX): %s\n",
+                            static_cast<unsigned long long>(adapterLuid),
+                            errorName
+                        );
+                    } else {
+                        Info(
+                            "Published Prop_GraphicsAdapterLuid_Uint64: 0x%016llX\n",
+                            static_cast<unsigned long long>(adapterLuid)
+                        );
+                    }
+                }
+            }
+
             Info("OSVer: %ls\n", GetWindowsOSVersion().c_str());
 
             m_directModeComponent

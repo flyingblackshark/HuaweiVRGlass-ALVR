@@ -1,6 +1,7 @@
 //===================== Copyright (c) Valve Corporation. All Rights Reserved. ======================
 #include "d3drender.h"
 #include "alvr_server/Logger.h"
+#include <cstring>
 #include <d3d11_4.h>
 #include <evntprov.h>
 
@@ -599,25 +600,30 @@ void CD3DRender::UpdateBuffers()
 
 //--------------------------------------------------------------------------------------------------
 //--------------------------------------------------------------------------------------------------
-bool CD3DRender::GetAdapterLuid( int32_t nAdapterIndex, uint64_t *pAdapterLuid )
+uint64_t CD3DRender::PackAdapterLuid( const LUID &luid )
 {
-	bool bSuccess = false;
+	static_assert( sizeof( LUID ) == sizeof( uint64_t ), "LUID size must match uint64_t" );
+	uint64_t packed = 0;
+	std::memcpy( &packed, &luid, sizeof( packed ) );
+	return packed;
+}
 
-	if ( m_pDXGIFactory != NULL )
-	{
-		IDXGIAdapter *pDXGIAdapter;
-		if ( SUCCEEDED( m_pDXGIFactory->EnumAdapters( nAdapterIndex, &pDXGIAdapter ) ) )
-		{
-			DXGI_ADAPTER_DESC adapterDesc;
-			pDXGIAdapter->GetDesc( &adapterDesc );
-			pDXGIAdapter->Release();
+//--------------------------------------------------------------------------------------------------
+//--------------------------------------------------------------------------------------------------
+bool CD3DRender::GetAdapterLuid( uint64_t *pAdapterLuid )
+{
+	if ( pAdapterLuid == NULL )
+		return false;
 
-			*pAdapterLuid = *( uint64_t * )&adapterDesc.AdapterLuid;
-			bSuccess = true;
-		}
-	}
+	AdapterInfo info;
+	if ( !GetAdapterInfo( info ) )
+		return false;
 
-	return bSuccess;
+	if ( info.adapterLuid.LowPart == 0 && info.adapterLuid.HighPart == 0 )
+		return false;
+
+	*pAdapterLuid = PackAdapterLuid( info.adapterLuid );
+	return true;
 }
 
 #define MIN(a, b) ((a) < (b) ? (a) : (b))
