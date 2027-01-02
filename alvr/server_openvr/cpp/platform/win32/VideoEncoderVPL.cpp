@@ -598,6 +598,7 @@ void VideoEncoderVPL::CreateSession(const DXGI_ADAPTER_DESC& adapterDesc, int32_
 
     // Match the active Intel DXGI adapter by LUID or DeviceID among enumerated implementations.
     mfxU32 selectedImplIdx = 0;
+    mfxU32 firstImplIdx = 0;
     bool foundMatchingImpl = false;
     bool foundAnyImpl = false;
 
@@ -613,7 +614,7 @@ void VideoEncoderVPL::CreateSession(const DXGI_ADAPTER_DESC& adapterDesc, int32_
         }
 
         if (!foundAnyImpl) {
-            selectedImplIdx = idx;
+            firstImplIdx = idx;
             foundAnyImpl = true;
         }
 
@@ -642,38 +643,107 @@ void VideoEncoderVPL::CreateSession(const DXGI_ADAPTER_DESC& adapterDesc, int32_
         }
     }
 
-    if (foundAnyImpl) {
+    mfxStatus lastStatus = MFX_ERR_NOT_FOUND;
+
+    if (foundMatchingImpl) {
         mfxStatus sts = MFXCreateSession(m_loader, selectedImplIdx, &m_session);
         if (sts == MFX_ERR_NONE && m_session) {
             return;
         }
+        if (m_session) {
+            MFXClose(m_session);
+            m_session = nullptr;
+        }
+        lastStatus = sts;
         Debug(
             "MFXCreateSession(idx=%u) failed with %s (%d), trying DXGIAdapterIndex filter\n",
             selectedImplIdx,
             MfxStatusToString(sts),
             sts
         );
+    } else {
+        Debug(
+            "No Intel oneVPL implementation matched active adapter "
+            "(VendorId=0x%04X, DeviceId=0x%04X), trying DXGIAdapterIndex filter\n",
+            adapterDesc.VendorId,
+            adapterDesc.DeviceId
+        );
     }
 
     // Fallback: filter explicitly by DXGIAdapterIndex if available.
     if (adapterIndex >= 0) {
         MFXUnload(m_loader);
+        m_loader = nullptr;
         m_loader = MFXLoad();
         if (!m_loader) {
             throw MakeException("MFXLoad failed on DXGIAdapterIndex retry");
         }
         configureBaseFilters(m_loader);
-        AddConfigFilterU32(m_loader, "DXGIAdapterIndex", static_cast<mfxU32>(adapterIndex));
-        mfxStatus sts = MFXCreateSession(m_loader, 0, &m_session);
+        mfxStatus filterSts
+            = AddConfigFilterU32(m_loader, "DXGIAdapterIndex", static_cast<mfxU32>(adapterIndex));
+        if (filterSts == MFX_ERR_NONE) {
+            mfxStatus sts = MFXCreateSession(m_loader, 0, &m_session);
+            if (sts == MFX_ERR_NONE && m_session) {
+                return;
+            }
+            if (m_session) {
+                MFXClose(m_session);
+                m_session = nullptr;
+            }
+            lastStatus = sts;
+            Debug(
+                "MFXCreateSession(DXGIAdapterIndex=%d) failed with %s (%d)\n",
+                adapterIndex,
+                MfxStatusToString(sts),
+                sts
+            );
+        } else {
+            lastStatus = filterSts;
+            Debug(
+                "MFXSetConfigFilterProperty(DXGIAdapterIndex=%d) failed with %s (%d)\n",
+                adapterIndex,
+                MfxStatusToString(filterSts),
+                filterSts
+            );
+        }
+    }
+
+    // Final fallback: reload with base filters only and try the first enumerated implementation.
+    if (foundAnyImpl) {
+        Debug(
+            "Falling back to first enumerated Intel oneVPL implementation (idx=%u)\n", firstImplIdx
+        );
+        MFXUnload(m_loader);
+        m_loader = nullptr;
+        m_loader = MFXLoad();
+        if (!m_loader) {
+            throw MakeException("MFXLoad failed on final implementation fallback");
+        }
+        configureBaseFilters(m_loader);
+        mfxStatus sts = MFXCreateSession(m_loader, firstImplIdx, &m_session);
         if (sts == MFX_ERR_NONE && m_session) {
             return;
         }
+        if (m_session) {
+            MFXClose(m_session);
+            m_session = nullptr;
+        }
+        lastStatus = sts;
+        Debug(
+            "MFXCreateSession(fallback idx=%u) failed with %s (%d)\n",
+            firstImplIdx,
+            MfxStatusToString(sts),
+            sts
+        );
+    }
+
+    if (adapterIndex >= 0) {
         throw MakeException(
             "MFXCreateSession failed for Intel DXGI adapter %d: %s (%d). "
             "Ensure Intel graphics driver with oneVPL GPU runtime is installed.",
             adapterIndex,
-            MfxStatusToString(sts),
-            sts
+            MfxStatusToString(lastStatus),
+            lastStatus
         );
     }
 
