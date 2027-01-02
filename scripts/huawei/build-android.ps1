@@ -5,7 +5,8 @@ param(
     [switch]$SkipToolInstall,
     [string]$AndroidSdk,
     [string]$AndroidNdk,
-    [string]$JavaHome
+    [string]$JavaHome,
+    [string]$TargetCpu
 )
 
 $ErrorActionPreference = 'Stop'
@@ -90,6 +91,9 @@ try {
     $buildArguments = @('xtask', 'build-client', '--huawei')
     if ($Configuration -eq 'Release') {
         $buildArguments += '--distribution'
+    }
+    if (-not [string]::IsNullOrWhiteSpace($TargetCpu)) {
+        $buildArguments += @('--target-cpu', $TargetCpu.Trim())
     }
     cargo @buildArguments
 

@@ -351,7 +351,52 @@ pub fn build_android_client_openxr_lib(profile: Profile, link_stdcpp: bool) {
     build_android_lib_impl("client_openxr", profile, link_stdcpp, false)
 }
 
-pub fn build_android_client(profile: Profile, huawei: bool) {
+pub const HUAWEI_ARMV7_RUSTFLAGS_ENV: &str = "CARGO_TARGET_ARMV7_LINUX_ANDROIDEABI_RUSTFLAGS";
+pub const DEFAULT_HUAWEI_ARMV7_TARGET_CPU: &str = "cortex-a53";
+
+fn has_target_cpu_flag(rustflags: &str) -> bool {
+    let mut tokens = rustflags.split_whitespace();
+    while let Some(token) = tokens.next() {
+        if token.starts_with("-Ctarget-cpu=") || token.starts_with("--codegen=target-cpu=") {
+            return true;
+        }
+        if matches!(token, "-C" | "--codegen")
+            && tokens
+                .next()
+                .is_some_and(|next| next.starts_with("target-cpu="))
+        {
+            return true;
+        }
+    }
+    false
+}
+
+pub fn resolve_huawei_armv7_rustflags(
+    huawei: bool,
+    existing_rustflags: Option<&str>,
+    target_cpu: Option<&str>,
+) -> Option<String> {
+    if !huawei {
+        return None;
+    }
+
+    let existing = existing_rustflags.map(str::trim).filter(|s| !s.is_empty());
+
+    let cpu_to_append = match target_cpu {
+        Some(cpu) => Some(cpu),
+        None if existing.is_some_and(has_target_cpu_flag) => None,
+        None => Some(DEFAULT_HUAWEI_ARMV7_TARGET_CPU),
+    };
+
+    match (existing, cpu_to_append) {
+        (Some(existing), Some(cpu)) => Some(format!("{existing} -C target-cpu={cpu}")),
+        (Some(existing), None) => Some(existing.to_owned()),
+        (None, Some(cpu)) => Some(format!("-C target-cpu={cpu}")),
+        (None, None) => None,
+    }
+}
+
+pub fn build_android_client(profile: Profile, huawei: bool, target_cpu: Option<&str>) {
     let sh = Shell::new().unwrap();
 
     let profile_name = match (profile, huawei) {
@@ -435,9 +480,15 @@ pub fn build_android_client(profile: Profile, huawei: bool) {
     if huawei {
         // Huawei VR Glass packages a custom 32-bit Activity APK directly from the cdylib;
         // standard cargo-apk does not accept `--target armv7-linux-androideabi`.
-        cmd!(sh, "cargo build --target-dir={target_dir} {flags_ref...}")
-            .run()
-            .unwrap();
+        let mut build_cmd = cmd!(sh, "cargo build --target-dir={target_dir} {flags_ref...}");
+        if let Some(rustflags) = resolve_huawei_armv7_rustflags(
+            huawei,
+            env::var(HUAWEI_ARMV7_RUSTFLAGS_ENV).ok().as_deref(),
+            target_cpu,
+        ) {
+            build_cmd = build_cmd.env(HUAWEI_ARMV7_RUSTFLAGS_ENV, rustflags);
+        }
+        build_cmd.run().unwrap();
         return;
     }
 
@@ -455,4 +506,94 @@ pub fn build_android_client(profile: Profile, huawei: bool) {
         build_dir.join(format!("{ARTIFACT_NAME}.apk")),
     )
     .unwrap();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn huawei_default_sets_cortex_a53() {
+        assert_eq!(
+            resolve_huawei_armv7_rustflags(true, None, None),
+            Some("-C target-cpu=cortex-a53".to_owned())
+        );
+        assert_eq!(
+            resolve_huawei_armv7_rustflags(true, Some("   "), None),
+            Some("-C target-cpu=cortex-a53".to_owned())
+        );
+    }
+
+    #[test]
+    fn huawei_target_cpu_override_sets_requested_cpu() {
+        assert_eq!(
+            resolve_huawei_armv7_rustflags(true, None, Some("cortex-a55")),
+            Some("-C target-cpu=cortex-a55".to_owned())
+        );
+    }
+
+    #[test]
+    fn huawei_merges_existing_flags_without_target_cpu() {
+        assert_eq!(
+            resolve_huawei_armv7_rustflags(true, Some("-C link-arg=-Wl,--as-needed"), None),
+            Some("-C link-arg=-Wl,--as-needed -C target-cpu=cortex-a53".to_owned())
+        );
+        assert_eq!(
+            resolve_huawei_armv7_rustflags(
+                true,
+                Some("-C link-arg=-Wl,--as-needed"),
+                Some("cortex-a55"),
+            ),
+            Some("-C link-arg=-Wl,--as-needed -C target-cpu=cortex-a55".to_owned())
+        );
+    }
+
+    #[test]
+    fn huawei_preserves_caller_target_cpu_without_duplicate() {
+        let existing = "-C target-cpu=cortex-a55 -C link-arg=-Wl,--as-needed";
+        assert_eq!(
+            resolve_huawei_armv7_rustflags(true, Some(existing), None),
+            Some(existing.to_owned())
+        );
+        assert_eq!(
+            resolve_huawei_armv7_rustflags(true, Some("-Ctarget-cpu=cortex-a55"), None),
+            Some("-Ctarget-cpu=cortex-a55".to_owned())
+        );
+        assert_eq!(
+            resolve_huawei_armv7_rustflags(true, Some("--codegen target-cpu=cortex-a55"), None),
+            Some("--codegen target-cpu=cortex-a55".to_owned())
+        );
+        assert_eq!(
+            resolve_huawei_armv7_rustflags(true, Some("--codegen=target-cpu=cortex-a55"), None),
+            Some("--codegen=target-cpu=cortex-a55".to_owned())
+        );
+    }
+
+    #[test]
+    fn huawei_explicit_target_cpu_overrides_existing_env() {
+        assert_eq!(
+            resolve_huawei_armv7_rustflags(
+                true,
+                Some("-C target-cpu=cortex-a53 -C link-arg=-Wl,--as-needed"),
+                Some("cortex-a55"),
+            ),
+            Some(
+                "-C target-cpu=cortex-a53 -C link-arg=-Wl,--as-needed -C target-cpu=cortex-a55"
+                    .to_owned()
+            )
+        );
+    }
+
+    #[test]
+    fn non_huawei_does_not_inject_rustflags() {
+        assert_eq!(resolve_huawei_armv7_rustflags(false, None, None), None);
+        assert_eq!(
+            resolve_huawei_armv7_rustflags(false, None, Some("cortex-a55")),
+            None
+        );
+        assert_eq!(
+            resolve_huawei_armv7_rustflags(false, Some("-C link-arg=-Wl,--as-needed"), None),
+            None
+        );
+    }
 }
