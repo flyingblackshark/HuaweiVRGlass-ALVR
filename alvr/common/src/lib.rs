@@ -8,7 +8,10 @@ mod version;
 
 use parking_lot::{Condvar, Mutex, RwLockWriteGuard};
 use serde::{Deserialize, Serialize};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::{
+    sync::atomic::{AtomicBool, Ordering},
+    time::Duration,
+};
 
 pub use anyhow;
 pub use glam;
@@ -70,5 +73,17 @@ pub fn wait_rwlock<T>(condvar: &Condvar, guard: &mut RwLockWriteGuard<'_, T>) {
     let mut inner_guard = staging_mutex.lock();
     RwLockWriteGuard::unlocked(guard, move || {
         condvar.wait(&mut inner_guard);
+    });
+}
+
+pub fn wait_rwlock_for<T>(
+    condvar: &Condvar,
+    guard: &mut RwLockWriteGuard<'_, T>,
+    timeout: Duration,
+) {
+    let staging_mutex = Mutex::<()>::new(());
+    let mut inner_guard = staging_mutex.lock();
+    RwLockWriteGuard::unlocked(guard, move || {
+        let _ = condvar.wait_for(&mut inner_guard, timeout);
     });
 }

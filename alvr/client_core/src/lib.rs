@@ -184,11 +184,14 @@ impl ClientCoreContext {
 
             *self.lifecycle_state.write() = LifecycleState::Idle;
 
-            // We want to shutdown streaming when pausing.
-            if *connection_state_lock != ConnectionState::Disconnected {
-                alvr_common::wait_rwlock(
+            // We want to shutdown streaming when pausing. Use a bounded wait loop because
+            // `wait_rwlock` unlocks `state` before parking on `Condvar`, creating a narrow
+            // lost-wakeup window if `disconnected_notif.notify_all()` fires in between.
+            while *connection_state_lock != ConnectionState::Disconnected {
+                alvr_common::wait_rwlock_for(
                     &self.connection_context.disconnected_notif,
                     &mut connection_state_lock,
+                    Duration::from_millis(25),
                 );
             }
         }
