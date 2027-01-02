@@ -37,6 +37,7 @@ private:
     void SyncExtParamPointers();
     void ConfigureBitrateAndVbv(uint64_t bitrateBps, uint32_t framerate, bool configureVbv);
     void SyncEncodeParams();
+    void ProbeEncodeSurface();
     void UpdateBitrateAndFramerate(uint64_t bitrateBps, uint32_t framerate);
     ID3D11Texture2D* PrepareYuvTexture(ID3D11Texture2D* pTexture);
     void CopyToEncoderSurface(ID3D11Texture2D* srcYuvTex, mfxFrameSurface1* dstSurface);

@@ -523,8 +523,10 @@ void VideoEncoderVPL::Initialize() {
         m_encoderInitialized = true;
 
         // Synchronize driver-adjusted parameters back into m_encodeParams so subsequent
-        // MFXVideoENCODE_Reset calls never pass stale values, then size the bitstream buffer.
+        // MFXVideoENCODE_Reset calls never pass stale values, probe an encode surface to fail
+        // fast on unsupported Texture2DArray allocations, then size the bitstream buffer.
         SyncEncodeParams();
+        ProbeEncodeSurface();
 
         mfxU32 requiredBytes = MIN_BITSTREAM_BUFFER_BYTES;
         if (m_encodeParams.mfx.BufferSizeInKB > 0) {
@@ -917,6 +919,38 @@ void VideoEncoderVPL::SyncEncodeParams() {
             sts
         );
     }
+}
+
+void VideoEncoderVPL::ProbeEncodeSurface() {
+    mfxFrameSurface1* encSurface = nullptr;
+    mfxStatus sts = MFXMemory_GetSurfaceForEncode(m_session, &encSurface);
+    SurfaceReleaser releaser { encSurface };
+    if (sts != MFX_ERR_NONE || !encSurface) {
+        throw MakeException(
+            "MFXMemory_GetSurfaceForEncode probe failed: %s (%d)", MfxStatusToString(sts), sts
+        );
+    }
+
+    if (!encSurface->FrameInterface || !encSurface->FrameInterface->GetNativeHandle) {
+        throw MakeException("Encode surface probe missing FrameInterface::GetNativeHandle");
+    }
+
+    mfxHDL nativeHandle = nullptr;
+    mfxResourceType resourceType = MFX_RESOURCE_SYSTEM_SURFACE;
+    sts = encSurface->FrameInterface->GetNativeHandle(encSurface, &nativeHandle, &resourceType);
+    if (sts != MFX_ERR_NONE || resourceType != MFX_RESOURCE_DX11_TEXTURE || !nativeHandle) {
+        throw MakeException(
+            "Encode surface probe GetNativeHandle failed (sts=%s (%d), resourceType=%d)",
+            MfxStatusToString(sts),
+            sts,
+            static_cast<int>(resourceType)
+        );
+    }
+
+    auto* dstTex = static_cast<ID3D11Texture2D*>(nativeHandle);
+    D3D11_TEXTURE2D_DESC dstDesc = {};
+    dstTex->GetDesc(&dstDesc);
+    ResolveDstArraySlice(dstDesc.ArraySize);
 }
 
 void VideoEncoderVPL::FillEncodeParams(uint64_t bitrateBps, uint32_t framerate) {
@@ -1314,13 +1348,17 @@ void VideoEncoderVPL::QueryAndNegotiateEncodeParams() {
 }
 
 void VideoEncoderVPL::UpdateBitrateAndFramerate(uint64_t bitrateBps, uint32_t framerate) {
+    const uint64_t prevBitrateBps = m_bitrateBps;
+    const int prevRefreshRate = m_refreshRate;
+    const mfxVideoParam prevEncodeParams = m_encodeParams;
+
     m_bitrateBps = bitrateBps;
     m_refreshRate = static_cast<int>(std::max<uint32_t>(1, framerate));
 
-    const mfxU16 prevTargetKbps = m_encodeParams.mfx.TargetKbps;
-    const mfxU16 prevMaxKbps = m_encodeParams.mfx.MaxKbps;
-    const mfxU32 prevFrameRateExtN = m_encodeParams.mfx.FrameInfo.FrameRateExtN;
-    const mfxU32 prevFrameRateExtD = m_encodeParams.mfx.FrameInfo.FrameRateExtD;
+    const mfxU16 prevTargetKbps = prevEncodeParams.mfx.TargetKbps;
+    const mfxU16 prevMaxKbps = prevEncodeParams.mfx.MaxKbps;
+    const mfxU32 prevFrameRateExtN = prevEncodeParams.mfx.FrameInfo.FrameRateExtN;
+    const mfxU32 prevFrameRateExtD = prevEncodeParams.mfx.FrameInfo.FrameRateExtD;
 
     ConfigureBitrateAndVbv(m_bitrateBps, static_cast<uint32_t>(m_refreshRate), false);
 
@@ -1366,7 +1404,6 @@ void VideoEncoderVPL::UpdateBitrateAndFramerate(uint64_t bitrateBps, uint32_t fr
     MFXVideoENCODE_Close(m_session);
     m_encoderInitialized = false;
     m_pendingTimestamps.clear();
-    m_pendingTimestamps.clear();
 
     // Recalculate VBV on full Close+Init fallback so large upward Adaptive ramps are not starved.
     ConfigureBitrateAndVbv(m_bitrateBps, static_cast<uint32_t>(m_refreshRate), true);
@@ -1374,9 +1411,35 @@ void VideoEncoderVPL::UpdateBitrateAndFramerate(uint64_t bitrateBps, uint32_t fr
     sts = MFXVideoENCODE_Init(m_session, &m_encodeParams);
     if (sts < MFX_ERR_NONE) {
         Error(
-            "VideoEncoderVPL: MFXVideoENCODE_Init failed after reset: %s (%d)\n",
+            "VideoEncoderVPL: MFXVideoENCODE_Init failed after reset: %s (%d); rolling back to "
+            "previous parameters\n",
             MfxStatusToString(sts),
             sts
+        );
+        m_bitrateBps = prevBitrateBps;
+        m_refreshRate = prevRefreshRate;
+        m_encodeParams = prevEncodeParams;
+        SyncExtParamPointers();
+
+        mfxStatus rollbackSts = MFXVideoENCODE_Init(m_session, &m_encodeParams);
+        if (rollbackSts < MFX_ERR_NONE) {
+            Error(
+                "VideoEncoderVPL: Rollback MFXVideoENCODE_Init failed: %s (%d)\n",
+                MfxStatusToString(rollbackSts),
+                rollbackSts
+            );
+            return;
+        }
+        m_encoderInitialized = true;
+        SyncEncodeParams();
+        m_forceNextIdr = true;
+        Warn(
+            "VideoEncoderVPL: Rolled back to previous encoder parameters (%llu bps @ %d Hz, "
+            "status=%s (%d))\n",
+            static_cast<unsigned long long>(m_bitrateBps),
+            m_refreshRate,
+            MfxStatusToString(rollbackSts),
+            rollbackSts
         );
         return;
     }
