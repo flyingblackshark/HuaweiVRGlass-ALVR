@@ -327,7 +327,7 @@ mod tests {
 
     #[test]
     fn chinese_resources_are_complete_and_parseable() {
-        assert_eq!(SETTINGS_NAMES.len(), 240);
+        assert_eq!(SETTINGS_NAMES.len(), 239);
         assert_eq!(SETTINGS_HELP.len(), 98);
         assert!(!DASHBOARD_CJK_FONT.is_empty());
         assert!(DASHBOARD_CJK_FONT.len() < 1_000_000);

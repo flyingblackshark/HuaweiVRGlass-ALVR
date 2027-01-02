@@ -281,6 +281,107 @@ pub fn estimate_vsync_queue(frame_interval: Duration, render_elapsed: Duration) 
     frame_interval.saturating_sub(render_elapsed)
 }
 
+/// Minimum interval between `xrApplyHapticFeedback` IPC calls per Huawei 6DoF controller.
+///
+/// On HVRSDK 3.5, every `apply_feedback` invokes a synchronous JNI + Binder IPC call
+/// (`ThirdPartyController.startVibrate` -> `ArvrRuntimeService`) and writes a wireless RF packet
+/// to the 6DoF controller. Unthrottled 100-160 Hz SteamVR haptics flood this pipeline and drop the
+/// 6DoF controller link (`no this controller index(0)`). Coalescing to ~22 Hz preserves crisp
+/// rumble while cutting IPC/RF traffic by >85%.
+const HUAWEI_HAPTIC_MIN_INTERVAL: Duration = Duration::from_millis(45);
+const HUAWEI_HAPTIC_ERROR_BACKOFF: Duration = Duration::from_millis(300);
+const HUAWEI_HAPTIC_MIN_AMPLITUDE: f32 = 0.02;
+const HUAWEI_HAPTIC_MIN_DURATION: Duration = Duration::from_millis(20);
+const HUAWEI_HAPTIC_MAX_DURATION: Duration = Duration::from_millis(250);
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct HuaweiHapticCommand {
+    pub duration: Duration,
+    pub frequency: f32,
+    pub amplitude: f32,
+}
+
+#[derive(Default)]
+struct PerHandHapticsState {
+    pending: Option<HuaweiHapticCommand>,
+    next_allowed: Option<std::time::Instant>,
+}
+
+/// Coalesces and rate-limits haptic pulses independently per Huawei 6DoF controller.
+#[derive(Default)]
+pub struct HuaweiHapticsLimiter {
+    hands: [PerHandHapticsState; 2],
+}
+
+impl HuaweiHapticsLimiter {
+    pub fn reset(&mut self) {
+        self.hands = [
+            PerHandHapticsState::default(),
+            PerHandHapticsState::default(),
+        ];
+    }
+
+    pub fn enqueue(&mut self, hand_idx: usize, duration: Duration, frequency: f32, amplitude: f32) {
+        let Some(state) = self.hands.get_mut(hand_idx) else {
+            return;
+        };
+        if !amplitude.is_finite() || duration.is_zero() {
+            return;
+        }
+
+        let amplitude = amplitude.clamp(0.0, 1.0);
+        if amplitude < HUAWEI_HAPTIC_MIN_AMPLITUDE {
+            return;
+        }
+
+        let frequency = if frequency.is_finite() {
+            frequency.max(0.0)
+        } else {
+            0.0
+        };
+        let duration = duration.clamp(HUAWEI_HAPTIC_MIN_DURATION, HUAWEI_HAPTIC_MAX_DURATION);
+
+        match &mut state.pending {
+            Some(existing) => {
+                if amplitude >= existing.amplitude {
+                    existing.amplitude = amplitude;
+                    existing.frequency = frequency;
+                }
+                existing.duration = existing.duration.max(duration);
+            }
+            None => {
+                state.pending = Some(HuaweiHapticCommand {
+                    duration,
+                    frequency,
+                    amplitude,
+                });
+            }
+        }
+    }
+
+    pub fn take_ready(
+        &mut self,
+        hand_idx: usize,
+        now: std::time::Instant,
+    ) -> Option<HuaweiHapticCommand> {
+        let state = self.hands.get_mut(hand_idx)?;
+        if state.next_allowed.is_some_and(|next| now < next) {
+            return None;
+        }
+
+        let cmd = state.pending.take()?;
+        state.next_allowed = Some(now + HUAWEI_HAPTIC_MIN_INTERVAL);
+        Some(cmd)
+    }
+
+    pub fn report_error(&mut self, hand_idx: usize, now: std::time::Instant) {
+        if let Some(state) = self.hands.get_mut(hand_idx) {
+            state.pending = None;
+            state.next_allowed = Some(now + HUAWEI_HAPTIC_ERROR_BACKOFF);
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -602,6 +703,58 @@ mod tests {
         assert_eq!(
             estimate_vsync_queue(frame_interval, Duration::from_millis(20)),
             Duration::ZERO
+        );
+    }
+
+    #[test]
+    fn haptics_limiter_coalesces_bursts_and_caps_dispatch_rate_per_hand() {
+        let mut limiter = HuaweiHapticsLimiter::default();
+        let t0 = std::time::Instant::now();
+
+        // Noise amplitude is dropped
+        limiter.enqueue(0, Duration::from_millis(10), 0.0, 0.005);
+        assert_eq!(limiter.take_ready(0, t0), None);
+
+        // Multiple pulses in one frame coalesce to strongest amplitude and longest clamped duration
+        limiter.enqueue(0, Duration::from_millis(10), 100.0, 0.2);
+        limiter.enqueue(0, Duration::from_millis(60), 160.0, 0.5);
+        limiter.enqueue(0, Duration::from_millis(12), 80.0, 0.1);
+
+        let first = limiter.take_ready(0, t0).unwrap();
+        assert_near(first.amplitude, 0.5);
+        assert_near(first.frequency, 160.0);
+        assert_eq!(first.duration, Duration::from_millis(60));
+
+        // Right hand is independent of left hand's cooldown
+        limiter.enqueue(1, Duration::from_millis(10), 0.0, 0.3);
+        let right = limiter.take_ready(1, t0).unwrap();
+        assert_eq!(right.duration, HUAWEI_HAPTIC_MIN_DURATION);
+
+        // Left hand throttled during cooldown window, then fires once after 45 ms
+        limiter.enqueue(0, Duration::from_millis(10), 0.0, 0.25);
+        assert_eq!(limiter.take_ready(0, t0 + Duration::from_millis(20)), None);
+        let second = limiter
+            .take_ready(0, t0 + HUAWEI_HAPTIC_MIN_INTERVAL)
+            .unwrap();
+        assert_near(second.amplitude, 0.25);
+
+        // Error applies 300 ms backoff so disconnected controllers are not hammered
+        limiter.report_error(0, t0 + HUAWEI_HAPTIC_MIN_INTERVAL);
+        limiter.enqueue(0, Duration::from_millis(30), 0.0, 0.6);
+        assert_eq!(
+            limiter.take_ready(
+                0,
+                t0 + HUAWEI_HAPTIC_MIN_INTERVAL + Duration::from_millis(100)
+            ),
+            None
+        );
+        assert!(
+            limiter
+                .take_ready(
+                    0,
+                    t0 + HUAWEI_HAPTIC_MIN_INTERVAL + HUAWEI_HAPTIC_ERROR_BACKOFF
+                )
+                .is_some()
         );
     }
 }
