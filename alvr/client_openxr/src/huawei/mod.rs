@@ -80,6 +80,25 @@ pub fn orthogonal_views_preserving_fov(views: [ViewParams; 2]) -> [ViewParams; 2
     ]
 }
 
+/// Selects the initial streaming view parameters when handling `StreamingStarted`.
+///
+/// While streaming is active, Huawei skips per-frame lobby `xrLocateViews` calls, so
+/// `last_lobby_view_params` becomes stale. Only copy `last_lobby_view_params` when
+/// transitioning from the lobby (`!was_streaming`); on back-to-back `StreamingStarted`
+/// events without an intervening `StreamingStopped`, preserve `last_stream_view_params`.
+#[cfg_attr(not(target_os = "android"), allow(dead_code))]
+pub fn resolve_stream_start_view_params(
+    was_streaming: bool,
+    last_lobby_view_params: [ViewParams; 2],
+    last_stream_view_params: [ViewParams; 2],
+) -> [ViewParams; 2] {
+    if was_streaming {
+        last_stream_view_params
+    } else {
+        last_lobby_view_params
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -155,5 +174,91 @@ mod tests {
         assert_eq!(output[0].pose.position.z, 0.0);
         assert_eq!(output[1].pose.position.y, 0.0);
         assert_eq!(output[1].pose.position.z, 0.0);
+    }
+
+    #[test]
+    fn stream_start_view_params_copies_lobby_only_on_lobby_transition() {
+        let fov = Fov {
+            left: -0.8,
+            right: 0.8,
+            up: 0.8,
+            down: -0.8,
+        };
+        let lobby_views = [
+            ViewParams {
+                pose: Pose {
+                    orientation: Quat::IDENTITY,
+                    position: Vec3::new(-0.032, 1.5, 0.0),
+                },
+                fov,
+            },
+            ViewParams {
+                pose: Pose {
+                    orientation: Quat::IDENTITY,
+                    position: Vec3::new(0.032, 1.5, 0.0),
+                },
+                fov,
+            },
+        ];
+        let active_stream_views = [
+            ViewParams {
+                pose: Pose {
+                    orientation: Quat::from_rotation_y(0.5),
+                    position: Vec3::new(-0.031, 1.65, -0.4),
+                },
+                fov,
+            },
+            ViewParams {
+                pose: Pose {
+                    orientation: Quat::from_rotation_y(0.5),
+                    position: Vec3::new(0.031, 1.65, -0.4),
+                },
+                fov,
+            },
+        ];
+        let refreshed_lobby_views = [
+            ViewParams {
+                pose: Pose {
+                    orientation: Quat::from_rotation_y(-0.25),
+                    position: Vec3::new(-0.032, 1.4, 0.2),
+                },
+                fov,
+            },
+            ViewParams {
+                pose: Pose {
+                    orientation: Quat::from_rotation_y(-0.25),
+                    position: Vec3::new(0.032, 1.4, 0.2),
+                },
+                fov,
+            },
+        ];
+
+        fn assert_view_params_eq(actual: [ViewParams; 2], expected: [ViewParams; 2]) {
+            for eye in 0..2 {
+                assert_eq!(actual[eye].pose.orientation, expected[eye].pose.orientation);
+                assert_eq!(actual[eye].pose.position, expected[eye].pose.position);
+                assert_eq!(actual[eye].fov.left, expected[eye].fov.left);
+                assert_eq!(actual[eye].fov.right, expected[eye].fov.right);
+                assert_eq!(actual[eye].fov.up, expected[eye].fov.up);
+                assert_eq!(actual[eye].fov.down, expected[eye].fov.down);
+            }
+        }
+
+        // Transitioning from lobby initializes streaming views from the latest lobby views.
+        let on_initial_start =
+            resolve_stream_start_view_params(false, lobby_views, active_stream_views);
+        assert_view_params_eq(on_initial_start, lobby_views);
+
+        // Back-to-back StreamingStarted while already streaming preserves active stream views
+        // instead of reverting to stale lobby views.
+        let on_restart_while_streaming =
+            resolve_stream_start_view_params(true, lobby_views, active_stream_views);
+        assert_view_params_eq(on_restart_while_streaming, active_stream_views);
+
+        // After StreamingStopped returns to lobby and refreshes lobby views, a new stream
+        // transition picks up the refreshed lobby views.
+        let on_restart_after_stop =
+            resolve_stream_start_view_params(false, refreshed_lobby_views, active_stream_views);
+        assert_view_params_eq(on_restart_after_stop, refreshed_lobby_views);
     }
 }
