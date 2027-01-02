@@ -1812,12 +1812,12 @@ pub fn session_settings_default() -> SettingsDefault {
                         gui_collapsed: true,
                         saturation_multiplier: 0.95,
                         max_throughput_mbps: SwitchDefault {
-                            enabled: false,
-                            content: 100,
+                            enabled: true,
+                            content: 14,
                         },
                         min_throughput_mbps: SwitchDefault {
-                            enabled: false,
-                            content: 5,
+                            enabled: true,
+                            content: 4,
                         },
                         max_network_latency_ms: SwitchDefault {
                             enabled: false,
@@ -1833,13 +1833,13 @@ pub fn session_settings_default() -> SettingsDefault {
                             enabled: true,
                             content: DecoderLatencyLimiterDefault {
                                 gui_collapsed: false,
-                                max_decoder_latency_ms: 30,
-                                latency_overstep_frames: 90,
-                                latency_overstep_multiplier: 0.99,
+                                max_decoder_latency_ms: 20,
+                                latency_overstep_frames: 30,
+                                latency_overstep_multiplier: 0.9,
                             },
                         },
                     },
-                    variant: BitrateModeDefaultVariant::ConstantMbps,
+                    variant: BitrateModeDefaultVariant::Adaptive,
                 },
                 adapt_to_framerate: SwitchDefault {
                     enabled: false,

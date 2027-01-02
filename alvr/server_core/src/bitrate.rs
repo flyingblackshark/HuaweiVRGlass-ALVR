@@ -19,7 +19,8 @@ const DECODER_RECOVERY_STEP: f32 = 0.05;
 
 fn thermal_scale_for_status(status: ThermalStatus) -> f32 {
     match status {
-        ThermalStatus::None | ThermalStatus::Light => 1.0,
+        ThermalStatus::None => 1.0,
+        ThermalStatus::Light => 0.85,
         ThermalStatus::Moderate => 0.75,
         ThermalStatus::Severe => 0.55,
         ThermalStatus::Critical | ThermalStatus::Emergency | ThermalStatus::Shutdown => 0.35,
@@ -871,5 +872,119 @@ mod tests {
         assert!(directives.encoder_latency_limiter_bps.is_none());
         assert!(params.bitrate_bps.is_finite());
         assert!((params.bitrate_bps - 80_000_000.0).abs() < 1.0);
+    }
+
+    #[test]
+    fn thermal_light_reduces_bitrate_below_one_and_recovers_smoothly() {
+        let mut manager = BitrateManager::new(16, 70.0);
+        let config = constant_config(14);
+        let t0 = Instant::now();
+
+        let (initial, _) = manager
+            .get_encoder_params_at(&config, t0)
+            .expect("initial update should return params");
+        assert_eq!(initial.bitrate_bps, 14_000_000.0);
+
+        // Escalation to Light trims bitrate below 1.0x immediately (0.85 * 14 Mbps = 11.9 Mbps).
+        manager.report_thermal_status_at(ThermalStatus::Light, t0 + Duration::from_millis(100));
+        let (light, _) = manager
+            .get_encoder_params_at(&config, t0 + Duration::from_millis(200))
+            .expect("Light transition should trigger immediate bitrate update");
+        assert!(light.bitrate_bps < 14_000_000.0);
+        assert!((light.bitrate_bps - 11_900_000.0).abs() < 1.0);
+
+        // Recovery to None waits for cooldown (5s from t=100ms -> t=5.1s).
+        manager.report_thermal_status_at(ThermalStatus::None, t0 + Duration::from_secs(1));
+        assert!(
+            manager
+                .get_encoder_params_at(&config, t0 + Duration::from_secs(4))
+                .is_none(),
+            "Light recovery should respect cooldown"
+        );
+
+        // After cooldown, bitrate steps up smoothly back to 14 Mbps.
+        let mut last_bps = light.bitrate_bps;
+        let mut now = t0 + Duration::from_secs(6);
+        for _ in 0..5 {
+            if let Some((params, _)) = manager.get_encoder_params_at(&config, now) {
+                assert!(params.bitrate_bps > last_bps);
+                last_bps = params.bitrate_bps;
+            }
+            now += UPDATE_INTERVAL;
+        }
+        assert!(
+            (last_bps - 14_000_000.0).abs() < 1.0,
+            "expected full recovery to 14 Mbps, got {last_bps}"
+        );
+    }
+
+    #[test]
+    fn huawei_default_profile_enforces_decoder_latency_limiter_and_light_thermal_scaling() {
+        let settings = alvr_session::SessionConfig::default().to_settings();
+        let config = settings.video.bitrate;
+        let fps = settings.video.preferred_fps;
+        let mut manager = BitrateManager::new(32, fps);
+        let t0 = Instant::now();
+
+        let (initial, _) = manager
+            .get_encoder_params_at(&config, t0)
+            .expect("initial update for default Huawei VR Glass profile");
+        assert!((initial.bitrate_bps - 14_000_000.0).abs() < 1.0);
+
+        // Light thermal status scales the default Huawei VR Glass profile below 14 Mbps.
+        manager.report_thermal_status_at(ThermalStatus::Light, t0 + Duration::from_millis(100));
+        let (light, _) = manager
+            .get_encoder_params_at(&config, t0 + Duration::from_millis(200))
+            .expect("Light thermal update for default Huawei VR Glass profile");
+        assert!(light.bitrate_bps < 14_000_000.0);
+        assert!((light.bitrate_bps - 11_900_000.0).abs() < 1.0);
+
+        // Reset to None and test decoder latency oversteps under the default Huawei VR Glass profile.
+        let mut manager = BitrateManager::new(32, fps);
+        let (baseline, _) = manager
+            .get_encoder_params_at(&config, t0)
+            .expect("baseline update");
+        assert!((baseline.bitrate_bps - 14_000_000.0).abs() < 1.0);
+
+        let (max_decoder_latency_ms, overstep_frames) = match &config.mode {
+            BitrateMode::Adaptive {
+                decoder_latency_limiter: Switch::Enabled(limiter),
+                ..
+            } => (
+                limiter.max_decoder_latency_ms,
+                limiter.latency_overstep_frames,
+            ),
+            _ => panic!("default Huawei VR Glass profile must enable decoder_latency_limiter"),
+        };
+
+        // Feed frames at ~14 Mbps (25_000 bytes/frame at 70 fps) whose decoder latency exceeds threshold.
+        for i in 0..overstep_frames {
+            let ts = Duration::from_millis((i as u64 + 1) * 14);
+            manager.report_frame_encoded(ts, Duration::from_millis(3), 25_000);
+            manager.report_frame_latencies(
+                &config.mode,
+                ts,
+                Duration::from_millis(5),
+                Duration::from_millis(max_decoder_latency_ms + 10),
+            );
+        }
+
+        let (capped, directives) = manager
+            .get_encoder_params_at(&config, t0 + Duration::from_millis(500))
+            .expect("decoder latency overstep should trigger bitrate reduction");
+        assert!(
+            directives.decoder_latency_limiter_bps.is_some(),
+            "expected decoder_latency_limiter_bps directive to be active"
+        );
+        assert!(
+            capped.bitrate_bps < 14_000_000.0,
+            "expected bitrate below 14 Mbps after decoder overstep, got {}",
+            capped.bitrate_bps
+        );
+        assert!(
+            capped.bitrate_bps >= THERMAL_MIN_BITRATE_BPS,
+            "expected bitrate above 4 Mbps floor, got {}",
+            capped.bitrate_bps
+        );
     }
 }

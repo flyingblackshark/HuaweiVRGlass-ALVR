@@ -154,9 +154,12 @@ fn exchange_direct_request(
     target_addr: SocketAddr,
     request: &DirectConnectRequest,
 ) -> Result<DirectConnectResponse, String> {
-    let (mut conn, _) =
-        HandshakeConnection::connect_direct(PAIRING_PROBE_TIMEOUT, PAIRING_PROBE_TIMEOUT, target_addr)
-            .map_err(|e| format!("无法连接电脑 {target_addr}：{e}"))?;
+    let (mut conn, _) = HandshakeConnection::connect_direct(
+        PAIRING_PROBE_TIMEOUT,
+        PAIRING_PROBE_TIMEOUT,
+        target_addr,
+    )
+    .map_err(|e| format!("无法连接电脑 {target_addr}：{e}"))?;
     conn.send(request)
         .map_err(|e| format!("发送配对请求失败：{e}"))?;
     conn.recv::<DirectConnectResponse>(PAIRING_PROBE_TIMEOUT)
@@ -566,7 +569,8 @@ fn connection_pipeline(
                 // its first IDR (or after packet loss / saturation). Always gate on an IDR frame
                 // after fresh decoder creation, and enforce IDR recovery on Huawei.
                 let must_wait_for_idr = (awaiting_first_idr && !header.is_idr)
-                    || (stream_corrupted && (settings.connection.avoid_video_glitching || is_huawei));
+                    || (stream_corrupted
+                        && (settings.connection.avoid_video_glitching || is_huawei));
 
                 if !must_wait_for_idr {
                     // Metadata must be available before the decoder can return this frame.
@@ -752,6 +756,17 @@ fn connection_pipeline(
             #[cfg(target_os = "android")]
             let mut battery_deadline = Instant::now();
 
+            #[cfg(target_os = "android")]
+            {
+                crate::thermal::discard_pending_android_thermal_transitions();
+                if let Some(status) = alvr_system_info::get_thermal_status()
+                    .or_else(crate::thermal::latest_android_thermal_status)
+                    && let Some(alert) = ctx.thermal_monitor.lock().record_android_status(status)
+                {
+                    crate::thermal::emit_thermal_alert(&ctx.control_sender, alert);
+                }
+            }
+
             while is_streaming(&ctx) && *lifecycle_state.read() == LifecycleState::Resumed {
                 if let Ok(packet) = log_channel_receiver.recv_timeout(STREAMING_RECV_TIMEOUT)
                     && let Some(sender) = &mut *ctx.control_sender.lock()
@@ -761,6 +776,13 @@ fn connection_pipeline(
                     set_hud_message(&event_queue, SERVER_DISCONNECTED_MESSAGE);
 
                     break;
+                }
+
+                #[cfg(target_os = "android")]
+                for status in crate::thermal::drain_android_thermal_transitions() {
+                    if let Some(alert) = ctx.thermal_monitor.lock().record_android_status(status) {
+                        crate::thermal::emit_thermal_alert(&ctx.control_sender, alert);
+                    }
                 }
 
                 if Instant::now() > keepalive_deadline
@@ -784,7 +806,8 @@ fn connection_pipeline(
                             .ok();
                     }
 
-                    if let Some(status) = alvr_system_info::get_thermal_status()
+                    if !crate::thermal::is_android_thermal_listener_registered()
+                        && let Some(status) = alvr_system_info::get_thermal_status()
                         && let Some(alert) =
                             ctx.thermal_monitor.lock().record_android_status(status)
                     {

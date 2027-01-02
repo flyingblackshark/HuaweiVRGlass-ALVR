@@ -291,10 +291,7 @@ mod lan_ip_tests {
         let interfaces = vec![
             ("Loopback".to_owned(), Ipv4Addr::LOCALHOST),
             ("APIPA".to_owned(), Ipv4Addr::new(169, 254, 12, 34)),
-            (
-                "vEthernet (WSL)".to_owned(),
-                Ipv4Addr::new(172, 24, 16, 1),
-            ),
+            ("vEthernet (WSL)".to_owned(), Ipv4Addr::new(172, 24, 16, 1)),
             ("Wi-Fi".to_owned(), Ipv4Addr::new(192, 168, 10, 88)),
             ("Ethernet".to_owned(), Ipv4Addr::new(10, 0, 0, 12)),
             ("Tailscale".to_owned(), Ipv4Addr::new(100, 64, 0, 5)),
@@ -346,7 +343,7 @@ impl ThermalStatus {
     }
 
     pub const fn is_elevated(self) -> bool {
-        (self as u8) >= (Self::Moderate as u8)
+        (self as u8) >= (Self::Light as u8)
     }
 }
 
@@ -557,6 +554,10 @@ mod tests {
             Some(ThermalStatus::None)
         );
         assert_eq!(
+            ThermalStatus::from_android_status(1),
+            Some(ThermalStatus::Light)
+        );
+        assert_eq!(
             ThermalStatus::from_android_status(2),
             Some(ThermalStatus::Moderate)
         );
@@ -568,7 +569,7 @@ mod tests {
         assert_eq!(ThermalStatus::from_android_status(7), None);
 
         assert!(!ThermalStatus::None.is_elevated());
-        assert!(!ThermalStatus::Light.is_elevated());
+        assert!(ThermalStatus::Light.is_elevated());
         assert!(ThermalStatus::Moderate.is_elevated());
         assert!(ThermalStatus::Severe.is_elevated());
         assert!(ThermalStatus::Shutdown > ThermalStatus::Moderate);

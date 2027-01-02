@@ -145,6 +145,12 @@ impl<C> ActivityLifecycle<C> {
         Ok(())
     }
 
+    fn is_running(&self) -> bool {
+        self.state
+            .lock()
+            .is_ok_and(|state| matches!(state.phase, LifecyclePhase::Running(_)))
+    }
+
     fn stop(
         &self,
         timeout: Duration,
@@ -305,6 +311,7 @@ fn start(
 
 #[cfg(target_os = "android")]
 fn stop(timeout: Duration) -> Result<StopOutcome, String> {
+    alvr_client_core::set_android_thermal_listener_registered(false);
     let outcome = lifecycle().stop(timeout, request_exit, || unsafe {
         ndk_context::release_android_context()
     })?;
@@ -577,6 +584,38 @@ pub extern "system" fn Java_com_lht_huaweivr_alvr_HuaweiVrActivity_nativeStop<'l
             JNI_FALSE
         }
     }
+}
+
+#[cfg(target_os = "android")]
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_lht_huaweivr_alvr_HuaweiVrActivity_nativeOnThermalStatusChanged<
+    'local,
+>(
+    _unowned_env: EnvUnowned<'local>,
+    _activity: JObject<'local>,
+    raw_status: jint,
+) {
+    if !lifecycle().is_running() || is_exit_requested() {
+        return;
+    }
+
+    if let Some(status) = alvr_system_info::ThermalStatus::from_android_status(raw_status) {
+        alvr_client_core::report_android_thermal_status(status);
+    } else {
+        warn!("[HVR-DIAG] Ignoring unknown Android thermal status value: {raw_status}");
+    }
+}
+
+#[cfg(target_os = "android")]
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_lht_huaweivr_alvr_HuaweiVrActivity_nativeSetThermalListenerRegistered<
+    'local,
+>(
+    _unowned_env: EnvUnowned<'local>,
+    _activity: JObject<'local>,
+    registered: jboolean,
+) {
+    alvr_client_core::set_android_thermal_listener_registered(registered != JNI_FALSE);
 }
 
 #[cfg(target_os = "android")]
@@ -998,5 +1037,48 @@ mod tests {
         assert!(outcome.is_clean());
         assert_eq!(release_count.load(Ordering::SeqCst), 1);
         assert_eq!(ref_drops.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn lifecycle_is_running_gates_callbacks_across_start_and_stop() {
+        let lifecycle = ActivityLifecycle::<TrackedActivityRef>::new();
+        let ref_drops = Arc::new(AtomicUsize::new(0));
+        let exit_flag = Arc::new(AtomicBool::new(false));
+
+        assert!(!lifecycle.is_running());
+
+        let thread_exit_flag = Arc::clone(&exit_flag);
+        let ref_drops_ref = Arc::clone(&ref_drops);
+        lifecycle
+            .start(
+                DEFAULT_STOP_TIMEOUT,
+                || {
+                    Ok(TrackedActivityRef {
+                        drops: ref_drops_ref,
+                    })
+                },
+                || {},
+                |done_tx| {
+                    Ok(thread::spawn(move || {
+                        while !thread_exit_flag.load(Ordering::Acquire) {
+                            thread::sleep(Duration::from_millis(5));
+                        }
+                        let _ = done_tx.send(());
+                    }))
+                },
+            )
+            .expect("start should succeed");
+
+        assert!(lifecycle.is_running());
+
+        let outcome = lifecycle
+            .stop(
+                Duration::from_millis(500),
+                || exit_flag.store(true, Ordering::Release),
+                || {},
+            )
+            .expect("stop should succeed");
+        assert_eq!(outcome, StopOutcome::Stopped);
+        assert!(!lifecycle.is_running());
     }
 }

@@ -48,6 +48,7 @@ pub use storage::{
     format_manual_server_addr, get_client_hostname, get_manual_server_address,
     parse_manual_server_addr, set_client_hostname, set_manual_server_address,
 };
+pub use thermal::{report_android_thermal_status, set_android_thermal_listener_registered};
 
 pub enum ClientCoreEvent {
     UpdateHudMessage(String),

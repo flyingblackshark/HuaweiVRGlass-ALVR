@@ -5,6 +5,7 @@ import android.content.Context;
 import android.content.Intent;
 import android.content.SharedPreferences;
 import android.content.pm.ActivityInfo;
+import android.os.Build;
 import android.os.Bundle;
 import android.os.PowerManager;
 import android.util.Log;
@@ -33,12 +34,159 @@ public final class HuaweiVrActivity extends Activity implements SurfaceHolder.Ca
     private boolean nativeLibraryLoaded;
     private boolean nativeStarted;
     private boolean nativeStopping;
+    private Object thermalStatusListener;
 
     private native boolean nativeSetManualServerIp(String serverAddress);
     private native boolean nativeSetClientHostname(String hostname);
     private native boolean nativeStart(Surface surface);
     private native void nativeRequestStop();
     private native boolean nativeStop(long timeoutMs);
+    private native void nativeOnThermalStatusChanged(int status);
+    private native void nativeSetThermalListenerRegistered(boolean registered);
+
+    private static final class Api29ThermalHelper {
+        interface ThermalCallback {
+            void onStatusChanged(int status);
+        }
+
+        static Object addListener(PowerManager powerManager, final ThermalCallback callback) {
+            PowerManager.OnThermalStatusChangedListener listener =
+                    new PowerManager.OnThermalStatusChangedListener() {
+                        @Override
+                        public void onThermalStatusChanged(int status) {
+                            callback.onStatusChanged(status);
+                        }
+                    };
+            powerManager.addThermalStatusListener(listener);
+            return listener;
+        }
+
+        static void removeListener(PowerManager powerManager, Object listener) {
+            if (listener instanceof PowerManager.OnThermalStatusChangedListener) {
+                powerManager.removeThermalStatusListener(
+                        (PowerManager.OnThermalStatusChangedListener) listener);
+            }
+        }
+
+        static int getCurrentStatus(PowerManager powerManager) {
+            return powerManager.getCurrentThermalStatus();
+        }
+    }
+
+    private void notifyThermalListenerRegistered(boolean registered) {
+        synchronized (nativeLifecycleLock) {
+            if (!nativeLibraryLoaded) {
+                return;
+            }
+        }
+        try {
+            nativeSetThermalListenerRegistered(registered);
+        } catch (Throwable error) {
+            Log.w(TAG, "Failed to update native thermal listener registration state", error);
+        }
+    }
+
+    private void forwardThermalStatusToNative(int status) {
+        synchronized (nativeLifecycleLock) {
+            if (!nativeLibraryLoaded || !nativeStarted || nativeStopping) {
+                return;
+            }
+            try {
+                nativeOnThermalStatusChanged(status);
+            } catch (Throwable error) {
+                Log.w(TAG, "Failed to forward thermal status to native layer", error);
+            }
+        }
+    }
+
+    private void removePowerManagerThermalListener(Object listener) {
+        if (listener == null || Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) {
+            return;
+        }
+        PowerManager powerManager = (PowerManager) getSystemService(POWER_SERVICE);
+        if (powerManager == null) {
+            return;
+        }
+        try {
+            Api29ThermalHelper.removeListener(powerManager, listener);
+            Log.i(TAG, "Unregistered Android thermal status listener");
+        } catch (Throwable error) {
+            Log.w(TAG, "Failed to unregister Android thermal status listener", error);
+        }
+    }
+
+    private void registerThermalStatusListener() {
+        synchronized (nativeLifecycleLock) {
+            if (!nativeLibraryLoaded || !nativeStarted || nativeStopping || thermalStatusListener != null) {
+                return;
+            }
+        }
+
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) {
+            notifyThermalListenerRegistered(false);
+            return;
+        }
+
+        PowerManager powerManager = (PowerManager) getSystemService(POWER_SERVICE);
+        if (powerManager == null) {
+            Log.w(TAG, "PowerManager unavailable; falling back to thermal status polling");
+            notifyThermalListenerRegistered(false);
+            return;
+        }
+
+        Object registeredListener;
+        try {
+            registeredListener = Api29ThermalHelper.addListener(
+                    powerManager,
+                    new Api29ThermalHelper.ThermalCallback() {
+                        @Override
+                        public void onStatusChanged(int status) {
+                            forwardThermalStatusToNative(status);
+                        }
+                    });
+        } catch (Throwable error) {
+            Log.w(
+                    TAG,
+                    "PowerManager.addThermalStatusListener unavailable; falling back to polling",
+                    error);
+            notifyThermalListenerRegistered(false);
+            return;
+        }
+
+        boolean keepListener = false;
+        synchronized (nativeLifecycleLock) {
+            if (nativeLibraryLoaded && nativeStarted && !nativeStopping && thermalStatusListener == null) {
+                thermalStatusListener = registeredListener;
+                keepListener = true;
+            }
+        }
+
+        if (!keepListener) {
+            removePowerManagerThermalListener(registeredListener);
+            return;
+        }
+
+        Log.i(TAG, "Registered Android thermal status listener (API 29+)");
+        notifyThermalListenerRegistered(true);
+        try {
+            int initialStatus = Api29ThermalHelper.getCurrentStatus(powerManager);
+            forwardThermalStatusToNative(initialStatus);
+        } catch (Throwable error) {
+            Log.w(TAG, "Failed to query initial Android thermal status", error);
+        }
+    }
+
+    private void unregisterThermalStatusListener() {
+        Object listenerToRemove;
+        synchronized (nativeLifecycleLock) {
+            listenerToRemove = thermalStatusListener;
+            thermalStatusListener = null;
+        }
+        if (listenerToRemove != null) {
+            removePowerManagerThermalListener(listenerToRemove);
+        }
+        notifyThermalListenerRegistered(false);
+    }
 
     public static String getOrCreateClientHostname(Context context) {
         SharedPreferences prefs = context.getSharedPreferences(PREFS_NAME, MODE_PRIVATE);
@@ -83,12 +231,25 @@ public final class HuaweiVrActivity extends Activity implements SurfaceHolder.Ca
     }
 
     private void stopNativeIfNeeded() {
+        Object listenerToRemove;
+        boolean shouldStopNative = false;
         synchronized (nativeLifecycleLock) {
-            if (!nativeLibraryLoaded || !nativeStarted || nativeStopping) {
-                return;
+            listenerToRemove = thermalStatusListener;
+            thermalStatusListener = null;
+            if (nativeLibraryLoaded && nativeStarted && !nativeStopping) {
+                nativeStopping = true;
+                nativeStarted = false;
+                shouldStopNative = true;
             }
-            nativeStopping = true;
-            nativeStarted = false;
+        }
+
+        if (listenerToRemove != null) {
+            removePowerManagerThermalListener(listenerToRemove);
+        }
+        notifyThermalListenerRegistered(false);
+
+        if (!shouldStopNative) {
+            return;
         }
 
         Log.i(TAG, "Requesting ALVR native runtime shutdown");
@@ -225,7 +386,22 @@ public final class HuaweiVrActivity extends Activity implements SurfaceHolder.Ca
                 nativeStarted = false;
             }
             Log.e(TAG, "Failed to start ALVR native runtime");
+            return;
         }
+
+        registerThermalStatusListener();
+    }
+
+    @Override
+    protected void onResume() {
+        super.onResume();
+        registerThermalStatusListener();
+    }
+
+    @Override
+    protected void onPause() {
+        unregisterThermalStatusListener();
+        super.onPause();
     }
 
     @Override

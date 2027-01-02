@@ -27,9 +27,9 @@ use alvr_common::{
 use alvr_common::{HAND_LEFT_ID, debug, glam::UVec2, info, parking_lot::RwLock};
 #[cfg(feature = "graphics")]
 use alvr_graphics::GraphicsContext;
+use alvr_session::PerformanceLevel;
 #[cfg(feature = "graphics")]
 use alvr_session::{BodyTrackingBDConfig, BodyTrackingSourcesConfig};
-use alvr_session::PerformanceLevel;
 use alvr_system_info::Platform;
 #[cfg(feature = "graphics")]
 use extra_extensions::{

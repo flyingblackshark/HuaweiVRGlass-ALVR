@@ -154,7 +154,9 @@ void RenderPipelineYUV::Render(ID3D11DeviceContext* otherContext) {
     for (const auto& texView : mInputTextureViews) {
         inputTextureViewPtrs.push_back(texView.Get());
     }
-    context->PSSetShaderResources(0, (UINT)inputTextureViewPtrs.size(), inputTextureViewPtrs.data());
+    context->PSSetShaderResources(
+        0, (UINT)inputTextureViewPtrs.size(), inputTextureViewPtrs.data()
+    );
     context->PSSetSamplers(0, 1, mSamplerLinear.GetAddressOf());
 
     context->VSSetShader(mVertexShader.Get(), nullptr, 0);
