@@ -61,7 +61,8 @@ public:
 	ID3D11DeviceContext *GetContext() { return m_pD3D11Context; }
 	IDXGISwapChain *GetSwapChain() { return m_pDXGISwapChain; }
 
-	bool GetAdapterLuid( int32_t nAdapterIndex, uint64_t *pAdapterLuid );
+	bool GetAdapterLuid( uint64_t *pAdapterLuid );
+	static uint64_t PackAdapterLuid( const LUID &luid );
 
 	static void CopyTextureData( BYTE *pDst, uint32_t nDstRowPitch,
 		const BYTE *pSrc, uint32_t nSrcRowPitch,
