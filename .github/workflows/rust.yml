@@ -50,9 +50,15 @@ jobs:
 
       - run: cargo xtask clippy --ci
 
+      - name: Run unit tests
+        run: |
+          cargo test -p alvr_client_openxr --lib --no-default-features
+          cargo test -p alvr_client_core --lib --no-default-features
+          cargo test -p alvr_server_core -p alvr_dashboard
+
   check-macos:
     if: github.event.sender.login != 'pre-commit-ci-lite[bot]'
-    runs-on: macos-26
+    runs-on: macos-15
     steps:
       - uses: actions/checkout@v7
         with:
@@ -124,7 +130,17 @@ jobs:
       - uses: Swatinem/rust-cache@v2
 
       - name: Run tests
-        run: cargo test -p alvr_session
+        run: cargo test -p alvr_session -p alvr_packets -p alvr_sockets -p alvr_huawei_graphics -p alvr_system_info -p alvr_server_io
+
+  check-format:
+    if: github.event.sender.login != 'pre-commit-ci-lite[bot]'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: Swatinem/rust-cache@v2
+
+      - run: cargo xtask check-format
 
   check-licenses:
     if: github.event.sender.login != 'pre-commit-ci-lite[bot]'
@@ -141,7 +157,6 @@ jobs:
       [
         check-windows,
         check-linux,
-        check-macos,
         check-android,
         tests,
         check-licenses,

@@ -857,7 +857,9 @@ void VideoEncoderVPL::ConfigureBitrateAndVbv(
     );
     const mfxU16 quantizedMaxKbps = isVbr
         ? static_cast<mfxU16>(std::clamp<uint64_t>(
-              std::max<uint64_t>(quantizedTargetKbps, (maxBitrateKbps + multiplier / 2) / multiplier),
+              std::max<uint64_t>(
+                  quantizedTargetKbps, (maxBitrateKbps + multiplier / 2) / multiplier
+              ),
               1,
               65535
           ))
