@@ -879,4 +879,41 @@ mod tests {
         configure_socket(&udp_sock, &cfg, SocketTransport::Udp).unwrap();
         assert!(udp_sock.write_timeout().unwrap().is_none());
     }
+
+    #[test]
+    fn udp_multishard_stream_delivers_intact_header_and_payload() {
+        let (tcp_a, tcp_b) = connected_tcp_pair();
+        let (udp_a, udp_b) = connected_udp_pair();
+        let mut config = test_config(true);
+        config.max_packet_size = 64;
+
+        let conn_a = unwrap_con(SocketConnection::new(tcp_a, Some(udp_a), &config));
+        let mut conn_b = unwrap_con(SocketConnection::new(tcp_b, Some(udp_b), &config));
+
+        let mut udp_tx = conn_a.request_stream::<u64>(2, SocketTransport::Udp);
+        let mut udp_rx = conn_b.subscribe_to_stream::<u64>(2, SocketTransport::Udp, 2);
+
+        let (_tcp_poller_b, maybe_udp_poller_b) = conn_b.into_pollers();
+        let mut udp_poller_b = maybe_udp_poller_b.expect("UDP poller should be present");
+
+        // Payload spans 4 UDP shards with max_packet_size = 64 (50-byte shard payload).
+        let payload: Vec<u8> = (0..180u8)
+            .map(|i| i.wrapping_mul(7).wrapping_add(11))
+            .collect();
+        udp_tx
+            .send_header_with_payload(&0x1234_5678_9ABC_DEF0u64, &payload)
+            .unwrap();
+
+        let max_shard_payload = config.max_packet_size - udp::SHARD_PREFIX_SIZE;
+        let expected_shards = (mem::size_of::<u64>() + payload.len()).div_ceil(max_shard_payload);
+        for _ in 0..expected_shards {
+            unwrap_con(udp_poller_b.poll());
+        }
+
+        let udp_pkt = unwrap_con(udp_rx.recv(Duration::from_secs(1)));
+        assert_eq!(
+            udp_pkt.get().unwrap(),
+            (0x1234_5678_9ABC_DEF0u64, payload.as_slice())
+        );
+    }
 }
