@@ -1,8 +1,8 @@
 use super::{
-    DEFAULT_OUTPUT_DEQUEUE_TIMEOUT, DecodedFrame, DecoderCleanupGuard, DecoderStartupNotifier,
-    ImageAcquireOutcome, QueuedFrame, SOFTWARE_FALLBACK_IMAGE_READER_MAX_IMAGES,
-    StartupFailureGuard, VideoDecoderConfig, dequeue_frame_from_queue, handle_image_available,
-    hisi, stop_decoder_source,
+    DEFAULT_OUTPUT_DEQUEUE_TIMEOUT, DEQUEUE_THREAD_NAME, DEQUEUE_THREAD_PRIORITY, DecodedFrame,
+    DecoderCleanupGuard, DecoderStartupNotifier, ImageAcquireOutcome, QueuedFrame,
+    SOFTWARE_FALLBACK_IMAGE_READER_MAX_IMAGES, StartupFailureGuard, VideoDecoderConfig,
+    dequeue_frame_from_queue, handle_image_available, hisi, stop_decoder_source,
 };
 use alvr_common::{
     RelaxedAtomic, ToAny,
@@ -469,63 +469,70 @@ pub fn video_decoder_split(
     let huawei_profile =
         hisi::HuaweiDecoderProfile::detect(config.codec, config.force_software_decoder);
 
-    let dequeue_thread = thread::spawn({
-        let config = config.clone();
-        let running = Arc::clone(&running);
-        let decoder_sink = Arc::clone(&decoder_sink);
-        let startup_notifier = Arc::clone(&startup_notifier);
-        let image_queue = Arc::clone(&image_queue);
-        let frame_available_notifier = Arc::clone(&frame_available_notifier);
-        move || {
-            let _startup_guard = StartupFailureGuard::new(Arc::clone(&startup_notifier));
+    let dequeue_thread = thread::Builder::new()
+        .name(DEQUEUE_THREAD_NAME.into())
+        .spawn({
+            let config = config.clone();
+            let running = Arc::clone(&running);
+            let decoder_sink = Arc::clone(&decoder_sink);
+            let startup_notifier = Arc::clone(&startup_notifier);
+            let image_queue = Arc::clone(&image_queue);
+            let frame_available_notifier = Arc::clone(&frame_available_notifier);
+            move || {
+                let _startup_guard = StartupFailureGuard::new(Arc::clone(&startup_notifier));
+                alvr_system_info::set_current_thread_priority(
+                    DEQUEUE_THREAD_NAME,
+                    DEQUEUE_THREAD_PRIORITY,
+                );
 
-            const MAX_BUFFERING_FRAMES: usize = 10;
-            let mut image_reader = match create_image_reader(
-                huawei_profile.image_reader_max_images(MAX_BUFFERING_FRAMES),
-            ) {
-                Ok(reader) => reader,
-                Err(e) => {
-                    startup_notifier
-                        .mark_failed(format!("Failed to create decoder ImageReader: {e:#}"));
-                    return None;
+                const MAX_BUFFERING_FRAMES: usize = 10;
+                let mut image_reader = match create_image_reader(
+                    huawei_profile.image_reader_max_images(MAX_BUFFERING_FRAMES),
+                ) {
+                    Ok(reader) => reader,
+                    Err(e) => {
+                        startup_notifier
+                            .mark_failed(format!("Failed to create decoder ImageReader: {e:#}"));
+                        return None;
+                    }
+                };
+
+                let frame_result_callback = Arc::new(frame_result_callback);
+
+                if let Err(e) = decoder_lifecycle(
+                    config,
+                    csd_0,
+                    Arc::downgrade(&frame_result_callback),
+                    Arc::clone(&running),
+                    decoder_sink,
+                    Arc::clone(&startup_notifier),
+                    Arc::clone(&image_queue),
+                    Arc::clone(&frame_available_notifier),
+                    &mut image_reader,
+                ) && !startup_notifier.mark_failed(format!("{e:#}"))
+                {
+                    frame_result_callback(Err(e));
                 }
-            };
 
-            let frame_result_callback = Arc::new(frame_result_callback);
-
-            if let Err(e) = decoder_lifecycle(
-                config,
-                csd_0,
-                Arc::downgrade(&frame_result_callback),
-                Arc::clone(&running),
-                decoder_sink,
-                Arc::clone(&startup_notifier),
-                Arc::clone(&image_queue),
-                Arc::clone(&frame_available_notifier),
-                &mut image_reader,
-            ) && !startup_notifier.mark_failed(format!("{e:#}"))
-            {
-                frame_result_callback(Err(e));
+                {
+                    let _image_queue_lock = image_queue.lock();
+                    running.set(false);
+                }
+                if let Err(e) = image_reader.set_image_listener(Box::new(|_| ())) {
+                    warn!("Failed to clear ImageReader image listener: {e}");
+                }
+                if let Err(e) = image_reader.set_buffer_removed_listener(Box::new(|_, _| ())) {
+                    warn!("Failed to clear ImageReader buffer removed listener: {e}");
+                }
+                {
+                    let mut image_queue_lock = image_queue.lock();
+                    image_queue_lock.clear();
+                }
+                frame_available_notifier.notify_all();
+                Some(FakeThreadSafe(image_reader))
             }
-
-            {
-                let _image_queue_lock = image_queue.lock();
-                running.set(false);
-            }
-            if let Err(e) = image_reader.set_image_listener(Box::new(|_| ())) {
-                warn!("Failed to clear ImageReader image listener: {e}");
-            }
-            if let Err(e) = image_reader.set_buffer_removed_listener(Box::new(|_, _| ())) {
-                warn!("Failed to clear ImageReader buffer removed listener: {e}");
-            }
-            {
-                let mut image_queue_lock = image_queue.lock();
-                image_queue_lock.clear();
-            }
-            frame_available_notifier.notify_all();
-            Some(FakeThreadSafe(image_reader))
-        }
-    });
+        })
+        .context("Failed to spawn video decoder dequeue thread")?;
 
     // Make sure the decoder is ready: we don't want to try to enqueue frame and lose them, to avoid
     // image corruption.

@@ -25,6 +25,11 @@ use std::{
 pub(crate) const SOFTWARE_FALLBACK_IMAGE_READER_MAX_IMAGES: usize = 10;
 #[cfg_attr(not(target_os = "android"), allow(dead_code))]
 pub(crate) const DEFAULT_OUTPUT_DEQUEUE_TIMEOUT: Duration = Duration::from_millis(1);
+#[cfg_attr(not(target_os = "android"), allow(dead_code))]
+pub(crate) const DEQUEUE_THREAD_NAME: &str = "alvr-decode-out";
+#[cfg_attr(not(target_os = "android"), allow(dead_code))]
+pub(crate) const DEQUEUE_THREAD_PRIORITY: alvr_system_info::AndroidThreadPriority =
+    alvr_system_info::AndroidThreadPriority::UrgentDisplay;
 
 #[derive(Clone, Copy, Debug)]
 pub struct DecodedFrame {
@@ -662,5 +667,17 @@ mod tests {
             );
             assert_eq!(*events.lock(), vec!["decoder_stopped", "decoder_dropped"]);
         }
+    }
+
+    #[test]
+    fn dequeue_thread_config_matches_android_limits_and_priority() {
+        // Linux TASK_COMM_LEN is 16 bytes including the trailing NUL terminator.
+        assert_eq!(DEQUEUE_THREAD_NAME, "alvr-decode-out");
+        assert!(DEQUEUE_THREAD_NAME.len() < 16);
+        assert_eq!(
+            DEQUEUE_THREAD_PRIORITY,
+            alvr_system_info::AndroidThreadPriority::UrgentDisplay
+        );
+        assert_eq!(DEQUEUE_THREAD_PRIORITY.as_nice(), -8);
     }
 }
