@@ -217,6 +217,7 @@ mod tests {
         ));
         assert_eq!(settings.video.max_buffering_frames, 1.0);
         assert_eq!(settings.connection.max_queued_server_video_frames, 1);
+        assert!(settings.connection.avoid_video_glitching);
         assert!(!settings.connection.preferred_stream_transports.any_udp());
         assert!(matches!(
             settings.connection.preferred_stream_transports.video,
@@ -228,17 +229,10 @@ mod tests {
         ));
     }
 
-    #[test]
-    fn default_session_config_uses_huawei_vr_glass_profile_out_of_the_box() {
-        let settings = SessionConfig::default().to_settings();
-        assert_huawei_vr_glass_profile(&settings);
-    }
-
-    #[test]
-    fn huawei_vr_glass_preset_applies_verified_profile_to_session_config() {
+    fn apply_preset_modifiers(modifiers: Vec<PresetModifier>) -> alvr_session::Settings {
         let mut session_json = serde_json::to_value(SessionConfig::default()).unwrap();
 
-        for modifier in huawei_vr_glass_modifiers() {
+        for modifier in modifiers {
             let path = parse_path(&modifier.target_path).unwrap();
             let PresetModifierOperation::Assign(value) = modifier.operation;
 
@@ -255,8 +249,35 @@ mod tests {
         }
 
         let updated: SessionConfig = serde_json::from_value(session_json).unwrap();
-        let updated_settings = updated.to_settings();
+        updated.to_settings()
+    }
+
+    #[test]
+    fn default_session_config_uses_huawei_vr_glass_profile_out_of_the_box() {
+        let settings = SessionConfig::default().to_settings();
+        assert_huawei_vr_glass_profile(&settings);
+    }
+
+    #[test]
+    fn huawei_vr_glass_preset_applies_verified_profile_to_session_config() {
+        let updated_settings = apply_preset_modifiers(huawei_vr_glass_modifiers());
         assert_huawei_vr_glass_profile(&updated_settings);
-        assert!(updated_settings.connection.avoid_video_glitching);
+    }
+
+    #[test]
+    fn default_device_preset_disables_avoid_video_glitching() {
+        let updated_settings = apply_preset_modifiers(default_device_modifiers());
+        assert!(!updated_settings.connection.avoid_video_glitching);
+        assert_eq!(
+            updated_settings.connection.max_queued_server_video_frames,
+            1024
+        );
+        assert!(matches!(
+            updated_settings
+                .connection
+                .preferred_stream_transports
+                .video,
+            SocketTransport::Udp
+        ));
     }
 }
