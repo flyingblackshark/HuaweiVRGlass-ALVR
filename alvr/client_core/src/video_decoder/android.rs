@@ -1,7 +1,8 @@
 use super::{
-    DEFAULT_OUTPUT_DEQUEUE_TIMEOUT, DecodedFrame, DecoderStartupNotifier, QueuedFrame,
-    SOFTWARE_FALLBACK_IMAGE_READER_MAX_IMAGES, StartupFailureGuard, VideoDecoderConfig,
-    dequeue_frame_from_queue, hisi,
+    DEFAULT_OUTPUT_DEQUEUE_TIMEOUT, DecodedFrame, DecoderCleanupGuard, DecoderStartupNotifier,
+    ImageAcquireOutcome, QueuedFrame, SOFTWARE_FALLBACK_IMAGE_READER_MAX_IMAGES,
+    StartupFailureGuard, VideoDecoderConfig, dequeue_frame_from_queue, handle_image_available,
+    hisi, stop_decoder_source,
 };
 use alvr_common::{
     RelaxedAtomic, ToAny,
@@ -97,7 +98,7 @@ type QueuedImage = QueuedFrame<FakeThreadSafe<Image>>;
 // Access the image queue synchronously.
 pub struct VideoDecoderSource {
     running: Arc<RelaxedAtomic>,
-    dequeue_thread: Option<JoinHandle<()>>,
+    dequeue_thread: Option<JoinHandle<Option<FakeThreadSafe<ImageReader>>>>,
     image_queue: Arc<Mutex<VecDeque<QueuedImage>>>,
     frame_available_notifier: Arc<Condvar>,
     config: VideoDecoderConfig,
@@ -143,14 +144,13 @@ impl VideoDecoderSource {
 
 impl Drop for VideoDecoderSource {
     fn drop(&mut self) {
-        {
-            let _lock = self.image_queue.lock();
-            self.running.set(false);
-        }
-        self.frame_available_notifier.notify_all();
-
-        // Destruction of decoder, buffered images and ImageReader
-        self.dequeue_thread.take().map(|t| t.join());
+        stop_decoder_source(
+            &self.image_queue,
+            &mut self.retained_frame,
+            &self.running,
+            &self.frame_available_notifier,
+            &mut self.dequeue_thread,
+        );
     }
 }
 
@@ -233,8 +233,7 @@ fn decoder_setup(
     Ok(decoder)
 }
 
-// Since we leak the ImageReader, and we pass frame_result_callback to it which contains a reference
-// to ClientCoreContext, to avoid circular references we need to use a Weak reference.
+// Use a Weak reference in the ImageReader callback to avoid keeping ClientCoreContext alive.
 #[allow(clippy::too_many_arguments)]
 fn decoder_lifecycle(
     config: VideoDecoderConfig,
@@ -318,8 +317,7 @@ fn decoder_lifecycle(
                 let fallback_reader = create_image_reader(SOFTWARE_FALLBACK_IMAGE_READER_MAX_IMAGES)
                     .context("Failed to create software fallback ImageReader")?;
                 let previous_reader = mem::replace(image_reader, fallback_reader);
-                error!("FIXME: Leaking replaced HiSilicon ImageReader!");
-                Box::leak(Box::new(previous_reader));
+                drop(previous_reader);
 
                 (decoder_setup(config.codec, true, &format, image_reader)?, true)
             }
@@ -338,6 +336,16 @@ fn decoder_lifecycle(
         }
     };
 
+    let decoder_guard = DecoderCleanupGuard::new(
+        Arc::clone(&decoder_sink),
+        FakeThreadSafe(decoder),
+        |decoder| {
+            if let Err(e) = decoder.stop() {
+                error!("Failed to stop MediaCodec: {e}");
+            }
+        },
+    );
+
     let render_immediately = huawei_profile.enabled && !used_software_fallback;
     let output_dequeue_timeout = if used_software_fallback {
         DEFAULT_OUTPUT_DEQUEUE_TIMEOUT
@@ -352,63 +360,54 @@ fn decoder_lifecycle(
     let immediate_timestamps = hisi::ImmediateTimestampTracker::default();
 
     image_reader.set_image_listener(Box::new({
+        let running = Arc::clone(&running);
         let image_queue = Arc::clone(&image_queue);
         let frame_available_notifier = Arc::clone(&frame_available_notifier);
         let immediate_timestamps = immediate_timestamps.clone();
         move |image_reader| {
-            let mut image_queue_lock = image_queue.lock();
+            handle_image_available(
+                &running,
+                &image_queue,
+                &frame_available_notifier,
+                available_buffering_frames,
+                || match image_reader.acquire_next_image() {
+                    Ok(AcquireResult::Image(image)) => {
+                        let surface_timestamp =
+                            Duration::from_nanos(image.timestamp().unwrap() as u64);
+                        let timestamp = if render_immediately {
+                            immediate_timestamps.resolve(surface_timestamp)
+                        } else {
+                            surface_timestamp
+                        };
 
-            while !image_queue_lock.is_empty()
-                && image_queue_lock.len() >= available_buffering_frames
-            {
-                warn!("Video frame queue overflow!");
-                image_queue_lock.pop_front();
-            }
+                        if let Some(callback) = frame_result_callback.upgrade() {
+                            callback(Ok(timestamp));
+                        }
 
-            let acquire_result = image_reader.acquire_next_image();
-            match acquire_result {
-                Ok(AcquireResult::Image(image)) => {
-                    let surface_timestamp = Duration::from_nanos(image.timestamp().unwrap() as u64);
-                    let timestamp = if render_immediately {
-                        immediate_timestamps.resolve(surface_timestamp)
-                    } else {
-                        surface_timestamp
-                    };
-
-                    if let Some(callback) = frame_result_callback.upgrade() {
-                        callback(Ok(timestamp));
+                        ImageAcquireOutcome::Image(timestamp, FakeThreadSafe(image))
                     }
-
-                    image_queue_lock.push_back(QueuedImage {
-                        timestamp,
-                        image: FakeThreadSafe(image),
-                        in_use: false,
-                    });
-                    frame_available_notifier.notify_one();
-                }
-                Ok(e) => {
-                    error!("ImageReader error: {e:?}");
-
-                    image_queue_lock.pop_front();
-                }
-                Err(e) => {
-                    error!("ImageReader error: {e}");
-
-                    image_queue_lock.clear();
-                }
-            }
+                    Ok(e) => {
+                        error!("ImageReader error: {e:?}");
+                        ImageAcquireOutcome::PopFront
+                    }
+                    Err(e) => {
+                        error!("ImageReader error: {e}");
+                        ImageAcquireOutcome::ClearQueue
+                    }
+                },
+            );
         }
     }))?;
 
-    // Documentation says that this call is necessary to properly dispose acquired buffers.
-    // todo: find out how to use it and avoid leaking the ImageReader
+    // Android NDK documentation notes that registering a buffer-removed listener is required
+    // when acquired hardware buffers are consumed externally.
     image_reader.set_buffer_removed_listener(Box::new(|_, _| ()))?;
 
-    let decoder = Arc::new(FakeThreadSafe(decoder));
+    let decoder = decoder_guard.decoder();
 
     {
         let mut decoder_lock = decoder_sink.lock();
-        *decoder_lock = Some(Arc::clone(&decoder));
+        *decoder_lock = Some(Arc::clone(decoder));
     }
     startup_notifier.mark_ready();
 
@@ -453,11 +452,6 @@ fn decoder_lifecycle(
         error_counter = 0;
     }
 
-    // Destroy all resources
-    decoder_sink.lock().take(); // Make sure the shared ref is deleted first
-    decoder.stop()?;
-    drop(decoder);
-
     Ok(())
 }
 
@@ -493,7 +487,7 @@ pub fn video_decoder_split(
                 Err(e) => {
                     startup_notifier
                         .mark_failed(format!("Failed to create decoder ImageReader: {e:#}"));
-                    return;
+                    return None;
                 }
             };
 
@@ -515,13 +509,21 @@ pub fn video_decoder_split(
             }
 
             {
-                let mut image_queue_lock = image_queue.lock();
+                let _image_queue_lock = image_queue.lock();
                 running.set(false);
+            }
+            if let Err(e) = image_reader.set_image_listener(Box::new(|_| ())) {
+                warn!("Failed to clear ImageReader image listener: {e}");
+            }
+            if let Err(e) = image_reader.set_buffer_removed_listener(Box::new(|_, _| ())) {
+                warn!("Failed to clear ImageReader buffer removed listener: {e}");
+            }
+            {
+                let mut image_queue_lock = image_queue.lock();
                 image_queue_lock.clear();
             }
             frame_available_notifier.notify_all();
-            error!("FIXME: Leaking ImageReader!");
-            Box::leak(Box::new(image_reader));
+            Some(FakeThreadSafe(image_reader))
         }
     });
 
