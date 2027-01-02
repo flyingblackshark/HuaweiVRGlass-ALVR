@@ -17,6 +17,14 @@ void OvrDirectModeComponent::CreateSwapTextureSet(
     const SwapTextureSetDesc_t* pSwapTextureSetDesc,
     SwapTextureSet_t* pOutSwapTextureSet
 ) {
+    if (pOutSwapTextureSet) {
+        *pOutSwapTextureSet = {};
+    }
+    if (!pSwapTextureSetDesc || !pOutSwapTextureSet) {
+        Error("CreateSwapTextureSet called with null argument");
+        return;
+    }
+
     Debug(
         "OvrDirectModeComponent::CreateSwapTextureSet pid=%d Format=%d %dx%d SampleCount=%d",
         unPid,
@@ -53,9 +61,8 @@ void OvrDirectModeComponent::CreateSwapTextureSet(
     // D3D11_RESOURCE_MISC_SHARED_NTHANDLE;
     SharedTextureDesc.MiscFlags = D3D11_RESOURCE_MISC_SHARED;
 
-    ProcessResource* processResource = new ProcessResource();
+    auto processResource = std::make_shared<ProcessResource>();
     processResource->pid = unPid;
-    m_swapchainIndices[processResource] = 0;
 
     for (int i = 0; i < 3; i++) {
         HRESULT hr = m_pD3DRender->GetDevice()->CreateTexture2D(
@@ -64,44 +71,42 @@ void OvrDirectModeComponent::CreateSwapTextureSet(
         // LogDriver("texture%d %p res:%d %s", i, texture[i], hr, GetDxErrorStr(hr).c_str());
         if (FAILED(hr)) {
             Error("CreateSwapTextureSet CreateTexture2D %p %ls", hr, GetErrorStr(hr).c_str());
-            m_swapchainIndices.erase(processResource);
-            delete processResource;
-            break;
+            return;
         }
 
-        IDXGIResource* pResource;
+        ComPtr<IDXGIResource> pResource;
         hr = processResource->textures[i]->QueryInterface(
-            __uuidof(IDXGIResource), (void**)&pResource
+            __uuidof(IDXGIResource), (void**)pResource.GetAddressOf()
         );
         if (FAILED(hr)) {
             Error("CreateSwapTextureSet QueryInterface %p %ls", hr, GetErrorStr(hr).c_str());
-            m_swapchainIndices.erase(processResource);
-            delete processResource;
-            break;
+            return;
         }
         // LogDriver("QueryInterface %p res:%d %s", pResource, hr, GetDxErrorStr(hr).c_str());
 
         hr = pResource->GetSharedHandle(&processResource->sharedHandles[i]);
         if (FAILED(hr)) {
             Error("CreateSwapTextureSet GetSharedHandle %p %ls", hr, GetErrorStr(hr).c_str());
-            m_swapchainIndices.erase(processResource);
-            delete processResource;
-            pResource->Release();
-            break;
+            return;
         }
         // LogDriver("GetSharedHandle %p res:%d %s", processResource->sharedHandles[i], hr,
         // GetDxErrorStr(hr).c_str());
 
-        m_handleMap.insert(
-            std::make_pair(processResource->sharedHandles[i], std::make_pair(processResource, i))
-        );
+        Debug("Created Texture %d %p", i, processResource->sharedHandles[i]);
+    }
 
+    {
+        std::lock_guard<std::mutex> lock(m_presentMutex);
+        for (int i = 0; i < 3; i++) {
+            m_handleMap.insert_or_assign(
+                processResource->sharedHandles[i], std::make_pair(processResource, i)
+            );
+        }
+    }
+
+    for (int i = 0; i < 3; i++) {
         pOutSwapTextureSet->rSharedTextureHandles[i]
             = (vr::SharedTextureHandle_t)processResource->sharedHandles[i];
-
-        pResource->Release();
-
-        Debug("Created Texture %d %p", i, processResource->sharedHandles[i]);
     }
     // m_processMap.insert(std::pair<uint32_t, ProcessResource *>(unPid, processResource));
 }
@@ -111,15 +116,18 @@ void OvrDirectModeComponent::CreateSwapTextureSet(
 void OvrDirectModeComponent::DestroySwapTextureSet(vr::SharedTextureHandle_t sharedTextureHandle) {
     Debug("OvrDirectModeComponent::DestroySwapTextureSet %p", sharedTextureHandle);
 
+    std::lock_guard<std::mutex> lock(m_presentMutex);
+
     auto it = m_handleMap.find((HANDLE)sharedTextureHandle);
     if (it != m_handleMap.end()) {
         // Release all reference (a bit forcible)
-        ProcessResource* p = it->second.first;
-        m_handleMap.erase(p->sharedHandles[0]);
-        m_handleMap.erase(p->sharedHandles[1]);
-        m_handleMap.erase(p->sharedHandles[2]);
-        m_swapchainIndices.erase(p);
-        delete p;
+        auto p = it->second.first;
+        for (int i = 0; i < 3; i++) {
+            auto handleIt = m_handleMap.find(p->sharedHandles[i]);
+            if (handleIt != m_handleMap.end() && handleIt->second.first == p) {
+                m_handleMap.erase(handleIt);
+            }
+        }
     } else {
         Debug("Requested to destroy not managing texture. handle:%p", sharedTextureHandle);
     }
@@ -129,13 +137,11 @@ void OvrDirectModeComponent::DestroySwapTextureSet(vr::SharedTextureHandle_t sha
 void OvrDirectModeComponent::DestroyAllSwapTextureSets(uint32_t unPid) {
     Debug("OvrDirectModeComponent::DestroyAllSwapTextureSets pid=%d", unPid);
 
+    std::lock_guard<std::mutex> lock(m_presentMutex);
+
     for (auto it = m_handleMap.begin(); it != m_handleMap.end();) {
         if (it->second.first->pid == unPid) {
-            if (it->second.second == 0) {
-                m_swapchainIndices.erase(it->second.first);
-                delete it->second.first;
-            }
-            m_handleMap.erase(it++);
+            it = m_handleMap.erase(it);
         } else {
             ++it;
         }
@@ -148,12 +154,18 @@ void OvrDirectModeComponent::GetNextSwapTextureSetIndex(
 ) {
     Debug("OvrDirectModeComponent::GetNextSwapTextureSetIndex");
 
+    if (!sharedTextureHandles) {
+        return;
+    }
+
+    std::lock_guard<std::mutex> lock(m_presentMutex);
+
     for (int eye = 0; eye < 2; eye++) {
         auto it = m_handleMap.find((HANDLE)sharedTextureHandles[eye]);
         if (it == m_handleMap.end()) {
             continue;
         }
-        auto& idx = m_swapchainIndices[it->second.first];
+        auto& idx = it->second.first->swapchainIndex;
         idx = (idx + 1) % 3;
         if (pIndices) {
             (*pIndices)[eye] = idx;
