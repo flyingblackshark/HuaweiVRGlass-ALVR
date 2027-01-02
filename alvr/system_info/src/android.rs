@@ -24,8 +24,6 @@ const FLAG_KEEP_SCREEN_ON: i32 = 0x0000_0080;
 
 static WIFI_LOCK: LazyLock<Mutex<WifiLockSlot<Global<JObject<'static>>>>> =
     LazyLock::new(|| Mutex::new(WifiLockSlot::default()));
-static MULTICAST_LOCK: LazyLock<Mutex<WifiLockSlot<Global<JObject<'static>>>>> =
-    LazyLock::new(|| Mutex::new(WifiLockSlot::default()));
 
 fn clear_jni_exception(env: &Env<'_>) {
     if env.exception_check() {
@@ -263,102 +261,19 @@ impl WifiLockOps for JniWifiLockOps<'_, '_> {
     }
 }
 
-struct JniMulticastLockOps<'env, 'local> {
-    env: &'env mut Env<'local>,
-}
-
-impl WifiLockOps for JniMulticastLockOps<'_, '_> {
-    type Lock = Global<JObject<'static>>;
-    type Error = String;
-
-    fn create_lock(&mut self) -> Result<Self::Lock, Self::Error> {
-        let wifi_manager = try_get_system_service(self.env, "wifi")?;
-        let multicast_lock_jstring = self
-            .env
-            .new_string("alvr_multicast_lock")
-            .map_err(|err| jni_err(self.env, "new_string(alvr_multicast_lock)", err))?;
-        let multicast_lock = self
-            .env
-            .call_method(
-                &wifi_manager,
-                jni_str!("createMulticastLock"),
-                jni_sig!("(Ljava/lang/String;)Landroid/net/wifi/WifiManager$MulticastLock;"),
-                &[(&multicast_lock_jstring).into()],
-            )
-            .and_then(|value| value.l())
-            .map_err(|err| jni_err(self.env, "WifiManager.createMulticastLock", err))?;
-
-        if multicast_lock.is_null() {
-            return Err("WifiManager.createMulticastLock returned null".to_owned());
-        }
-
-        self.env
-            .call_method(
-                &multicast_lock,
-                jni_str!("setReferenceCounted"),
-                jni_sig!("(Z)V"),
-                &[false.into()],
-            )
-            .map_err(|err| jni_err(self.env, "MulticastLock.setReferenceCounted", err))?;
-
-        self.env
-            .new_global_ref(&multicast_lock)
-            .map_err(|err| jni_err(self.env, "new_global_ref(MulticastLock)", err))
-    }
-
-    fn is_held(&mut self, lock: &Self::Lock) -> Result<bool, Self::Error> {
-        self.env
-            .call_method(lock.as_ref(), jni_str!("isHeld"), jni_sig!("()Z"), &[])
-            .and_then(|value| value.z())
-            .map_err(|err| jni_err(self.env, "MulticastLock.isHeld", err))
-    }
-
-    fn acquire(&mut self, lock: &Self::Lock) -> Result<(), Self::Error> {
-        self.env
-            .call_method(lock.as_ref(), jni_str!("acquire"), jni_sig!("()V"), &[])
-            .map(|_| ())
-            .map_err(|err| jni_err(self.env, "MulticastLock.acquire", err))
-    }
-
-    fn release(&mut self, lock: &Self::Lock) -> Result<(), Self::Error> {
-        self.env
-            .call_method(lock.as_ref(), jni_str!("release"), jni_sig!("()V"), &[])
-            .map(|_| ())
-            .map_err(|err| jni_err(self.env, "MulticastLock.release", err))
-    }
-}
-
 // This is needed to avoid wifi scans that disrupt streaming.
 // Code inspired from https://github.com/Meumeu/WiVRn/blob/master/client/application.cpp
 pub fn set_wifi_lock(enabled: bool) {
     if let Err(err) = vm().attach_current_thread(|env| -> JniResult<()> {
-        {
-            let mut slot = WIFI_LOCK.lock();
-            let mut ops = JniWifiLockOps { env };
-            match slot.set(enabled, &mut ops) {
-                Ok(WifiLockOutcome::Acquired | WifiLockOutcome::Released | WifiLockOutcome::NoOp) => {
-                }
-                Ok(WifiLockOutcome::Mismatch { expected, actual }) => {
-                    warn!("Failed to set wifi lock: expected {expected}, got {actual}");
-                }
-                Err(err) => {
-                    warn!("Failed to set wifi lock ({enabled}): {err}");
-                }
+        let mut slot = WIFI_LOCK.lock();
+        let mut ops = JniWifiLockOps { env };
+        match slot.set(enabled, &mut ops) {
+            Ok(WifiLockOutcome::Acquired | WifiLockOutcome::Released | WifiLockOutcome::NoOp) => {}
+            Ok(WifiLockOutcome::Mismatch { expected, actual }) => {
+                warn!("Failed to set wifi lock: expected {expected}, got {actual}");
             }
-        }
-
-        {
-            let mut slot = MULTICAST_LOCK.lock();
-            let mut ops = JniMulticastLockOps { env };
-            match slot.set(enabled, &mut ops) {
-                Ok(WifiLockOutcome::Acquired | WifiLockOutcome::Released | WifiLockOutcome::NoOp) => {
-                }
-                Ok(WifiLockOutcome::Mismatch { expected, actual }) => {
-                    warn!("Failed to set multicast lock: expected {expected}, got {actual}");
-                }
-                Err(err) => {
-                    warn!("Failed to set multicast lock ({enabled}): {err}");
-                }
+            Err(err) => {
+                warn!("Failed to set wifi lock ({enabled}): {err}");
             }
         }
 
