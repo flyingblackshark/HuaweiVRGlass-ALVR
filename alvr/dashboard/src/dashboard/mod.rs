@@ -6,6 +6,7 @@ use self::components::{
 use crate::{
     DataSources,
     dashboard::components::{CloseAction, NewVersionPopup, StatisticsTab},
+    huawei_overlay::TrustConfirmationOverlay,
 };
 use alvr_common::{
     LogEntry,
@@ -14,20 +15,12 @@ use alvr_common::{
 use alvr_events::EventType;
 use alvr_gui_common::theme;
 use alvr_packets::{ClientConnectionsAction, PathValuePair};
-use alvr_session::{ClientConnectionConfig, SessionConfig};
-use eframe::{
-    egui::{
-        self, Align, CentralPanel, Direction, Frame, Layout, Margin, Panel, RichText, Ui, Window,
-    },
-    emath::Align2,
-    epaint::Color32,
+use alvr_session::SessionConfig;
+use eframe::egui::{
+    self, Align, CentralPanel, Direction, Frame, Layout, Margin, Panel, RichText, Ui,
 };
 use serde::{Deserialize, Serialize};
-use std::{
-    collections::{BTreeMap, HashSet},
-    path::PathBuf,
-    sync::Arc,
-};
+use std::{collections::BTreeMap, path::PathBuf, sync::Arc};
 
 #[derive(Serialize, Deserialize, Debug)]
 pub enum ServerRequest {
@@ -82,7 +75,7 @@ pub struct Dashboard {
     new_version_popup: Option<components::NewVersionPopup>,
     setup_wizard_open: bool,
     session: Option<SessionConfig>,
-    notified_pending_trust: HashSet<String>,
+    trust_overlay: TrustConfirmationOverlay,
 }
 
 impl Dashboard {
@@ -130,7 +123,7 @@ impl Dashboard {
             setup_wizard_open: false,
             session: None,
             new_version_popup: None,
-            notified_pending_trust: HashSet::new(),
+            trust_overlay: TrustConfirmationOverlay::new(),
         }
     }
 
@@ -376,19 +369,8 @@ impl eframe::App for Dashboard {
             self.new_version_popup = None;
         }
 
-        if let Some(pending_trust) = self.first_pending_trust_client() {
-            let (hostname, data) = pending_trust;
-            if self.notified_pending_trust.insert(hostname.clone()) {
-                ui.ctx()
-                    .send_viewport_cmd(egui::ViewportCommand::RequestUserAttention(
-                        egui::UserAttentionType::Informational,
-                    ));
-            }
-            if let Some(req) = trust_confirmation_popup(ui, &hostname, &data) {
-                requests.push(req);
-            }
-        } else {
-            self.notified_pending_trust.clear();
+        if let Some(req) = self.trust_overlay.ui(ui, self.session.as_ref()) {
+            requests.push(req);
         }
 
         for request in requests {
@@ -406,90 +388,4 @@ impl eframe::App for Dashboard {
             shutdown_alvr();
         }
     }
-}
-
-impl Dashboard {
-    fn first_pending_trust_client(&self) -> Option<(String, ClientConnectionConfig)> {
-        let session = self.session.as_ref()?;
-        let mut pending: Vec<_> = session
-            .client_connections
-            .iter()
-            .filter(|(_, data)| !data.trusted)
-            .map(|(hostname, data)| (hostname.clone(), data.clone()))
-            .collect();
-        pending.sort_by(|(a, _), (b, _)| a.cmp(b));
-        pending.into_iter().next()
-    }
-}
-
-fn trust_confirmation_popup(
-    ui: &Ui,
-    hostname: &str,
-    data: &ClientConnectionConfig,
-) -> Option<ServerRequest> {
-    let mut request = None;
-
-    Window::new("是否信任新设备？")
-        .anchor(Align2::CENTER_CENTER, (0.0, 0.0))
-        .resizable(false)
-        .collapsible(false)
-        .default_width(420.0)
-        .max_width(440.0)
-        .show(ui.ctx(), |ui| {
-            ui.add_space(6.0);
-            ui.label(
-                RichText::new("有新设备通过了 6 位 PIN 码验证，请求与本电脑建立信任：")
-                    .size(14.5),
-            );
-            ui.add_space(10.0);
-
-            Frame::group(ui.style())
-                .fill(theme::DARKER_BG)
-                .inner_margin(egui::vec2(12.0, 10.0))
-                .show(ui, |ui| {
-                    ui.label(
-                        RichText::new(format!("设备名称：{}", data.display_name))
-                            .strong()
-                            .size(15.0),
-                    );
-                    ui.label(format!("设备标识：{hostname}"));
-                    ui.label(format!(
-                        "设备 IP：{}",
-                        data.current_ip
-                            .map_or_else(|| "未知 IP".to_owned(), |ip| ip.to_string())
-                    ));
-                });
-
-            ui.add_space(8.0);
-            ui.label(
-                RichText::new("点击“信任”后，该设备以后直连将不再需要输入 PIN 码。")
-                    .size(12.5)
-                    .color(Color32::LIGHT_GRAY),
-            );
-            ui.add_space(12.0);
-
-            ui.columns(2, |columns| {
-                columns[0].with_layout(Layout::top_down_justified(Align::Center), |ui| {
-                    if ui.button("拒绝").clicked() {
-                        request = Some(ServerRequest::UpdateClientList {
-                            hostname: hostname.to_owned(),
-                            action: ClientConnectionsAction::RemoveEntry,
-                        });
-                    }
-                });
-                columns[1].with_layout(Layout::top_down_justified(Align::Center), |ui| {
-                    if ui
-                        .button(RichText::new("信任此设备").strong().color(theme::OK_GREEN))
-                        .clicked()
-                    {
-                        request = Some(ServerRequest::UpdateClientList {
-                            hostname: hostname.to_owned(),
-                            action: ClientConnectionsAction::Trust,
-                        });
-                    }
-                });
-            });
-        });
-
-    request
 }

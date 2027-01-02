@@ -101,11 +101,7 @@ fn finish_rr(buf: &mut [u8], rdlength_pos: usize) {
 /// Builds an RFC 6762 unsolicited DNS response packet announcing this ALVR client service
 /// (`_alvr._tcp.local.`) so an ALVR v21 PC server's `mdns-sd` daemon can resolve the client
 /// over unicast UDP even when multicast mDNS is blocked or across subnets.
-pub fn build_unicast_mdns_response(
-    hostname: &str,
-    local_ip: IpAddr,
-    protocol_id: &str,
-) -> Vec<u8> {
+pub fn build_unicast_mdns_response(hostname: &str, local_ip: IpAddr, protocol_id: &str) -> Vec<u8> {
     let host_fqdn = if hostname.ends_with('.') {
         hostname.to_owned()
     } else {
@@ -264,7 +260,10 @@ mod tests {
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
         let mut resolved = None;
         while std::time::Instant::now() < deadline {
-            let _ = sender.send_to(&packet, SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), port));
+            let _ = sender.send_to(
+                &packet,
+                SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), port),
+            );
             match receiver.recv_timeout(std::time::Duration::from_millis(100)) {
                 Ok(mdns_sd::ServiceEvent::ServiceResolved(info)) => {
                     resolved = Some(info);

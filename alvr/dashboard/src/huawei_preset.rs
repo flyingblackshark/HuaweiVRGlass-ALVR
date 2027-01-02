@@ -2,11 +2,9 @@ use crate::dashboard::components::presets::schema::{
     HigherOrderChoiceOption, HigherOrderChoiceSchema, PresetModifier, PresetModifierOperation,
     PresetSchemaNode,
 };
+use alvr_session::huawei_profile;
 use settings_schema::ChoiceControlType;
-use std::{
-    collections::{HashMap, HashSet},
-    str::FromStr,
-};
+use std::collections::{HashMap, HashSet};
 
 fn string_modifier(target_path: &str, value: &str) -> PresetModifier {
     PresetModifier {
@@ -15,12 +13,10 @@ fn string_modifier(target_path: &str, value: &str) -> PresetModifier {
     }
 }
 
-fn num_modifier(target_path: &str, value: &str) -> PresetModifier {
+fn value_modifier(target_path: &str, value: serde_json::Value) -> PresetModifier {
     PresetModifier {
         target_path: target_path.into(),
-        operation: PresetModifierOperation::Assign(serde_json::Value::Number(
-            serde_json::Number::from_str(value).unwrap(),
-        )),
+        operation: PresetModifierOperation::Assign(value),
     }
 }
 
@@ -37,51 +33,63 @@ pub fn huawei_vr_glass_modifiers() -> Vec<PresetModifier> {
             "session_settings.video.transcoding_view_resolution.variant",
             "Scale",
         ),
-        num_modifier(
+        value_modifier(
             "session_settings.video.transcoding_view_resolution.Scale",
-            "1.0",
+            serde_json::json!(huawei_profile::HUAWEI_VIEW_RESOLUTION_SCALE),
         ),
         string_modifier(
             "session_settings.video.emulated_headset_view_resolution.variant",
             "Scale",
         ),
-        num_modifier(
+        value_modifier(
             "session_settings.video.emulated_headset_view_resolution.Scale",
-            "1.0",
+            serde_json::json!(huawei_profile::HUAWEI_VIEW_RESOLUTION_SCALE),
         ),
-        num_modifier("session_settings.video.preferred_fps", "70.0"),
+        value_modifier(
+            "session_settings.video.preferred_fps",
+            serde_json::json!(huawei_profile::HUAWEI_PREFERRED_FPS),
+        ),
         string_modifier("session_settings.video.preferred_codec.variant", "H264"),
         string_modifier(
             "session_settings.video.bitrate.mode.variant",
             "ConstantMbps",
         ),
-        num_modifier("session_settings.video.bitrate.mode.ConstantMbps", "14"),
-        bool_modifier("session_settings.video.foveated_encoding.enabled", true),
-        num_modifier(
+        value_modifier(
+            "session_settings.video.bitrate.mode.ConstantMbps",
+            serde_json::json!(huawei_profile::HUAWEI_BITRATE_CONSTANT_MBPS),
+        ),
+        bool_modifier(
+            "session_settings.video.foveated_encoding.enabled",
+            huawei_profile::HUAWEI_FOVEATED_ENCODING_ENABLED,
+        ),
+        value_modifier(
             "session_settings.video.foveated_encoding.content.center_size.content[0]",
-            "0.5",
+            serde_json::json!(huawei_profile::HUAWEI_FOVEATED_CENTER_SIZE[0]),
         ),
-        num_modifier(
+        value_modifier(
             "session_settings.video.foveated_encoding.content.center_size.content[1]",
-            "0.5",
+            serde_json::json!(huawei_profile::HUAWEI_FOVEATED_CENTER_SIZE[1]),
         ),
-        num_modifier(
+        value_modifier(
             "session_settings.video.foveated_encoding.content.center_shift.content[0]",
-            "0.0",
+            serde_json::json!(huawei_profile::HUAWEI_FOVEATED_CENTER_SHIFT[0]),
         ),
-        num_modifier(
+        value_modifier(
             "session_settings.video.foveated_encoding.content.center_shift.content[1]",
-            "0.0",
+            serde_json::json!(huawei_profile::HUAWEI_FOVEATED_CENTER_SHIFT[1]),
         ),
-        num_modifier(
+        value_modifier(
             "session_settings.video.foveated_encoding.content.edge_ratio.content[0]",
-            "4.0",
+            serde_json::json!(huawei_profile::HUAWEI_FOVEATED_EDGE_RATIO[0]),
         ),
-        num_modifier(
+        value_modifier(
             "session_settings.video.foveated_encoding.content.edge_ratio.content[1]",
-            "4.0",
+            serde_json::json!(huawei_profile::HUAWEI_FOVEATED_EDGE_RATIO[1]),
         ),
-        num_modifier("session_settings.video.max_buffering_frames", "1.0"),
+        value_modifier(
+            "session_settings.video.max_buffering_frames",
+            serde_json::json!(huawei_profile::HUAWEI_MAX_BUFFERING_FRAMES),
+        ),
         string_modifier(
             "session_settings.connection.preferred_stream_transports.video.variant",
             "Tcp",
@@ -106,9 +114,9 @@ pub fn huawei_vr_glass_modifiers() -> Vec<PresetModifier> {
             "session_settings.connection.preferred_stream_transports.statistics.variant",
             "Tcp",
         ),
-        num_modifier(
+        value_modifier(
             "session_settings.connection.max_queued_server_video_frames",
-            "1",
+            serde_json::json!(huawei_profile::HUAWEI_MAX_QUEUED_SERVER_VIDEO_FRAMES),
         ),
     ]
 }
@@ -119,9 +127,9 @@ fn default_device_modifiers() -> Vec<PresetModifier> {
             "session_settings.video.transcoding_view_resolution.variant",
             "Absolute",
         ),
-        num_modifier(
+        value_modifier(
             "session_settings.video.transcoding_view_resolution.Absolute.width",
-            "2144",
+            serde_json::json!(2144),
         ),
         bool_modifier(
             "session_settings.video.transcoding_view_resolution.Absolute.height.set",
@@ -131,30 +139,39 @@ fn default_device_modifiers() -> Vec<PresetModifier> {
             "session_settings.video.emulated_headset_view_resolution.variant",
             "Absolute",
         ),
-        num_modifier(
+        value_modifier(
             "session_settings.video.emulated_headset_view_resolution.Absolute.width",
-            "2144",
+            serde_json::json!(2144),
         ),
         bool_modifier(
             "session_settings.video.emulated_headset_view_resolution.Absolute.height.set",
             false,
         ),
-        num_modifier("session_settings.video.preferred_fps", "72.0"),
+        value_modifier(
+            "session_settings.video.preferred_fps",
+            serde_json::json!(72.0),
+        ),
         string_modifier("session_settings.video.preferred_codec.variant", "H264"),
         string_modifier(
             "session_settings.video.bitrate.mode.variant",
             "ConstantMbps",
         ),
-        num_modifier("session_settings.video.bitrate.mode.ConstantMbps", "30"),
+        value_modifier(
+            "session_settings.video.bitrate.mode.ConstantMbps",
+            serde_json::json!(30),
+        ),
         bool_modifier("session_settings.video.foveated_encoding.enabled", true),
-        num_modifier("session_settings.video.max_buffering_frames", "2.0"),
+        value_modifier(
+            "session_settings.video.max_buffering_frames",
+            serde_json::json!(2.0),
+        ),
         string_modifier(
             "session_settings.connection.preferred_stream_transports.video.variant",
             "Udp",
         ),
-        num_modifier(
+        value_modifier(
             "session_settings.connection.max_queued_server_video_frames",
-            "1024",
+            serde_json::json!(1024),
         ),
     ]
 }

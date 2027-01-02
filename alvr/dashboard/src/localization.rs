@@ -13,13 +13,13 @@ static SETTINGS_NAMES: LazyLock<HashMap<String, String>> = LazyLock::new(|| {
 static SETTINGS_HELP: LazyLock<HashMap<String, String>> =
     LazyLock::new(|| serde_json::from_str(include_str!("../resources/zh_cn_help.json")).unwrap());
 
+static DASHBOARD_CJK_FONT: &[u8] = include_bytes!("../resources/NotoSansCJKsc-Dashboard.otf");
+
 pub fn install_chinese_font(context: &Context) {
     let mut fonts = FontDefinitions::default();
     fonts.font_data.insert(
         "noto_sans_cjk_sc".into(),
-        Arc::new(FontData::from_static(include_bytes!(
-            "../resources/NotoSansCJKsc-Regular.otf"
-        ))),
+        Arc::new(FontData::from_static(DASHBOARD_CJK_FONT)),
     );
 
     for family in [FontFamily::Proportional, FontFamily::Monospace] {
@@ -174,10 +174,65 @@ pub fn ui_text(text: &str) -> String {
         "You can change the default audio device from the system taskbar tray (bottom right)" => {
             "可在系统任务栏右下角切换默认音频设备"
         }
+        "ALVR requires running SteamVR! Devices will not be discovered or connected." => {
+            "ALVR 需要先启动 SteamVR！未启动时手机无法连接串流。"
+        }
+        "Launch SteamVR" => "启动 SteamVR",
+        "Wired Connection" => "有线连接（USB ADB）",
+        "New Wireless Devices" => "待信任的新设备",
+        "Unknown IP" => "未知 IP",
+        "Reject" => "拒绝",
+        "Trust" => "信任",
+        "Trusted Wireless Devices" => "已信任的无线设备",
+        "Add device manually" => "手动添加设备",
+        "Remove" => "移除",
+        "Edit" => "编辑",
+        "Disconnected" => "未连接",
+        "Connecting" => "连接中",
+        "Connected" => "已连接",
+        "Streaming" => "串流中",
+        "Disconnecting" => "断开中",
+        "Direct phone pairing (IP + PIN)" => "手机直连配对（IP + PIN 码）",
+        "PC LAN IP:" => "电脑局域网 IP：",
+        "No LAN IP detected" => "未检测到局域网 IP",
+        "Refresh IP" => "刷新 IP",
+        "Copy IP" => "复制 IP",
+        "Other adapter IPs:" => "其他网卡 IP：",
+        "Pairing PIN:" => "配对 PIN 码：",
+        "6 digits" => "6 位数字",
+        "Save PIN" => "保存 PIN",
+        "PIN updated" => "已更新 PIN 码",
+        "Cancel" => "取消",
+        "Custom PIN" => "自定义 PIN",
+        "Refresh PIN" => "刷新 PIN",
+        "New PIN generated" => "已生成新 PIN 码",
+        "Copy PIN" => "复制 PIN",
+        "PIN copied" => "已复制 PIN 码",
+        "Trust new device?" => "是否信任新设备？",
+        "A new device passed the 6-digit PIN check and is requesting trust with this PC:" => {
+            "有新设备通过了 6 位 PIN 码验证，请求与本电脑建立信任："
+        }
+        "Device name:" => "设备名称：",
+        "Device ID:" => "设备标识：",
+        "Device IP:" => "设备 IP：",
+        "After clicking Trust, this device will connect directly without requiring a PIN." => {
+            "点击“信任”后，该设备以后直连将不再需要输入 PIN 码。"
+        }
+        "Trust this device" => "信任此设备",
         _ => text,
     };
 
     translated.to_owned()
+}
+
+pub fn pairing_guide_text(port: u16) -> String {
+    format!(
+        "首次配对：手机先填写下方电脑 IP（端口 {port}）→ 弹窗输入 6 位 PIN 码 → 电脑弹出确认点击“信任”；信任后以后直连不再依赖 PIN 码。"
+    )
+}
+
+pub fn copied_ip_feedback(ip: &str) -> String {
+    format!("已复制 IP：{ip}")
 }
 
 fn localize_strings(id: &str, strings: &mut HashMap<String, String>) {
@@ -274,7 +329,26 @@ mod tests {
     fn chinese_resources_are_complete_and_parseable() {
         assert_eq!(SETTINGS_NAMES.len(), 240);
         assert_eq!(SETTINGS_HELP.len(), 98);
-        assert!(include_bytes!("../resources/NotoSansCJKsc-Regular.otf").len() > 1_000_000);
+        assert!(!DASHBOARD_CJK_FONT.is_empty());
+        assert!(DASHBOARD_CJK_FONT.len() < 1_000_000);
+    }
+
+    #[test]
+    fn devices_and_trust_ui_strings_translate_to_chinese() {
+        assert_eq!(
+            ui_text("ALVR requires running SteamVR! Devices will not be discovered or connected."),
+            "ALVR 需要先启动 SteamVR！未启动时手机无法连接串流。"
+        );
+        assert_eq!(ui_text("Launch SteamVR"), "启动 SteamVR");
+        assert_eq!(ui_text("Wired Connection"), "有线连接（USB ADB）");
+        assert_eq!(ui_text("New Wireless Devices"), "待信任的新设备");
+        assert_eq!(ui_text("Trusted Wireless Devices"), "已信任的无线设备");
+        assert_eq!(ui_text("Trust new device?"), "是否信任新设备？");
+        assert_eq!(ui_text("Trust this device"), "信任此设备");
+        assert_eq!(ui_text("Reject"), "拒绝");
+        assert_eq!(ui_text("Streaming"), "串流中");
+        assert_eq!(copied_ip_feedback("192.168.1.2"), "已复制 IP：192.168.1.2");
+        assert!(pairing_guide_text(9943).contains("9943"));
     }
 
     #[test]

@@ -2,6 +2,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod dashboard;
+mod huawei_overlay;
 mod huawei_preset;
 mod localization;
 

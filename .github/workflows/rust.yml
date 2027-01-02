@@ -11,6 +11,52 @@ env:
   CARGO_TERM_COLOR: always
 
 jobs:
+  check-format:
+    if: github.event.sender.login != 'pre-commit-ci-lite[bot]'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Check Rust formatting
+        run: cargo fmt --all -- --check
+
+  upstream-diff-footprint:
+    if: github.event.sender.login != 'pre-commit-ci-lite[bot]'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+
+      - name: Report upstream diff footprint vs d20d507b
+        run: |
+          BASE_COMMIT="d20d507b"
+          if ! git cat-file -e "${BASE_COMMIT}^{commit}" 2>/dev/null; then
+            echo "Upstream base commit ${BASE_COMMIT} is not present in this clone."
+            exit 0
+          fi
+
+          TOTAL_FILES=$(git diff --name-only "${BASE_COMMIT}..HEAD" | wc -l | tr -d ' ')
+          MODIFIED_UPSTREAM=$(git diff --name-status --diff-filter=M "${BASE_COMMIT}..HEAD" | wc -l | tr -d ' ')
+          ADDED_FILES=$(git diff --name-status --diff-filter=A "${BASE_COMMIT}..HEAD" | wc -l | tr -d ' ')
+          DELETED_FILES=$(git diff --name-status --diff-filter=D "${BASE_COMMIT}..HEAD" | wc -l | tr -d ' ')
+          SHORTSTAT=$(git diff --shortstat "${BASE_COMMIT}..HEAD")
+
+          {
+            echo "## Upstream Diff Footprint vs \`${BASE_COMMIT}\`"
+            echo ""
+            echo "- Total changed files: ${TOTAL_FILES} (${MODIFIED_UPSTREAM} modified upstream, ${ADDED_FILES} added, ${DELETED_FILES} deleted)"
+            echo "- Diff summary: ${SHORTSTAT}"
+            echo ""
+            echo "### Top 15 modified upstream files"
+            echo '```text'
+            git diff --numstat --diff-filter=M "${BASE_COMMIT}..HEAD" \
+              | awk '{ if ($1 ~ /^[0-9]+$/ && $2 ~ /^[0-9]+$/) printf "%6d (+%s / -%s) %s\n", $1 + $2, $1, $2, $3; else printf "%6d (binary) %s\n", 0, $3 }' \
+              | sort -rn \
+              | head -n 15
+            echo '```'
+          } | tee -a "${GITHUB_STEP_SUMMARY:-/dev/null}"
+
   check-windows:
     if: github.event.sender.login != 'pre-commit-ci-lite[bot]'
     runs-on: windows-latest

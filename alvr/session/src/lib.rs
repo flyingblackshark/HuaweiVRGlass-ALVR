@@ -1,5 +1,7 @@
+pub mod huawei_profile;
 mod settings;
 
+pub use huawei_profile::{apply_huawei_vr_glass_defaults, huawei_session_settings_default};
 pub use settings::*;
 pub use settings_schema;
 
@@ -93,7 +95,7 @@ impl Default for SessionConfig {
         Self {
             server_version: ALVR_VERSION.clone(),
             client_connections: HashMap::new(),
-            session_settings: settings::session_settings_default(),
+            session_settings: huawei_profile::huawei_session_settings_default(),
             restart_settings_hash: 0,
             steamvr_hmd_init_config: SteamvrHmdInitConfig {
                 // avoid realistic resolutions, as on first start, on Linux, it
@@ -163,7 +165,7 @@ impl SessionConfig {
             .iter()
             .map(|(name, json_field_value)| {
                 let new_json_field_value = if name == SESSION_SETTINGS_STR {
-                    json::to_value(settings::session_settings_default()).unwrap()
+                    json::to_value(huawei_profile::huawei_session_settings_default()).unwrap()
                 } else {
                     json_value.get(name).unwrap_or(json_field_value).clone()
                 };
@@ -702,5 +704,145 @@ mod tests {
         value.as_object_mut().unwrap().remove("pairing_pin");
         let parsed: SessionConfig = json::from_value(value).unwrap();
         assert!(is_valid_pairing_pin(&parsed.pairing_pin));
+    }
+
+    #[test]
+    fn test_session_settings_default_preserves_upstream_defaults() {
+        let defaults = session_settings_default();
+
+        assert!(matches!(
+            defaults.video.transcoding_view_resolution.variant,
+            FrameSizeDefaultVariant::Absolute
+        ));
+        assert_eq!(
+            defaults.video.transcoding_view_resolution.Absolute.width,
+            2144
+        );
+        assert_eq!(
+            defaults
+                .video
+                .transcoding_view_resolution
+                .Absolute
+                .height
+                .content,
+            1072
+        );
+        assert!(matches!(
+            defaults.video.emulated_headset_view_resolution.variant,
+            FrameSizeDefaultVariant::Absolute
+        ));
+        assert_eq!(defaults.video.preferred_fps, 72.0);
+        assert_eq!(defaults.video.max_buffering_frames, 2.0);
+        assert_eq!(defaults.video.bitrate.mode.ConstantMbps, 30);
+        assert_eq!(
+            defaults.video.foveated_encoding.content.center_size.content,
+            [0.45, 0.4]
+        );
+        assert_eq!(
+            defaults
+                .video
+                .foveated_encoding
+                .content
+                .center_shift
+                .content,
+            [0.4, 0.1]
+        );
+        assert_eq!(
+            defaults.video.foveated_encoding.content.edge_ratio.content,
+            [4.0, 5.0]
+        );
+        assert!(matches!(
+            defaults
+                .connection
+                .preferred_stream_transports
+                .video
+                .variant,
+            SocketTransportDefaultVariant::Udp
+        ));
+        assert!(matches!(
+            defaults
+                .connection
+                .preferred_stream_transports
+                .tracking
+                .variant,
+            SocketTransportDefaultVariant::Udp
+        ));
+        assert!(defaults.connection.client_discovery.enabled);
+        assert_eq!(defaults.connection.max_queued_server_video_frames, 1024);
+    }
+
+    #[test]
+    fn test_huawei_overlay_applies_verified_defaults_on_session_init() {
+        let settings = SessionConfig::default().to_settings();
+
+        assert!(matches!(
+            settings.video.transcoding_view_resolution,
+            FrameSize::Scale(scale) if (scale - huawei_profile::HUAWEI_VIEW_RESOLUTION_SCALE).abs() < f32::EPSILON
+        ));
+        assert!(matches!(
+            settings.video.emulated_headset_view_resolution,
+            FrameSize::Scale(scale) if (scale - huawei_profile::HUAWEI_VIEW_RESOLUTION_SCALE).abs() < f32::EPSILON
+        ));
+        assert_eq!(
+            settings.video.preferred_fps,
+            huawei_profile::HUAWEI_PREFERRED_FPS
+        );
+        assert_eq!(settings.video.preferred_codec, CodecType::H264);
+        assert!(matches!(
+            settings.video.bitrate.mode,
+            BitrateMode::ConstantMbps(mbps) if mbps == huawei_profile::HUAWEI_BITRATE_CONSTANT_MBPS
+        ));
+        assert!(matches!(
+            settings.video.foveated_encoding,
+            settings_schema::Switch::Enabled(ref config)
+                if config.center_size == huawei_profile::HUAWEI_FOVEATED_CENTER_SIZE
+                    && config.center_shift == huawei_profile::HUAWEI_FOVEATED_CENTER_SHIFT
+                    && config.edge_ratio == huawei_profile::HUAWEI_FOVEATED_EDGE_RATIO
+        ));
+        assert_eq!(
+            settings.video.max_buffering_frames,
+            huawei_profile::HUAWEI_MAX_BUFFERING_FRAMES
+        );
+        assert!(!settings.connection.preferred_stream_transports.any_udp());
+        assert_eq!(
+            settings.connection.max_queued_server_video_frames,
+            huawei_profile::HUAWEI_MAX_QUEUED_SERVER_VIDEO_FRAMES
+        );
+        assert!(settings.connection.client_discovery.as_option().is_none());
+    }
+
+    #[test]
+    fn test_merge_from_json_upgrades_existing_saved_session() {
+        let saved_json = json::json!({
+            "server_version": "20.11.0",
+            "session_settings": {
+                "video": {
+                    "preferred_fps": 60.0,
+                    "bitrate": {
+                        "mode": {
+                            "variant": "ConstantMbps",
+                            "ConstantMbps": 20
+                        }
+                    }
+                }
+            }
+        });
+
+        let mut session = SessionConfig::default();
+        session.merge_from_json(&saved_json).unwrap();
+
+        let settings = session.to_settings();
+        assert_eq!(settings.video.preferred_fps, 60.0);
+        assert!(matches!(
+            settings.video.bitrate.mode,
+            BitrateMode::ConstantMbps(20)
+        ));
+        assert!(!settings.connection.preferred_stream_transports.any_udp());
+        assert_eq!(
+            settings.connection.max_queued_server_video_frames,
+            huawei_profile::HUAWEI_MAX_QUEUED_SERVER_VIDEO_FRAMES
+        );
+        assert!(settings.connection.client_discovery.as_option().is_none());
+        assert!(is_valid_pairing_pin(&session.pairing_pin));
     }
 }
