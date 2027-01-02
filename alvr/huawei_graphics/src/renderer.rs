@@ -234,9 +234,10 @@ unsafe fn upload_ffe_eye_mesh(gl: &gl::Context, mesh: &FfeEyeMesh) -> EyeMeshGpu
 /// Stream renderer for Huawei's legacy framebuffer-on-acquire path.
 ///
 /// Matches the proven per-frame `EGLImageKHR` import/release lifecycle (avoiding `AHardwareBuffer`
-/// pinning against HiSilicon's tight OMX buffer pool and avoiding `glInvalidateFramebuffer` on
-/// Huawei's shared-buffer FBO), with vertex-stage stereo UV packing and static pre-warped GLES FFE
-/// meshes.
+/// pinning against HiSilicon's tight OMX buffer pool) and clears the color attachment in
+/// `render_view` instead of calling `glInvalidateFramebuffer` on Huawei's shared-buffer FBO (so
+/// Mali-G76 TBDR can discard prior color tiles without preloading them), with vertex-stage stereo
+/// UV packing and static pre-warped GLES FFE meshes.
 pub struct HuaweiStreamRenderer {
     context: Rc<HuaweiEglContext>,
     base_view_resolution: UVec2,
@@ -387,6 +388,8 @@ impl HuaweiStreamRenderer {
                 }
 
                 if bound {
+                    gl.clear_color(0.0, 0.0, 0.0, 1.0);
+                    gl.clear(gl::COLOR_BUFFER_BIT);
                     ck!(gl.use_program(Some(resources.program)));
                     ck!(gl.active_texture(gl::TEXTURE0));
                     ck!(gl.bind_texture(GL_TEXTURE_EXTERNAL_OES, Some(resources.surface_texture)));
