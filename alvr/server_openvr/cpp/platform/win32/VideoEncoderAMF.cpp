@@ -309,6 +309,7 @@ amf::AMFComponentPtr VideoEncoderAMF::MakeEncoder(
         if (m_hasQueryTimeout) {
             amfEncoder->SetProperty(AMF_VIDEO_ENCODER_QUERY_TIMEOUT, 1000); // 1s timeout
         }
+        break;
     }
     case ALVR_CODEC_HEVC: {
         amfEncoder->SetProperty(
@@ -479,6 +480,7 @@ amf::AMFComponentPtr VideoEncoderAMF::MakeEncoder(
         if (m_hasQueryTimeout) {
             amfEncoder->SetProperty(AMF_VIDEO_ENCODER_HEVC_QUERY_TIMEOUT, 1000); // 1s timeout
         }
+        break;
     }
     case ALVR_CODEC_AV1: {
         amfEncoder->SetProperty(
@@ -606,6 +608,7 @@ amf::AMFComponentPtr VideoEncoderAMF::MakeEncoder(
         if (m_hasQueryTimeout) {
             amfEncoder->SetProperty(AMF_VIDEO_ENCODER_AV1_QUERY_TIMEOUT, 1000); // 1s timeout
         }
+        break;
     }
     }
 
@@ -798,14 +801,27 @@ void VideoEncoderAMF::Receive(AMFDataPtr data) {
         fpOut.write(p, length);
     }
 
-    uint64_t type;
-    bool isIdr;
-    if (m_codec == ALVR_CODEC_H264) {
-        data->GetProperty(AMF_VIDEO_ENCODER_OUTPUT_DATA_TYPE, &type);
-        isIdr = type == AMF_VIDEO_ENCODER_OUTPUT_DATA_TYPE_IDR;
-    } else {
-        data->GetProperty(AMF_VIDEO_ENCODER_HEVC_OUTPUT_DATA_TYPE, &type);
-        isIdr = type == AMF_VIDEO_ENCODER_HEVC_OUTPUT_DATA_TYPE_IDR;
+    uint64_t type = 0;
+    bool isIdr = false;
+    switch (m_codec) {
+    case ALVR_CODEC_H264:
+        if (data->GetProperty(AMF_VIDEO_ENCODER_OUTPUT_DATA_TYPE, &type) == AMF_OK) {
+            isIdr = type == AMF_VIDEO_ENCODER_OUTPUT_DATA_TYPE_IDR;
+        }
+        break;
+    case ALVR_CODEC_HEVC:
+        if (data->GetProperty(AMF_VIDEO_ENCODER_HEVC_OUTPUT_DATA_TYPE, &type) == AMF_OK) {
+            isIdr = type == AMF_VIDEO_ENCODER_HEVC_OUTPUT_DATA_TYPE_IDR;
+        }
+        break;
+    case ALVR_CODEC_AV1:
+        if (data->GetProperty(AMF_VIDEO_ENCODER_AV1_OUTPUT_FRAME_TYPE, &type) == AMF_OK) {
+            isIdr = type == AMF_VIDEO_ENCODER_AV1_OUTPUT_FRAME_TYPE_KEY;
+        }
+        break;
+    default:
+        Warn("Unknown video codec %d in VideoEncoderAMF::Receive", m_codec);
+        break;
     }
 
     ParseFrameNals(m_codec, reinterpret_cast<uint8_t*>(p), length, targetTimestampNs, isIdr);
