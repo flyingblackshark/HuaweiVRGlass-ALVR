@@ -147,6 +147,17 @@ impl ConnectionContext {
         self.enforce_idr_recovery.store(false, Ordering::SeqCst);
     }
 
+    pub(crate) fn on_client_request_idr(
+        &self,
+        send_decoder_config: impl FnOnce(DecoderInitializationConfig),
+    ) {
+        self.stream_corrupted.store(true, Ordering::SeqCst);
+        if let Some(config) = self.decoder_config.lock().clone() {
+            send_decoder_config(config);
+        }
+        self.events_sender.send(ServerCoreEvent::RequestIDR).ok();
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn send_video_nal_to_sender(
         &self,
@@ -969,6 +980,93 @@ mod tests {
         assert!(!pkt.header.is_idr);
         assert_eq!(pkt.header.timestamp, Duration::from_millis(3));
         // Stream remains marked corrupted until an IDR succeeds.
+        assert!(ctx.stream_corrupted.load(Ordering::SeqCst));
+    }
+
+    #[test]
+    fn client_request_idr_gates_p_frames_until_idr_when_avoid_video_glitching_enabled() {
+        let (ctx, events_rx) = test_connection_context();
+        let (video_tx, video_rx) = mpsc::sync_channel(4);
+
+        ctx.set_client_platform(&Platform::Quest3.to_string());
+        ctx.start_video_session(video_tx);
+
+        let expected_config = DecoderInitializationConfig {
+            codec: CodecType::H264,
+            config_buffer: vec![0, 0, 0, 1, 0x67, 0x42],
+            ext_str: String::new(),
+        };
+        *ctx.decoder_config.lock() = Some(expected_config.clone());
+
+        // Initial IDR makes stream healthy.
+        send_test_nal(&ctx, 1, true, vec![1; 100], true);
+        assert!(!ctx.stream_corrupted.load(Ordering::SeqCst));
+        let _ = video_rx.try_recv().unwrap();
+
+        // Client requests IDR -> marks stream corrupted, resends DecoderConfig, emits RequestIDR.
+        let mut resent_configs = Vec::new();
+        ctx.on_client_request_idr(|config| {
+            // DecoderConfig must be sent before RequestIDR is emitted.
+            assert_eq!(count_idr_requests(&events_rx), 0);
+            resent_configs.push(config);
+        });
+        assert!(ctx.stream_corrupted.load(Ordering::SeqCst));
+        assert_eq!(resent_configs.len(), 1);
+        assert_eq!(resent_configs[0].codec, expected_config.codec);
+        assert_eq!(
+            resent_configs[0].config_buffer,
+            expected_config.config_buffer
+        );
+        assert_eq!(count_idr_requests(&events_rx), 1);
+
+        // Intervening P-frame must be dropped while awaiting IDR.
+        send_test_nal(&ctx, 2, false, vec![2; 60], true);
+        assert!(video_rx.try_recv().is_err());
+        assert!(ctx.stream_corrupted.load(Ordering::SeqCst));
+
+        // Next IDR is queued, clears stream_corrupted, and allows subsequent P-frames.
+        send_test_nal(&ctx, 3, true, vec![3; 120], true);
+        assert!(!ctx.stream_corrupted.load(Ordering::SeqCst));
+        let pkt = video_rx.try_recv().expect("recovery IDR should be queued");
+        assert!(pkt.header.is_idr);
+        assert_eq!(pkt.header.timestamp, Duration::from_millis(3));
+
+        send_test_nal(&ctx, 4, false, vec![4; 50], true);
+        let pkt = video_rx
+            .try_recv()
+            .expect("P-frame after recovery IDR should be queued");
+        assert!(!pkt.header.is_idr);
+        assert_eq!(pkt.header.timestamp, Duration::from_millis(4));
+    }
+
+    #[test]
+    fn client_request_idr_preserves_p_frame_forwarding_for_non_huawei_when_avoid_video_glitching_disabled()
+     {
+        let (ctx, events_rx) = test_connection_context();
+        let (video_tx, video_rx) = mpsc::sync_channel(4);
+
+        ctx.set_client_platform(&Platform::Quest3.to_string());
+        ctx.start_video_session(video_tx);
+
+        // Initial IDR makes stream healthy.
+        send_test_nal(&ctx, 1, true, vec![1; 100], false);
+        assert!(!ctx.stream_corrupted.load(Ordering::SeqCst));
+        let _ = video_rx.try_recv().unwrap();
+
+        // Client requests IDR -> sets stream_corrupted and emits RequestIDR.
+        let mut resent_count = 0;
+        ctx.on_client_request_idr(|_| resent_count += 1);
+        assert_eq!(resent_count, 0);
+        assert!(ctx.stream_corrupted.load(Ordering::SeqCst));
+        assert_eq!(count_idr_requests(&events_rx), 1);
+
+        // With avoid_video_glitching = false on non-Huawei, P-frames are still forwarded.
+        send_test_nal(&ctx, 2, false, vec![2; 55], false);
+        let pkt = video_rx
+            .try_recv()
+            .expect("P-frame should still be forwarded when avoid_video_glitching is false");
+        assert!(!pkt.header.is_idr);
+        assert_eq!(pkt.header.timestamp, Duration::from_millis(2));
         assert!(ctx.stream_corrupted.load(Ordering::SeqCst));
     }
 }

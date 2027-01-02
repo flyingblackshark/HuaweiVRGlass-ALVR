@@ -477,8 +477,7 @@ mod android_arm {
             }
             let sym_idx = (rel.r_info >> 8) as usize;
             let sym = unsafe { &*symtab.add(sym_idx) };
-            let sym_name =
-                unsafe { CStr::from_ptr(strtab.add(sym.st_name as usize)) }.to_bytes();
+            let sym_name = unsafe { CStr::from_ptr(strtab.add(sym.st_name as usize)) }.to_bytes();
 
             let slot = base.wrapping_add(rel.r_offset as usize) as *mut usize;
             if sym_name == b"glBufferData" {

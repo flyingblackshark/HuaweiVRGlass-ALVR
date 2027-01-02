@@ -1627,13 +1627,12 @@ fn connection_pipeline(
                         }
                     }
                     ClientControlPacket::RequestIdr => {
-                        if let Some(config) = ctx.decoder_config.lock().clone() {
+                        ctx.on_client_request_idr(|config| {
                             control_sender
                                 .lock()
                                 .send_header(&ServerControlPacket::DecoderConfig(config))
                                 .ok();
-                        }
-                        ctx.events_sender.send(ServerCoreEvent::RequestIDR).ok();
+                        });
                     }
                     ClientControlPacket::LocalViewParams(params) => {
                         ctx.events_sender
