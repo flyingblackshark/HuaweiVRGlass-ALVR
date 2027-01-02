@@ -945,7 +945,6 @@ pub fn get_hand_data(
     last_palm_pose: &mut Pose,
 ) -> HandData {
     let xr_time = crate::to_xr_time(time);
-    let xr_now = crate::xr_runtime_now(xr_session.instance()).unwrap_or(xr_time);
 
     let grip_motion = if platform.is_huawei() {
         // Huawei's legacy OpenXR runtime corrupts optional XrSpaceVelocity payloads; locate pose
@@ -1094,36 +1093,41 @@ pub fn get_hand_data(
         None
     };
 
-    let skeleton_joints = if let Some(tracker) = &hand_source.skeleton_tracker
-        && let Some(joint_locations) = reference_space
+    let skeleton_joints = if let Some(tracker) = &hand_source.skeleton_tracker {
+        let xr_now = crate::xr_runtime_now(xr_session.instance()).unwrap_or(xr_time);
+        if let Some(joint_locations) = reference_space
             .locate_hand_joints(tracker, xr_now)
             .ok()
             .flatten()
-    {
-        if joint_locations[0]
-            .location_flags
-            .contains(xr::SpaceLocationFlags::ORIENTATION_VALID)
         {
-            last_palm_pose.orientation = crate::from_xr_quat(joint_locations[0].pose.orientation);
+            if joint_locations[0]
+                .location_flags
+                .contains(xr::SpaceLocationFlags::ORIENTATION_VALID)
+            {
+                last_palm_pose.orientation =
+                    crate::from_xr_quat(joint_locations[0].pose.orientation);
+            }
+
+            if joint_locations[0]
+                .location_flags
+                .contains(xr::SpaceLocationFlags::POSITION_VALID)
+            {
+                last_palm_pose.position = crate::from_xr_vec3(joint_locations[0].pose.position);
+            }
+
+            let mut joints: [_; 26] = joint_locations
+                .iter()
+                .map(|j| crate::from_xr_pose(j.pose))
+                .collect::<Vec<_>>()
+                .try_into()
+                .unwrap();
+
+            joints[0] = *last_palm_pose;
+
+            Some(joints)
+        } else {
+            None
         }
-
-        if joint_locations[0]
-            .location_flags
-            .contains(xr::SpaceLocationFlags::POSITION_VALID)
-        {
-            last_palm_pose.position = crate::from_xr_vec3(joint_locations[0].pose.position);
-        }
-
-        let mut joints: [_; 26] = joint_locations
-            .iter()
-            .map(|j| crate::from_xr_pose(j.pose))
-            .collect::<Vec<_>>()
-            .try_into()
-            .unwrap();
-
-        joints[0] = *last_palm_pose;
-
-        Some(joints)
     } else {
         None
     };

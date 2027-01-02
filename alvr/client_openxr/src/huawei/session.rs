@@ -1,6 +1,6 @@
 use super::{
     HUAWEI_REFRESH_RATE_HZ, activity, diag_log, input, orthogonal_views_preserving_fov, power,
-    runtime,
+    resolve_stream_start_view_params, runtime,
 };
 use crate::{
     interaction::{self, InteractionContext, InteractionSourcesConfig},
@@ -473,6 +473,7 @@ fn run_inner(native_window: *mut c_void) -> Result<(), String> {
                         resolution.y,
                         parsed.foveated_encoding_config.is_some(),
                     ));
+                    let was_streaming = stream_renderer.is_some();
                     // Keep lobby swapchains alive (matching v0.5.0) so HxrSwapchain::~HxrSwapchain
                     // is never called while initializing the streaming swapchains.
                     let _ = xr_session.enumerate_swapchain_formats();
@@ -505,7 +506,11 @@ fn run_inner(native_window: *mut c_void) -> Result<(), String> {
                     core_ctx.send_proximity_state(true);
                     stream_config = Some(parsed);
                     view_config_sent = false;
-                    last_stream_view_params = last_view_params;
+                    last_stream_view_params = resolve_stream_start_view_params(
+                        was_streaming,
+                        last_view_params,
+                        last_stream_view_params,
+                    );
                     logged_first_stream_frame = false;
                     logged_first_decoded_frame = false;
                     head_velocity_estimator.reset();
