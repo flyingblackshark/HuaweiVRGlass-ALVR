@@ -270,8 +270,12 @@ fn decoder_lifecycle(
     format.set_buffer("csd-0", &csd_0);
 
     if huawei_profile.use_hisi_decoder {
+        if let Some(frame_rate) = hisi::configured_frame_rate(config.refresh_rate_hint) {
+            format.set_i32("frame-rate", frame_rate);
+            info!("[HVR-HISI] Set MediaCodec frame-rate = {frame_rate}");
+        }
         for (key, prop) in &config.options {
-            match hisi::filter_mediacodec_option(key, prop) {
+            match hisi::filter_mediacodec_option(key, prop, config.refresh_rate_hint) {
                 hisi::OptionDecision::Apply => {
                     if let Err(e) = apply_mediacodec_option(&mut format, key, prop) {
                         error!("Failed to set property {key} to {}: {e}", prop.value);

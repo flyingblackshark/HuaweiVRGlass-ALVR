@@ -350,12 +350,16 @@ impl StreamContext {
     }
 
     pub fn maybe_initialize_decoder(&mut self, codec: CodecType, config_nal: Vec<u8>) {
+        let refresh_rate_hint = (self.config.refresh_rate_hint.is_finite()
+            && self.config.refresh_rate_hint > 0.0)
+            .then_some(self.config.refresh_rate_hint);
         let new_config = VideoDecoderConfig {
             codec,
             force_software_decoder: self.config.force_software_decoder,
             max_buffering_frames: self.config.max_buffering_frames,
             buffering_history_weight: self.config.buffering_history_weight,
             configured_frame_size: None,
+            refresh_rate_hint,
             options: self.config.decoder_options.clone(),
             config_buffer: config_nal,
         };
