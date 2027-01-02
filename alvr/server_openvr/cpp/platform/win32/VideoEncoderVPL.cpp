@@ -885,6 +885,7 @@ void VideoEncoderVPL::SyncEncodeParams() {
         if (m_encodeParams.IOPattern == 0) {
             m_encodeParams.IOPattern = prevIoPattern;
         }
+        m_encodeParams.AsyncDepth = 1;
         SyncExtParamPointers();
         if (sts > MFX_ERR_NONE) {
             Debug(
@@ -909,6 +910,7 @@ void VideoEncoderVPL::SyncEncodeParams() {
         if (m_encodeParams.IOPattern == 0) {
             m_encodeParams.IOPattern = prevIoPattern;
         }
+        m_encodeParams.AsyncDepth = 1;
         SyncExtParamPointers();
     } else {
         Warn(
@@ -933,8 +935,9 @@ void VideoEncoderVPL::FillEncodeParams(uint64_t bitrateBps, uint32_t framerate) 
     m_extBuffers.clear();
 
     m_encodeParams.IOPattern = MFX_IOPATTERN_IN_VIDEO_MEMORY;
-    m_encodeParams.AsyncDepth
-        = static_cast<mfxU16>(std::clamp<uint32_t>(settings->m_intelAsyncDepth, 1, 4));
+    // Transmit operates synchronously on a single bitstream buffer; keep AsyncDepth at 1
+    // so oneVPL never queues extra frames and adds latency.
+    m_encodeParams.AsyncDepth = 1;
 
     m_encodeParams.mfx.LowPower
         = settings->m_intelLowPowerMode ? MFX_CODINGOPTION_ON : MFX_CODINGOPTION_OFF;
@@ -1185,9 +1188,14 @@ void VideoEncoderVPL::QueryAndNegotiateEncodeParams() {
         LogAdjustedEncodeParams(baseParams, negotiatedParams, baseExt, negotiatedExt, acceptedIds);
 
         m_encodeParams = negotiatedParams;
-        m_encodeParams.AsyncDepth = (negotiatedParams.AsyncDepth == 0)
-            ? baseParams.AsyncDepth
-            : static_cast<mfxU16>(std::clamp<mfxU16>(negotiatedParams.AsyncDepth, 1, 4));
+        if (negotiatedParams.AsyncDepth > 1) {
+            Warn(
+                "VideoEncoderVPL: MFXVideoENCODE_Query requested AsyncDepth=%u; clamping to 1 for "
+                "synchronous low-latency transmission\n",
+                static_cast<unsigned>(negotiatedParams.AsyncDepth)
+            );
+        }
+        m_encodeParams.AsyncDepth = 1;
         m_extCodingOption = negotiatedExt.codingOption;
         m_extCodingOption2 = negotiatedExt.codingOption2;
         m_extCodingOption3 = negotiatedExt.codingOption3;
@@ -1541,6 +1549,10 @@ void VideoEncoderVPL::Transmit(
         return;
     }
 
+    if (insertIDR) {
+        m_forceNextIdr = true;
+    }
+
     auto params = GetDynamicEncoderParams();
     if (params.updated) {
         uint32_t framerate
@@ -1582,8 +1594,7 @@ void VideoEncoderVPL::Transmit(
     }
     m_pendingTimestamps.emplace_back(presentationTime, targetTimestampNs);
 
-    bool forceIdr = insertIDR || m_forceNextIdr;
-    m_forceNextIdr = false;
+    const bool forceIdr = m_forceNextIdr;
 
     mfxEncodeCtrl encodeCtrl = {};
     if (forceIdr) {
@@ -1627,6 +1638,7 @@ void VideoEncoderVPL::Transmit(
     }
 
     if (sts == MFX_ERR_MORE_DATA) {
+        m_forceNextIdr = false;
         return;
     }
     if (sts == MFX_WRN_DEVICE_BUSY) {
@@ -1656,6 +1668,9 @@ void VideoEncoderVPL::Transmit(
         }
         return;
     }
+
+    // EncodeFrameAsync accepted the frame and returned a valid sync point.
+    m_forceNextIdr = false;
 
     const auto syncStart = std::chrono::steady_clock::now();
     int syncAttempts = 0;
@@ -1705,7 +1720,7 @@ void VideoEncoderVPL::Transmit(
 
     uint8_t* data = m_bitstream.Data + m_bitstream.DataOffset;
     int len = static_cast<int>(m_bitstream.DataLength);
-    bool isIdr = forceIdr || ((m_bitstream.FrameType & MFX_FRAMETYPE_IDR) != 0)
+    bool isIdr = ((m_bitstream.FrameType & MFX_FRAMETYPE_IDR) != 0)
         || (m_codec == ALVR_CODEC_AV1 && ((m_bitstream.FrameType & MFX_FRAMETYPE_I) != 0));
 
     ParseFrameNals(m_codec, data, len, outputTimestampNs, isIdr);

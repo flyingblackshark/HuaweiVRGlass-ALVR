@@ -703,4 +703,49 @@ mod tests {
         let parsed: SessionConfig = json::from_value(value).unwrap();
         assert!(is_valid_pairing_pin(&parsed.pairing_pin));
     }
+
+    #[test]
+    fn test_legacy_session_with_intel_async_depth_loads_cleanly() {
+        // Direct deserialization path (full session.json with legacy async_depth field)
+        let mut value = json::to_value(SessionConfig::default()).unwrap();
+        value
+            .pointer_mut("/session_settings/video/encoder_config/intel")
+            .unwrap()
+            .as_object_mut()
+            .unwrap()
+            .insert("async_depth".into(), json::json!(4));
+
+        let parsed: SessionConfig = json::from_value(value.clone()).unwrap();
+        let _settings = parsed.to_settings();
+
+        // merge_from_json fast path
+        let mut merged = SessionConfig::default();
+        merged.merge_from_json(&value).unwrap();
+        let _settings = merged.to_settings();
+
+        // merge_from_json extrapolation path (partial legacy JSON)
+        let partial_legacy = json::json!({
+            "session_settings": {
+                "video": {
+                    "encoder_config": {
+                        "intel": {
+                            "low_power_mode": false,
+                            "async_depth": 4,
+                            "enable_intra_refresh": true,
+                            "intra_refresh_cycle_size": 32
+                        }
+                    }
+                }
+            }
+        });
+        let mut extrapolated = SessionConfig::default();
+        extrapolated.merge_from_json(&partial_legacy).unwrap();
+        let settings = extrapolated.to_settings();
+        assert!(!settings.video.encoder_config.intel.low_power_mode);
+        assert!(settings.video.encoder_config.intel.enable_intra_refresh);
+        assert_eq!(
+            settings.video.encoder_config.intel.intra_refresh_cycle_size,
+            32
+        );
+    }
 }
