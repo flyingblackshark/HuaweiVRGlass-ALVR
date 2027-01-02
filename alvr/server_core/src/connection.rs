@@ -30,11 +30,11 @@ use alvr_session::{
     SocketTransport, SteamvrHmdInitConfig,
 };
 use alvr_sockets::{
-    CLIENT_PORT, HandshakeConnection, KEEPALIVE_INTERVAL, KEEPALIVE_TIMEOUT, SocketConnection,
-    SocketConnectionConfig, WIRED_CLIENT_HOSTNAME,
+    CLIENT_PORT, DIRECT_CONNECT_MAX_FRAME_SIZE, HandshakeConnection, KEEPALIVE_INTERVAL,
+    KEEPALIVE_TIMEOUT, SocketConnection, SocketConnectionConfig, WIRED_CLIENT_HOSTNAME,
 };
 use std::{
-    collections::{HashMap, hash_map::DefaultHasher},
+    collections::{HashMap, VecDeque, hash_map::DefaultHasher},
     hash::{Hash, Hasher},
     net::{IpAddr, Ipv4Addr},
     process::Command,
@@ -50,6 +50,18 @@ pub const STREAMING_RECV_TIMEOUT: Duration = Duration::from_millis(500);
 const REAL_TIME_UPDATE_INTERVAL: Duration = Duration::from_secs(1);
 
 const MAX_UNREAD_PACKETS: usize = 10; // Applies per stream
+
+const MAX_DIRECT_CONNECT_WORKERS: usize = 8;
+const MAX_DIRECT_HOSTNAME_LEN: usize = 255;
+const MAX_DIRECT_DISPLAY_NAME_LEN: usize = 128;
+const MAX_DIRECT_PIN_LEN: usize = 32;
+
+const PIN_ATTEMPT_WINDOW: Duration = Duration::from_secs(60);
+const PIN_MAX_FAILURES_PER_IP: u32 = 5;
+const PIN_IP_COOLDOWN: Duration = Duration::from_secs(60);
+const PIN_MAX_GLOBAL_FAILURES: u32 = 20;
+const PIN_GLOBAL_COOLDOWN: Duration = Duration::from_secs(30);
+const PIN_MAX_TRACKED_IPS: usize = 256;
 
 pub struct VideoPacket {
     pub header: VideoPacketHeader,
@@ -310,6 +322,21 @@ pub fn discovery_loop(ctx: Arc<ConnectionContext>, lifecycle_state: Arc<RwLock<L
 
     let mut wired_connection = None;
     let mut last_outbound_attempt = Instant::now() - RETRY_CONNECT_MIN_INTERVAL;
+    let pin_rate_limiter = Arc::new(Mutex::new(PinRateLimiter::default()));
+    let direct_worker_pool = DirectConnectWorkerPool::new(MAX_DIRECT_CONNECT_WORKERS, {
+        let ctx = Arc::clone(&ctx);
+        let lifecycle_state = Arc::clone(&lifecycle_state);
+        let pin_rate_limiter = Arc::clone(&pin_rate_limiter);
+        move |(handshake_connection, client_ip)| {
+            handle_direct_client_connection(
+                Arc::clone(&ctx),
+                Arc::clone(&lifecycle_state),
+                Arc::clone(&pin_rate_limiter),
+                handshake_connection,
+                client_ip,
+            );
+        }
+    });
 
     while *lifecycle_state.read() != LifecycleState::ShuttingDown {
         if let Some(listener) = &direct_client_listener
@@ -317,14 +344,13 @@ pub fn discovery_loop(ctx: Arc<ConnectionContext>, lifecycle_state: Arc<RwLock<L
                 HANDSHAKE_ACTION_TIMEOUT,
                 alvr_sockets::PeerType::DirectClient(listener),
             )
+            && direct_worker_pool
+                .try_dispatch((handshake_connection, client_ip))
+                .is_err()
         {
-            handle_direct_client_connection(
-                Arc::clone(&ctx),
-                Arc::clone(&lifecycle_state),
-                handshake_connection,
-                client_ip,
+            warn!(
+                "Dropping direct client connection from {client_ip}: all {MAX_DIRECT_CONNECT_WORKERS} handshake worker slots are busy"
             );
-            continue;
         }
 
         if last_outbound_attempt.elapsed() < RETRY_CONNECT_MIN_INTERVAL {
@@ -518,6 +544,8 @@ pub fn discovery_loop(ctx: Arc<ConnectionContext>, lifecycle_state: Arc<RwLock<L
         }
     }
 
+    direct_worker_pool.shutdown();
+
     alvr_common::dbg_connection!("discovery_loop: Joining connection threads");
 
     // At this point, LIFECYCLE_STATE == ShuttingDown, so all threads are already terminating
@@ -528,25 +556,305 @@ pub fn discovery_loop(ctx: Arc<ConnectionContext>, lifecycle_state: Arc<RwLock<L
     alvr_common::dbg_connection!("discovery_loop: End");
 }
 
+#[derive(Clone, Copy, Debug)]
+struct PinRateLimiterConfig {
+    attempt_window: Duration,
+    max_failures_per_ip: u32,
+    ip_cooldown: Duration,
+    max_global_failures: u32,
+    global_cooldown: Duration,
+    max_tracked_ips: usize,
+}
+
+impl Default for PinRateLimiterConfig {
+    fn default() -> Self {
+        Self {
+            attempt_window: PIN_ATTEMPT_WINDOW,
+            max_failures_per_ip: PIN_MAX_FAILURES_PER_IP,
+            ip_cooldown: PIN_IP_COOLDOWN,
+            max_global_failures: PIN_MAX_GLOBAL_FAILURES,
+            global_cooldown: PIN_GLOBAL_COOLDOWN,
+            max_tracked_ips: PIN_MAX_TRACKED_IPS,
+        }
+    }
+}
+
+struct IpPinAttemptState {
+    failed_attempts: u32,
+    window_start: Instant,
+    locked_until: Option<Instant>,
+    last_seen: Instant,
+}
+
+struct GlobalPinAttemptState {
+    failed_attempts: u32,
+    window_start: Instant,
+    locked_until: Option<Instant>,
+}
+
+struct PinRateLimiter {
+    config: PinRateLimiterConfig,
+    per_ip: HashMap<IpAddr, IpPinAttemptState>,
+    global: GlobalPinAttemptState,
+}
+
+impl Default for PinRateLimiter {
+    fn default() -> Self {
+        Self::new(PinRateLimiterConfig::default(), Instant::now())
+    }
+}
+
+impl PinRateLimiter {
+    fn new(config: PinRateLimiterConfig, now: Instant) -> Self {
+        Self {
+            config,
+            per_ip: HashMap::new(),
+            global: GlobalPinAttemptState {
+                failed_attempts: 0,
+                window_start: now,
+                locked_until: None,
+            },
+        }
+    }
+
+    fn prune(&mut self, now: Instant) {
+        self.per_ip.retain(|_, entry| {
+            if let Some(until) = entry.locked_until {
+                now < until
+            } else {
+                now.saturating_duration_since(entry.window_start) < self.config.attempt_window
+            }
+        });
+
+        if let Some(until) = self.global.locked_until {
+            if now >= until {
+                self.global.locked_until = None;
+                self.global.failed_attempts = 0;
+                self.global.window_start = now;
+            }
+        } else if now.saturating_duration_since(self.global.window_start)
+            >= self.config.attempt_window
+        {
+            self.global.failed_attempts = 0;
+            self.global.window_start = now;
+        }
+    }
+
+    fn check_allowed(&mut self, ip: IpAddr, now: Instant) -> Result<(), Duration> {
+        self.prune(now);
+
+        let global_remaining = self
+            .global
+            .locked_until
+            .filter(|until| now < *until)
+            .map(|until| until.saturating_duration_since(now));
+
+        let ip_remaining = self
+            .per_ip
+            .get(&ip)
+            .and_then(|entry| entry.locked_until)
+            .filter(|until| now < *until)
+            .map(|until| until.saturating_duration_since(now));
+
+        match (global_remaining, ip_remaining) {
+            (Some(g), Some(i)) => Err(g.max(i)),
+            (Some(g), None) => Err(g),
+            (None, Some(i)) => Err(i),
+            (None, None) => Ok(()),
+        }
+    }
+
+    fn record_failure(&mut self, ip: IpAddr, now: Instant) {
+        self.prune(now);
+
+        if now.saturating_duration_since(self.global.window_start) >= self.config.attempt_window {
+            self.global.failed_attempts = 0;
+            self.global.window_start = now;
+        }
+        self.global.failed_attempts = self.global.failed_attempts.saturating_add(1);
+        if self.global.failed_attempts >= self.config.max_global_failures {
+            self.global.locked_until = Some(now + self.config.global_cooldown);
+        }
+
+        if self.config.max_tracked_ips == 0 {
+            return;
+        }
+
+        if !self.per_ip.contains_key(&ip) && self.per_ip.len() >= self.config.max_tracked_ips {
+            // Prefer evicting the oldest non-locked IP first so an IP-rotation flood cannot
+            // displace active lockouts; otherwise evict the oldest tracked IP overall.
+            let victim = self
+                .per_ip
+                .iter()
+                .filter(|(_, entry)| entry.locked_until.is_none())
+                .min_by_key(|(_, entry)| entry.last_seen)
+                .or_else(|| self.per_ip.iter().min_by_key(|(_, entry)| entry.last_seen))
+                .map(|(k, _)| *k);
+            if let Some(victim_ip) = victim {
+                self.per_ip.remove(&victim_ip);
+            }
+        }
+
+        let entry = self.per_ip.entry(ip).or_insert_with(|| IpPinAttemptState {
+            failed_attempts: 0,
+            window_start: now,
+            locked_until: None,
+            last_seen: now,
+        });
+
+        if now.saturating_duration_since(entry.window_start) >= self.config.attempt_window {
+            entry.failed_attempts = 0;
+            entry.window_start = now;
+        }
+        entry.failed_attempts = entry.failed_attempts.saturating_add(1);
+        entry.last_seen = now;
+        if entry.failed_attempts >= self.config.max_failures_per_ip {
+            entry.locked_until = Some(now + self.config.ip_cooldown);
+        }
+    }
+
+    fn record_success(&mut self, ip: IpAddr) {
+        self.per_ip.remove(&ip);
+    }
+}
+
+struct DirectConnectPoolState<T> {
+    pending: VecDeque<T>,
+    active_workers: usize,
+    shutting_down: bool,
+}
+
+struct DirectConnectWorkerPool<T: Send + 'static> {
+    max_workers: usize,
+    shared: Arc<(Mutex<DirectConnectPoolState<T>>, Condvar)>,
+}
+
+impl<T: Send + 'static> DirectConnectWorkerPool<T> {
+    fn new<F>(max_workers: usize, handler: F) -> Self
+    where
+        F: Fn(T) + Send + Sync + 'static,
+    {
+        let shared = Arc::new((
+            Mutex::new(DirectConnectPoolState {
+                pending: VecDeque::with_capacity(max_workers),
+                active_workers: 0,
+                shutting_down: false,
+            }),
+            Condvar::new(),
+        ));
+        let handler = Arc::new(handler);
+
+        for worker_idx in 0..max_workers {
+            let shared = Arc::clone(&shared);
+            let handler = Arc::clone(&handler);
+            let _ = thread::Builder::new()
+                .name(format!("alvr-direct-handshake-{worker_idx}"))
+                .spawn(move || {
+                    loop {
+                        let job = {
+                            let (lock, cvar) = &*shared;
+                            let mut state = lock.lock();
+                            while state.pending.is_empty() && !state.shutting_down {
+                                cvar.wait(&mut state);
+                            }
+                            if state.shutting_down {
+                                break;
+                            }
+                            let job = state.pending.pop_front().unwrap();
+                            state.active_workers += 1;
+                            job
+                        };
+
+                        handler(job);
+
+                        let (lock, _) = &*shared;
+                        let mut state = lock.lock();
+                        state.active_workers -= 1;
+                    }
+                });
+        }
+
+        Self {
+            max_workers,
+            shared,
+        }
+    }
+
+    fn try_dispatch(&self, job: T) -> Result<(), T> {
+        let (lock, cvar) = &*self.shared;
+        let mut state = lock.lock();
+        if state.shutting_down || state.active_workers + state.pending.len() >= self.max_workers {
+            return Err(job);
+        }
+        state.pending.push_back(job);
+        cvar.notify_one();
+        Ok(())
+    }
+
+    fn shutdown(&self) {
+        let (lock, cvar) = &*self.shared;
+        let mut state = lock.lock();
+        state.shutting_down = true;
+        state.pending.clear();
+        cvar.notify_all();
+    }
+}
+
+impl<T: Send + 'static> Drop for DirectConnectWorkerPool<T> {
+    fn drop(&mut self) {
+        self.shutdown();
+    }
+}
+
 #[derive(Debug, PartialEq, Eq)]
 enum DirectConnectAction {
     ReplyOnly(DirectConnectResponse),
     StartStream { hostname: String },
 }
 
+fn validate_direct_hostname(raw_hostname: &str) -> Result<&str, DirectConnectResponse> {
+    let client_hostname = raw_hostname.trim();
+    if client_hostname.is_empty() {
+        return Err(DirectConnectResponse::InvalidRequest(
+            "Empty client hostname".to_owned(),
+        ));
+    }
+    if client_hostname.len() > MAX_DIRECT_HOSTNAME_LEN {
+        return Err(DirectConnectResponse::InvalidRequest(format!(
+            "Client hostname exceeds maximum length of {MAX_DIRECT_HOSTNAME_LEN} bytes"
+        )));
+    }
+    Ok(client_hostname)
+}
+
+#[cfg(test)]
 fn process_direct_connect_request(
     session_manager: &mut alvr_server_io::ServerSessionManager,
     request: &DirectConnectRequest,
     client_ip: IpAddr,
 ) -> DirectConnectAction {
+    process_direct_connect_request_with_limiter(
+        session_manager,
+        request,
+        client_ip,
+        None,
+        Instant::now(),
+    )
+}
+
+fn process_direct_connect_request_with_limiter(
+    session_manager: &mut alvr_server_io::ServerSessionManager,
+    request: &DirectConnectRequest,
+    client_ip: IpAddr,
+    mut pin_rate_limiter: Option<&mut PinRateLimiter>,
+    now: Instant,
+) -> DirectConnectAction {
     match request {
         DirectConnectRequest::CheckStatus { hostname } => {
-            let client_hostname = hostname.trim();
-            if client_hostname.is_empty() {
-                return DirectConnectAction::ReplyOnly(DirectConnectResponse::InvalidRequest(
-                    "Empty client hostname".to_owned(),
-                ));
-            }
+            let client_hostname = match validate_direct_hostname(hostname) {
+                Ok(hostname) => hostname,
+                Err(resp) => return DirectConnectAction::ReplyOnly(resp),
+            };
 
             let Some(entry) = session_manager.client_list().get(client_hostname) else {
                 return DirectConnectAction::ReplyOnly(DirectConnectResponse::PinRequired);
@@ -567,10 +875,22 @@ fn process_direct_connect_request(
             display_name,
             pin,
         } => {
-            let client_hostname = hostname.trim();
-            if client_hostname.is_empty() {
+            let client_hostname = match validate_direct_hostname(hostname) {
+                Ok(hostname) => hostname,
+                Err(resp) => return DirectConnectAction::ReplyOnly(resp),
+            };
+
+            let display_name = display_name.trim();
+            if display_name.len() > MAX_DIRECT_DISPLAY_NAME_LEN {
                 return DirectConnectAction::ReplyOnly(DirectConnectResponse::InvalidRequest(
-                    "Empty client hostname".to_owned(),
+                    format!(
+                        "Display name exceeds maximum length of {MAX_DIRECT_DISPLAY_NAME_LEN} bytes"
+                    ),
+                ));
+            }
+            if pin.trim().len() > MAX_DIRECT_PIN_LEN {
+                return DirectConnectAction::ReplyOnly(DirectConnectResponse::InvalidRequest(
+                    format!("PIN exceeds maximum length of {MAX_DIRECT_PIN_LEN} bytes"),
                 ));
             }
 
@@ -583,13 +903,28 @@ fn process_direct_connect_request(
                 return DirectConnectAction::ReplyOnly(DirectConnectResponse::Accepted);
             }
 
+            if let Some(limiter) = pin_rate_limiter.as_deref_mut()
+                && let Err(retry_after) = limiter.check_allowed(client_ip, now)
+            {
+                let retry_secs = retry_after.as_millis().div_ceil(1000).max(1);
+                return DirectConnectAction::ReplyOnly(DirectConnectResponse::InvalidRequest(
+                    format!("Too many failed PIN attempts. Retry in {retry_secs}s"),
+                ));
+            }
+
             let expected_pin = session_manager.session().pairing_pin.clone();
             if !alvr_session::verify_pairing_pin(&expected_pin, pin) {
+                if let Some(limiter) = pin_rate_limiter.as_deref_mut() {
+                    limiter.record_failure(client_ip, now);
+                }
                 return DirectConnectAction::ReplyOnly(DirectConnectResponse::InvalidPin);
             }
 
+            if let Some(limiter) = pin_rate_limiter {
+                limiter.record_success(client_ip);
+            }
+
             let client_hostname = client_hostname.to_owned();
-            let display_name = display_name.trim();
             let effective_name = if display_name.is_empty() {
                 "VR Client".to_owned()
             } else {
@@ -616,12 +951,10 @@ fn process_direct_connect_request(
             DirectConnectAction::ReplyOnly(DirectConnectResponse::PendingTrust)
         }
         DirectConnectRequest::Connect { hostname } => {
-            let client_hostname = hostname.trim();
-            if client_hostname.is_empty() {
-                return DirectConnectAction::ReplyOnly(DirectConnectResponse::InvalidRequest(
-                    "Empty client hostname".to_owned(),
-                ));
-            }
+            let client_hostname = match validate_direct_hostname(hostname) {
+                Ok(hostname) => hostname,
+                Err(resp) => return DirectConnectAction::ReplyOnly(resp),
+            };
 
             let Some(entry) = session_manager.client_list().get(client_hostname).cloned() else {
                 return DirectConnectAction::ReplyOnly(DirectConnectResponse::PinRequired);
@@ -659,11 +992,14 @@ fn process_direct_connect_request(
 fn handle_direct_client_connection(
     ctx: Arc<ConnectionContext>,
     lifecycle_state: Arc<RwLock<LifecycleState>>,
+    pin_rate_limiter: Arc<Mutex<PinRateLimiter>>,
     mut handshake_connection: HandshakeConnection,
     client_ip: IpAddr,
 ) {
-    let request = match handshake_connection.recv::<DirectConnectRequest>(HANDSHAKE_ACTION_TIMEOUT)
-    {
+    let request = match handshake_connection
+        .recv_with_limit::<DirectConnectRequest, DIRECT_CONNECT_MAX_FRAME_SIZE>(
+            HANDSHAKE_ACTION_TIMEOUT,
+        ) {
         Ok(req) => req,
         Err(e) => {
             debug!("Direct client handshake from {client_ip} failed reading request: {e}");
@@ -671,9 +1007,20 @@ fn handle_direct_client_connection(
         }
     };
 
+    if *lifecycle_state.read() == LifecycleState::ShuttingDown {
+        return;
+    }
+
     let action = {
         let mut session_manager = SESSION_MANAGER.write();
-        process_direct_connect_request(&mut session_manager, &request, client_ip)
+        let mut limiter = pin_rate_limiter.lock();
+        process_direct_connect_request_with_limiter(
+            &mut session_manager,
+            &request,
+            client_ip,
+            Some(&mut limiter),
+            Instant::now(),
+        )
     };
 
     let client_hostname = match action {
@@ -729,6 +1076,14 @@ fn handle_direct_client_connection(
                 return;
             }
         };
+
+    if *lifecycle_state.read() == LifecycleState::ShuttingDown {
+        SESSION_MANAGER.write().update_client_connections(
+            client_hostname,
+            ClientConnectionsAction::SetConnectionState(ConnectionState::Disconnected),
+        );
+        return;
+    }
 
     spawn_client_connection_thread(
         ctx,
@@ -2056,5 +2411,410 @@ mod direct_pin_tests {
         );
 
         server_thread.join().unwrap();
+    }
+
+    #[test]
+    fn rejects_oversized_hostname_and_display_name() {
+        let mut manager = ServerSessionManager::new(None);
+        let pin = manager.session().pairing_pin.clone();
+        let client_ip = IpAddr::V4(Ipv4Addr::new(192, 168, 1, 50));
+
+        let long_hostname = "a".repeat(MAX_DIRECT_HOSTNAME_LEN + 1);
+        assert!(matches!(
+            process_direct_connect_request(
+                &mut manager,
+                &DirectConnectRequest::CheckStatus {
+                    hostname: long_hostname.clone(),
+                },
+                client_ip,
+            ),
+            DirectConnectAction::ReplyOnly(DirectConnectResponse::InvalidRequest(_))
+        ));
+        assert!(matches!(
+            process_direct_connect_request(
+                &mut manager,
+                &DirectConnectRequest::Connect {
+                    hostname: long_hostname.clone(),
+                },
+                client_ip,
+            ),
+            DirectConnectAction::ReplyOnly(DirectConnectResponse::InvalidRequest(_))
+        ));
+        assert!(matches!(
+            process_direct_connect_request(
+                &mut manager,
+                &DirectConnectRequest::Pair {
+                    hostname: long_hostname,
+                    display_name: "Valid Name".to_owned(),
+                    pin: pin.clone(),
+                },
+                client_ip,
+            ),
+            DirectConnectAction::ReplyOnly(DirectConnectResponse::InvalidRequest(_))
+        ));
+
+        let long_display_name = "b".repeat(MAX_DIRECT_DISPLAY_NAME_LEN + 1);
+        assert!(matches!(
+            process_direct_connect_request(
+                &mut manager,
+                &DirectConnectRequest::Pair {
+                    hostname: "1234.client.local.".to_owned(),
+                    display_name: long_display_name,
+                    pin,
+                },
+                client_ip,
+            ),
+            DirectConnectAction::ReplyOnly(DirectConnectResponse::InvalidRequest(_))
+        ));
+        assert!(manager.client_list().is_empty());
+    }
+
+    #[test]
+    fn pin_rate_limiter_locks_out_ip_and_recovers_while_trusted_clients_connect() {
+        let mut manager = ServerSessionManager::new(None);
+        manager.session_mut().pairing_pin = "482913".to_owned();
+
+        // Pre-register a trusted client on the same IP to verify it is never blocked by PIN lockout.
+        let trusted_hostname = "trusted.client.local.".to_owned();
+        manager.update_client_connections(
+            trusted_hostname.clone(),
+            ClientConnectionsAction::AddIfMissing {
+                trusted: true,
+                manual_ips: vec![],
+            },
+        );
+
+        let ip = IpAddr::V4(Ipv4Addr::new(192, 168, 10, 42));
+        let start = Instant::now();
+        let mut limiter = PinRateLimiter::new(
+            PinRateLimiterConfig {
+                attempt_window: Duration::from_secs(60),
+                max_failures_per_ip: 3,
+                ip_cooldown: Duration::from_secs(30),
+                max_global_failures: 10,
+                global_cooldown: Duration::from_secs(30),
+                max_tracked_ips: 16,
+            },
+            start,
+        );
+
+        // First 3 wrong PIN attempts return InvalidPin.
+        for i in 0..3 {
+            let now = start + Duration::from_secs(i);
+            assert_eq!(
+                process_direct_connect_request_with_limiter(
+                    &mut manager,
+                    &DirectConnectRequest::Pair {
+                        hostname: "attacker.client.local.".to_owned(),
+                        display_name: "Attacker".to_owned(),
+                        pin: "000000".to_owned(),
+                    },
+                    ip,
+                    Some(&mut limiter),
+                    now,
+                ),
+                DirectConnectAction::ReplyOnly(DirectConnectResponse::InvalidPin)
+            );
+        }
+
+        // 4th attempt (even with the correct PIN!) is locked out with InvalidRequest + retry hint.
+        let locked_now = start + Duration::from_secs(3);
+        let locked_resp = process_direct_connect_request_with_limiter(
+            &mut manager,
+            &DirectConnectRequest::Pair {
+                hostname: "attacker.client.local.".to_owned(),
+                display_name: "Attacker".to_owned(),
+                pin: "482913".to_owned(),
+            },
+            ip,
+            Some(&mut limiter),
+            locked_now,
+        );
+        assert!(matches!(
+            locked_resp,
+            DirectConnectAction::ReplyOnly(DirectConnectResponse::InvalidRequest(ref msg))
+                if msg.contains("Retry in")
+        ));
+
+        // Meanwhile, an already-trusted client from the same IP still connects normally.
+        assert_eq!(
+            process_direct_connect_request_with_limiter(
+                &mut manager,
+                &DirectConnectRequest::Connect {
+                    hostname: trusted_hostname,
+                },
+                ip,
+                Some(&mut limiter),
+                locked_now,
+            ),
+            DirectConnectAction::StartStream {
+                hostname: "trusted.client.local.".to_owned(),
+            }
+        );
+
+        // After cooldown elapses (3rd failure at t=2s + 30s cooldown = t=32s), pairing succeeds.
+        let recovered_now = start + Duration::from_secs(33);
+        assert_eq!(
+            process_direct_connect_request_with_limiter(
+                &mut manager,
+                &DirectConnectRequest::Pair {
+                    hostname: "new.client.local.".to_owned(),
+                    display_name: "HUAWEI VR".to_owned(),
+                    pin: "482913".to_owned(),
+                },
+                ip,
+                Some(&mut limiter),
+                recovered_now,
+            ),
+            DirectConnectAction::ReplyOnly(DirectConnectResponse::PendingTrust)
+        );
+    }
+
+    #[test]
+    fn pin_rate_limiter_global_lockout_and_bounded_memory_pruning() {
+        let start = Instant::now();
+        let mut limiter = PinRateLimiter::new(
+            PinRateLimiterConfig {
+                attempt_window: Duration::from_secs(60),
+                max_failures_per_ip: 5,
+                ip_cooldown: Duration::from_secs(60),
+                max_global_failures: 4,
+                global_cooldown: Duration::from_secs(20),
+                max_tracked_ips: 3,
+            },
+            start,
+        );
+
+        // 4 failures from 4 distinct IPs trigger global lockout while keeping map bounded to 3.
+        for octet in 1u8..=4 {
+            let ip = IpAddr::V4(Ipv4Addr::new(10, 0, 0, octet));
+            let now = start + Duration::from_secs(octet as u64);
+            assert!(limiter.check_allowed(ip, now).is_ok());
+            limiter.record_failure(ip, now);
+            assert!(limiter.per_ip.len() <= 3);
+        }
+
+        // A brand-new IP is now blocked by the global cooldown.
+        let fresh_ip = IpAddr::V4(Ipv4Addr::new(10, 0, 0, 99));
+        assert!(
+            limiter
+                .check_allowed(fresh_ip, start + Duration::from_secs(5))
+                .is_err()
+        );
+
+        // After global cooldown (last failure at t=4s + 20s = t=24s), fresh IP is allowed again.
+        assert!(
+            limiter
+                .check_allowed(fresh_ip, start + Duration::from_secs(25))
+                .is_ok()
+        );
+
+        // After attempt_window expires, all stale per-IP entries are pruned.
+        assert!(
+            limiter
+                .check_allowed(fresh_ip, start + Duration::from_secs(120))
+                .is_ok()
+        );
+        assert!(limiter.per_ip.is_empty());
+    }
+
+    #[test]
+    fn oversized_frame_and_http_probe_fail_fast_over_loopback_tcp() {
+        use std::io::Write;
+        use std::net::TcpStream;
+
+        let listener = TcpListener::bind(SocketAddr::from((Ipv4Addr::LOCALHOST, 0))).unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let server_thread = thread::spawn(move || {
+            for _ in 0..2 {
+                let (mut server_conn, _) = unwrap_con(HandshakeConnection::connect_to(
+                    Duration::from_secs(2),
+                    alvr_sockets::PeerType::DirectClient(&listener),
+                ));
+                let start = Instant::now();
+                let res = server_conn
+                    .recv_with_limit::<DirectConnectRequest, DIRECT_CONNECT_MAX_FRAME_SIZE>(
+                        Duration::from_secs(2),
+                    );
+                assert!(matches!(res, Err(ConnectionError::Other(_))));
+                assert!(start.elapsed() < Duration::from_millis(200));
+            }
+        });
+
+        let mut probe_max = TcpStream::connect(addr).unwrap();
+        probe_max.write_all(&u32::MAX.to_le_bytes()).unwrap();
+        probe_max.flush().unwrap();
+
+        let mut probe_http = TcpStream::connect(addr).unwrap();
+        probe_http.write_all(b"GET / HTTP/1.1\r\n\r\n").unwrap();
+        probe_http.flush().unwrap();
+
+        server_thread.join().unwrap();
+    }
+
+    #[test]
+    fn stalled_peer_in_worker_pool_does_not_block_concurrent_valid_handshake() {
+        use std::net::TcpStream;
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let listener = TcpListener::bind(SocketAddr::from((Ipv4Addr::LOCALHOST, 0))).unwrap();
+        listener.set_nonblocking(false).expect("blocking listener");
+        let addr = listener.local_addr().unwrap();
+
+        let manager = Arc::new(Mutex::new(ServerSessionManager::new(None)));
+        let pool = DirectConnectWorkerPool::new(2, {
+            let manager = Arc::clone(&manager);
+            move |(mut conn, peer_ip): (HandshakeConnection, IpAddr)| {
+                let Ok(req) = conn
+                    .recv_with_limit::<DirectConnectRequest, DIRECT_CONNECT_MAX_FRAME_SIZE>(
+                        Duration::from_millis(400),
+                    )
+                else {
+                    return;
+                };
+                let resp = match process_direct_connect_request(&mut manager.lock(), &req, peer_ip)
+                {
+                    DirectConnectAction::ReplyOnly(resp) => resp,
+                    DirectConnectAction::StartStream { .. } => DirectConnectResponse::Accepted,
+                };
+                let _ = conn.send(&resp);
+            }
+        });
+
+        let stop = Arc::new(AtomicBool::new(false));
+        let accept_thread = thread::spawn({
+            let stop = Arc::clone(&stop);
+            move || {
+                // Accept 2 connections: first stalls, second is a valid CheckStatus request.
+                for _ in 0..2 {
+                    let (conn, peer_ip) = unwrap_con(HandshakeConnection::connect_to(
+                        Duration::from_secs(2),
+                        alvr_sockets::PeerType::DirectClient(&listener),
+                    ));
+                    assert!(pool.try_dispatch((conn, peer_ip)).is_ok());
+                }
+                while !stop.load(Ordering::Relaxed) {
+                    thread::sleep(Duration::from_millis(10));
+                }
+                pool.shutdown();
+            }
+        });
+
+        // 1. Open a stalled TCP connection that never sends any bytes.
+        let _stalled = TcpStream::connect(addr).unwrap();
+        thread::sleep(Duration::from_millis(20));
+
+        // 2. Immediately perform a valid handshake concurrently; it must complete far faster
+        //    than the stalled peer's 400ms read timeout.
+        let start = Instant::now();
+        let (mut valid_client, _) = unwrap_con(HandshakeConnection::connect_direct(
+            Duration::from_secs(1),
+            Duration::from_secs(1),
+            addr,
+        ));
+        valid_client
+            .send(&DirectConnectRequest::CheckStatus {
+                hostname: "valid.client.local.".to_owned(),
+            })
+            .unwrap();
+        let resp: DirectConnectResponse = unwrap_con(valid_client.recv(Duration::from_secs(1)));
+        assert_eq!(resp, DirectConnectResponse::PinRequired);
+        assert!(
+            start.elapsed() < Duration::from_millis(250),
+            "valid handshake was delayed by stalled peer: {:?}",
+            start.elapsed()
+        );
+
+        stop.store(true, Ordering::Relaxed);
+        accept_thread.join().unwrap();
+    }
+
+    #[test]
+    fn worker_pool_saturation_drops_excess_connections_while_active_handshakes_complete() {
+        use std::io::Read;
+        use std::net::TcpStream;
+        use std::sync::Barrier;
+
+        let listener = TcpListener::bind(SocketAddr::from((Ipv4Addr::LOCALHOST, 0))).unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let workers_busy = Arc::new(Barrier::new(3)); // 2 workers + main test thread
+        let release_workers = Arc::new(Barrier::new(3));
+        let pool = DirectConnectWorkerPool::new(2, {
+            let workers_busy = Arc::clone(&workers_busy);
+            let release_workers = Arc::clone(&release_workers);
+            move |(mut conn, _peer_ip): (HandshakeConnection, IpAddr)| {
+                workers_busy.wait();
+                release_workers.wait();
+                let Ok(req) = conn
+                    .recv_with_limit::<DirectConnectRequest, DIRECT_CONNECT_MAX_FRAME_SIZE>(
+                        Duration::from_secs(2),
+                    )
+                else {
+                    return;
+                };
+                if matches!(req, DirectConnectRequest::CheckStatus { .. }) {
+                    let _ = conn.send(&DirectConnectResponse::PinRequired);
+                }
+            }
+        });
+
+        let dispatch_results = Arc::new(Mutex::new(Vec::new()));
+        let accept_thread = thread::spawn({
+            let dispatch_results = Arc::clone(&dispatch_results);
+            move || {
+                for _ in 0..3 {
+                    let (conn, peer_ip) = unwrap_con(HandshakeConnection::connect_to(
+                        Duration::from_secs(2),
+                        alvr_sockets::PeerType::DirectClient(&listener),
+                    ));
+                    let accepted = pool.try_dispatch((conn, peer_ip)).is_ok();
+                    dispatch_results.lock().push(accepted);
+                }
+                pool
+            }
+        });
+
+        // Saturate both worker slots.
+        let (mut active1, _) = unwrap_con(HandshakeConnection::connect_direct(
+            Duration::from_secs(1),
+            Duration::from_secs(2),
+            addr,
+        ));
+        let (mut active2, _) = unwrap_con(HandshakeConnection::connect_direct(
+            Duration::from_secs(1),
+            Duration::from_secs(2),
+            addr,
+        ));
+        workers_busy.wait();
+
+        // 3rd simultaneous connection exceeds worker capacity and must be dropped/closed promptly.
+        let mut excess = TcpStream::connect(addr).unwrap();
+        excess
+            .set_read_timeout(Some(Duration::from_secs(1)))
+            .unwrap();
+        let mut buf = [0u8; 1];
+        let excess_read = excess.read(&mut buf);
+        assert!(
+            matches!(excess_read, Ok(0)) || excess_read.is_err(),
+            "excess connection should be closed immediately when worker pool is saturated"
+        );
+
+        // Release the two active workers and confirm both valid handshakes complete normally.
+        release_workers.wait();
+        for client in [&mut active1, &mut active2] {
+            client
+                .send(&DirectConnectRequest::CheckStatus {
+                    hostname: "active.client.local.".to_owned(),
+                })
+                .unwrap();
+            let resp: DirectConnectResponse = unwrap_con(client.recv(Duration::from_secs(2)));
+            assert_eq!(resp, DirectConnectResponse::PinRequired);
+        }
+
+        let pool = accept_thread.join().unwrap();
+        assert_eq!(*dispatch_results.lock(), vec![true, true, false]);
+        pool.shutdown();
     }
 }

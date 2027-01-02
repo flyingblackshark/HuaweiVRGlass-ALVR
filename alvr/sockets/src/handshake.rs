@@ -2,11 +2,15 @@ use crate::{
     CLIENT_PORT, SERVER_PORT,
     tcp::{accept_from_server, bind, connect_to_client},
 };
-use alvr_common::{ConResult, HandleTryAgain, ToCon, anyhow::Result, con_bail};
+use alvr_common::{
+    ConResult, HandleTryAgain, ToCon,
+    anyhow::{Result, bail},
+    con_bail,
+};
 use bincode::config;
 use serde::{Serialize, de::DeserializeOwned};
 use std::{
-    io::{Read, Write},
+    io::{self, Read, Write},
     mem,
     net::{IpAddr, SocketAddr, TcpListener, TcpStream},
     time::{Duration, Instant},
@@ -14,6 +18,60 @@ use std::{
 
 // This corresponds to the length of the payload
 const FRAMED_PREFIX_LENGTH: usize = mem::size_of::<u32>();
+
+/// Default maximum handshake frame payload size (1 MiB), large enough for post-trust
+/// `StreamConfigPacket` payloads while preventing unbounded memory allocation.
+pub const DEFAULT_MAX_HANDSHAKE_FRAME_SIZE: usize = 1024 * 1024;
+
+/// Tight maximum frame payload size (8 KiB) for unauthenticated `DirectConnectRequest` frames.
+pub const DIRECT_CONNECT_MAX_FRAME_SIZE: usize = 8 * 1024;
+
+struct ReadTimeoutGuard<'a> {
+    socket: &'a mut TcpStream,
+    original_timeout: Option<Duration>,
+}
+
+impl<'a> ReadTimeoutGuard<'a> {
+    fn new(socket: &'a mut TcpStream) -> Self {
+        let original_timeout = socket.read_timeout().ok().flatten();
+        Self {
+            socket,
+            original_timeout,
+        }
+    }
+}
+
+impl Drop for ReadTimeoutGuard<'_> {
+    fn drop(&mut self) {
+        let _ = self.socket.set_read_timeout(self.original_timeout);
+    }
+}
+
+fn read_exact_with_deadline(
+    socket: &mut TcpStream,
+    buf: &mut [u8],
+    deadline: Instant,
+) -> ConResult<()> {
+    let mut cursor = 0;
+
+    while cursor < buf.len() {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return alvr_common::try_again();
+        }
+
+        socket.set_read_timeout(Some(remaining)).to_con()?;
+
+        match socket.read(&mut buf[cursor..]) {
+            Ok(0) => con_bail!("Connection closed by peer"),
+            Ok(count) => cursor += count,
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e).handle_try_again(),
+        }
+    }
+
+    Ok(())
+}
 
 fn framed_send<S: Serialize>(
     socket: &mut TcpStream,
@@ -23,66 +81,42 @@ fn framed_send<S: Serialize>(
     buffer.resize(FRAMED_PREFIX_LENGTH, 0);
 
     let encoded_size = bincode::serde::encode_into_std_write(packet, buffer, config::standard())?;
+    let Ok(encoded_size_u32) = u32::try_from(encoded_size) else {
+        bail!("Handshake frame size {encoded_size} exceeds u32::MAX");
+    };
 
-    buffer[0..FRAMED_PREFIX_LENGTH].copy_from_slice(&(encoded_size as u32).to_le_bytes());
+    buffer[0..FRAMED_PREFIX_LENGTH].copy_from_slice(&encoded_size_u32.to_le_bytes());
 
     socket.write_all(buffer)?;
 
     Ok(())
 }
 
-fn framed_recv<R: DeserializeOwned>(
+fn framed_recv<R: DeserializeOwned, const MAX_PAYLOAD_SIZE: usize>(
     socket: &mut TcpStream,
-    buffer: &mut Vec<u8>,
-    recv_cursor: &mut Option<usize>,
     timeout: Duration,
 ) -> ConResult<R> {
     let deadline = Instant::now() + timeout;
+    let timeout_guard = ReadTimeoutGuard::new(socket);
 
-    let recv_cursor_ref = if let Some(cursor) = recv_cursor {
-        cursor
-    } else {
-        let mut payload_size_bytes = [0; FRAMED_PREFIX_LENGTH];
+    let mut payload_size_bytes = [0u8; FRAMED_PREFIX_LENGTH];
+    read_exact_with_deadline(timeout_guard.socket, &mut payload_size_bytes, deadline)?;
 
-        loop {
-            let count = socket.peek(&mut payload_size_bytes).handle_try_again()?;
-            if count == FRAMED_PREFIX_LENGTH {
-                break;
-            } else if count == 0 {
-                con_bail!("Connection closed by peer");
-            } else if Instant::now() > deadline {
-                return alvr_common::try_again();
-            }
-        }
-
-        let size = FRAMED_PREFIX_LENGTH + u32::from_le_bytes(payload_size_bytes) as usize;
-        buffer.resize(size, 0);
-
-        recv_cursor.insert(0)
-    };
-
-    loop {
-        let count = socket
-            .read(&mut buffer[*recv_cursor_ref..])
-            .handle_try_again()?;
-        if count == 0 {
-            con_bail!("Connection closed by peer");
-        }
-
-        *recv_cursor_ref += count;
-
-        if *recv_cursor_ref == buffer.len() {
-            break;
-        } else if Instant::now() > deadline {
-            return alvr_common::try_again();
-        }
+    let payload_size = u32::from_le_bytes(payload_size_bytes) as usize;
+    if payload_size > MAX_PAYLOAD_SIZE {
+        con_bail!(
+            "Handshake frame size {payload_size} exceeds maximum allowed {MAX_PAYLOAD_SIZE} bytes"
+        );
     }
 
-    let (packet, _) =
-        bincode::serde::decode_from_slice(&buffer[FRAMED_PREFIX_LENGTH..], config::standard())
-            .to_con()?;
+    let mut payload = vec![0u8; payload_size];
+    read_exact_with_deadline(timeout_guard.socket, &mut payload, deadline)?;
 
-    *recv_cursor = None;
+    let (packet, _) = bincode::serde::decode_from_slice(
+        &payload,
+        config::standard().with_limit::<MAX_PAYLOAD_SIZE>(),
+    )
+    .to_con()?;
 
     Ok(packet)
 }
@@ -145,6 +179,121 @@ impl HandshakeConnection {
     }
 
     pub fn recv<R: DeserializeOwned>(&mut self, timeout: Duration) -> ConResult<R> {
-        framed_recv(&mut self.inner, &mut vec![], &mut None, timeout)
+        self.recv_with_limit::<R, DEFAULT_MAX_HANDSHAKE_FRAME_SIZE>(timeout)
+    }
+
+    pub fn recv_with_limit<R: DeserializeOwned, const MAX_PAYLOAD_SIZE: usize>(
+        &mut self,
+        timeout: Duration,
+    ) -> ConResult<R> {
+        framed_recv::<R, MAX_PAYLOAD_SIZE>(&mut self.inner, timeout)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use alvr_common::ConnectionError;
+    use std::net::Ipv4Addr;
+
+    fn connected_handshake_pair() -> (TcpStream, HandshakeConnection) {
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let addr = listener.local_addr().unwrap();
+        let client = TcpStream::connect(addr).unwrap();
+        let (server, _) = listener.accept().unwrap();
+        client.set_nodelay(true).unwrap();
+        server.set_nodelay(true).unwrap();
+        server
+            .set_read_timeout(Some(Duration::from_secs(1)))
+            .unwrap();
+        (client, HandshakeConnection { inner: server })
+    }
+
+    #[test]
+    fn rejects_u32_max_prefix_immediately_without_allocating() {
+        let (mut client, mut server) = connected_handshake_pair();
+        client.write_all(&u32::MAX.to_le_bytes()).unwrap();
+        client.flush().unwrap();
+
+        let start = Instant::now();
+        let res =
+            server.recv_with_limit::<String, DIRECT_CONNECT_MAX_FRAME_SIZE>(Duration::from_secs(2));
+        assert!(matches!(res, Err(ConnectionError::Other(_))));
+        assert!(start.elapsed() < Duration::from_millis(200));
+    }
+
+    #[test]
+    fn rejects_http_probe_prefix_immediately() {
+        let (mut client, mut server) = connected_handshake_pair();
+        client.write_all(b"GET / HTTP/1.1\r\n\r\n").unwrap();
+        client.flush().unwrap();
+
+        let start = Instant::now();
+        let res =
+            server.recv_with_limit::<String, DIRECT_CONNECT_MAX_FRAME_SIZE>(Duration::from_secs(2));
+        assert!(matches!(res, Err(ConnectionError::Other(_))));
+        assert!(start.elapsed() < Duration::from_millis(200));
+    }
+
+    fn unwrap_con<T>(res: ConResult<T>) -> T {
+        res.unwrap_or_else(|e| panic!("unexpected connection error: {e}"))
+    }
+
+    #[test]
+    fn enforces_custom_per_call_frame_limit() {
+        let (client, mut server) = connected_handshake_pair();
+        let mut client_conn = HandshakeConnection { inner: client };
+        let small = "hello".to_owned();
+        client_conn.send(&small).unwrap();
+        let received: String =
+            unwrap_con(server.recv_with_limit::<String, 64>(Duration::from_secs(1)));
+        assert_eq!(received, small);
+
+        // Oversized payload for 64-byte cap fails, while larger cap succeeds on a fresh stream.
+        let large = "x".repeat(128);
+        client_conn.send(&large).unwrap();
+        let err = server.recv_with_limit::<String, 64>(Duration::from_secs(1));
+        assert!(matches!(err, Err(ConnectionError::Other(_))));
+
+        let (client2, mut server2) = connected_handshake_pair();
+        let mut client_conn2 = HandshakeConnection { inner: client2 };
+        client_conn2.send(&large).unwrap();
+        let received_large: String = unwrap_con(server2.recv(Duration::from_secs(1)));
+        assert_eq!(received_large, large);
+    }
+
+    #[test]
+    fn enforces_bincode_deserialization_limit_on_crafted_payload() {
+        let (mut client, mut server) = connected_handshake_pair();
+        // bincode standard() encodes String length as a varint: 253 followed by u64::MAX
+        // (9 bytes total on the wire, well under 64 bytes, but claiming huge allocation).
+        let mut crafted_payload = vec![253u8];
+        crafted_payload.extend_from_slice(&u64::MAX.to_le_bytes());
+
+        let mut frame = Vec::new();
+        frame.extend_from_slice(&(crafted_payload.len() as u32).to_le_bytes());
+        frame.extend_from_slice(&crafted_payload);
+        client.write_all(&frame).unwrap();
+        client.flush().unwrap();
+
+        let res = server.recv_with_limit::<String, 64>(Duration::from_secs(1));
+        assert!(matches!(res, Err(ConnectionError::Other(_))));
+    }
+
+    #[test]
+    fn partial_prefix_times_out_cleanly_within_deadline() {
+        let (mut client, mut server) = connected_handshake_pair();
+        // Send only 2 bytes of the 4-byte length prefix and stall.
+        client.write_all(&[0x05, 0x00]).unwrap();
+        client.flush().unwrap();
+
+        let timeout = Duration::from_millis(80);
+        let start = Instant::now();
+        let res = server.recv_with_limit::<String, DIRECT_CONNECT_MAX_FRAME_SIZE>(timeout);
+        let elapsed = start.elapsed();
+
+        assert!(matches!(res, Err(ConnectionError::TryAgain(_))));
+        assert!(elapsed >= Duration::from_millis(50));
+        assert!(elapsed < Duration::from_millis(500));
     }
 }
