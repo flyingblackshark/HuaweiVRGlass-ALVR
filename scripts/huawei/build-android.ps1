@@ -80,22 +80,16 @@ try {
 
     rustup target add armv7-linux-androideabi
 
-    if (-not (Get-Command cargo-apk -ErrorAction SilentlyContinue)) {
-        if ($SkipToolInstall) {
-            throw '未安装 cargo-apk；请去掉 -SkipToolInstall 后重试。'
-        }
-        cargo install --git https://github.com/zarik5/cargo-apk cargo-apk --locked
-    }
-
     $buildArguments = @('xtask', 'build-client', '--huawei')
     if ($Configuration -eq 'Release') {
         $buildArguments += '--distribution'
     }
     cargo @buildArguments
 
-    $sourceApk = Join-Path $repoRoot 'build\alvr_client_android\alvr_client_android.apk'
-    if (-not (Test-Path -LiteralPath $sourceApk -PathType Leaf)) {
-        throw "构建结束但未找到 APK：$sourceApk"
+    $cargoProfileDir = if ($Configuration -eq 'Release') { 'distribution-huawei' } else { 'debug' }
+    $nativeLibrary = Join-Path $repoRoot "target\armv7-linux-androideabi\$cargoProfileDir\libalvr_client_openxr.so"
+    if (-not (Test-Path -LiteralPath $nativeLibrary -PathType Leaf)) {
+        throw "构建结束但未找到原生库：$nativeLibrary"
     }
 
     $bridgeJar = Join-Path $projectRoot 'sdk\hvrsdk-openxr-3.5.0.79\sdkDemo\HVRSDK_XrDemo\libs\hvrbridge.jar'
@@ -112,9 +106,8 @@ try {
         throw "华为 hvrprompt.aar 校验失败：期望 $expectedPromptHash，实际 $actualPromptHash"
     }
 
+    $sourceApk = Join-Path $repoRoot 'build\alvr_client_android\alvr_client_android.apk'
     $keystore = Join-Path $repoRoot 'build\alvr_client_android\debug.keystore'
-    $cargoProfileDir = if ($Configuration -eq 'Release') { 'distribution-huawei' } else { 'debug' }
-    $nativeLibrary = Join-Path $repoRoot "target\armv7-linux-androideabi\$cargoProfileDir\libalvr_client_openxr.so"
     $loaderLibrary = Join-Path $repoRoot 'deps\android_openxr\armeabi-v7a\libopenxr_loader_huawei.so'
     & (Join-Path $PSScriptRoot 'package-huawei-activity.ps1') `
         -NativeLibrary $nativeLibrary `
@@ -126,6 +119,10 @@ try {
         -NdkRoot $ndkRoot `
         -JavaHome $javaHome `
         -Keystore $keystore
+
+    if (-not (Test-Path -LiteralPath $sourceApk -PathType Leaf)) {
+        throw "打包结束但未找到 APK：$sourceApk"
+    }
 
     $artifacts = Join-Path $projectRoot 'artifacts'
     New-Item -ItemType Directory -Path $artifacts -Force | Out-Null
