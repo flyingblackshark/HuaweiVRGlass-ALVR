@@ -835,6 +835,7 @@ fn connection_pipeline(
 
     let maybe_streaming_caps =
         if let ClientConnectionResult::ConnectionAccepted(info) = connection_result {
+            ctx.set_client_platform(&info.platform_string);
             session_manager_lock.update_client_connections(
                 client_hostname.clone(),
                 ClientConnectionsAction::SetDisplayName(info.platform_string),
@@ -1177,7 +1178,7 @@ fn connection_pipeline(
 
     let (video_channel_sender, video_channel_receiver) =
         std::sync::mpsc::sync_channel(initial_settings.connection.max_queued_server_video_frames);
-    *ctx.video_channel_sender.lock() = Some(video_channel_sender);
+    ctx.start_video_session(video_channel_sender);
     let video_send_thread = thread::spawn({
         let ctx = Arc::clone(&ctx);
         let client_hostname = client_hostname.clone();
@@ -1779,7 +1780,7 @@ fn connection_pipeline(
     dbg_connection!("connection_pipeline: Begin connection shutdown");
 
     // This requests shutdown from threads
-    *ctx.video_channel_sender.lock() = None;
+    ctx.reset_video_session();
     *ctx.haptics_sender.lock() = None;
     *ctx.control_sender.lock() = None;
 

@@ -110,6 +110,7 @@ pub fn huawei_vr_glass_modifiers() -> Vec<PresetModifier> {
             "session_settings.connection.max_queued_server_video_frames",
             "1",
         ),
+        bool_modifier("session_settings.connection.avoid_video_glitching", true),
     ]
 }
 
@@ -156,6 +157,7 @@ fn default_device_modifiers() -> Vec<PresetModifier> {
             "session_settings.connection.max_queued_server_video_frames",
             "1024",
         ),
+        bool_modifier("session_settings.connection.avoid_video_glitching", false),
     ]
 }
 
@@ -253,6 +255,8 @@ mod tests {
         }
 
         let updated: SessionConfig = serde_json::from_value(session_json).unwrap();
-        assert_huawei_vr_glass_profile(&updated.to_settings());
+        let updated_settings = updated.to_settings();
+        assert_huawei_vr_glass_profile(&updated_settings);
+        assert!(updated_settings.connection.avoid_video_glitching);
     }
 }

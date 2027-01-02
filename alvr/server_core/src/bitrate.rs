@@ -129,6 +129,11 @@ impl BitrateManager {
         self.packet_bytes_history.push_back((timestamp, size_bytes));
     }
 
+    #[cfg(test)]
+    pub(crate) fn packet_bytes_history_len(&self) -> usize {
+        self.packet_bytes_history.len()
+    }
+
     // decoder_latency is used to learn a suitable maximum bitrate bound to avoid decoder runaway
     // latency
     pub fn report_frame_latencies(

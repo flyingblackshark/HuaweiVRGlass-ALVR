@@ -118,6 +118,96 @@ pub struct ConnectionContext {
     clients_to_be_removed: Mutex<HashSet<String>>,
     video_channel_sender: Mutex<Option<SyncSender<VideoPacket>>>,
     haptics_sender: Mutex<Option<StreamSender<Haptics>>>,
+    stream_corrupted: AtomicBool,
+    enforce_idr_recovery: AtomicBool,
+}
+
+fn is_huawei_vr_glass_platform(platform_string: &str) -> bool {
+    platform_string == alvr_system_info::Platform::HuaweiVrGlass.to_string()
+}
+
+impl ConnectionContext {
+    pub(crate) fn set_client_platform(&self, platform_string: &str) {
+        self.enforce_idr_recovery.store(
+            is_huawei_vr_glass_platform(platform_string),
+            Ordering::SeqCst,
+        );
+    }
+
+    pub(crate) fn start_video_session(&self, video_channel_sender: SyncSender<VideoPacket>) {
+        let mut sender_guard = self.video_channel_sender.lock();
+        self.stream_corrupted.store(true, Ordering::SeqCst);
+        *sender_guard = Some(video_channel_sender);
+    }
+
+    pub(crate) fn reset_video_session(&self) {
+        let mut sender_guard = self.video_channel_sender.lock();
+        *sender_guard = None;
+        self.stream_corrupted.store(true, Ordering::SeqCst);
+        self.enforce_idr_recovery.store(false, Ordering::SeqCst);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn send_video_nal_to_sender(
+        &self,
+        sender: &SyncSender<VideoPacket>,
+        timestamp: Duration,
+        global_view_params: [ViewParams; 2],
+        foveation_center_shifts: Option<[[f32; 2]; 2]>,
+        is_idr: bool,
+        nal_buffer: Vec<u8>,
+        avoid_video_glitching: bool,
+    ) {
+        let buffer_size = nal_buffer.len();
+        let suppress_orphan_p_frames =
+            avoid_video_glitching || self.enforce_idr_recovery.load(Ordering::SeqCst);
+        let should_send =
+            is_idr || !self.stream_corrupted.load(Ordering::SeqCst) || !suppress_orphan_p_frames;
+
+        if should_send {
+            if let Some(mirror_sender) = &*self.video_mirror_sender.lock() {
+                mirror_sender.send(nal_buffer.clone()).ok();
+            }
+
+            if let Some(file) = &mut *self.video_recording_file.lock() {
+                file.write_all(&nal_buffer).ok();
+            }
+
+            match sender.try_send(VideoPacket {
+                header: VideoPacketHeader {
+                    timestamp,
+                    global_view_params,
+                    foveation_center_shifts,
+                    is_idr,
+                },
+                payload: nal_buffer,
+            }) {
+                Ok(()) => {
+                    if is_idr {
+                        self.stream_corrupted.store(false, Ordering::SeqCst);
+                    }
+
+                    if let Some(stats) = &mut *self.statistics_manager.write() {
+                        let encoder_latency = stats.report_frame_encoded(timestamp, buffer_size);
+
+                        self.bitrate_manager.lock().report_frame_encoded(
+                            timestamp,
+                            encoder_latency,
+                            buffer_size,
+                        );
+                    }
+                }
+                Err(TrySendError::Full(_)) => {
+                    self.stream_corrupted.store(true, Ordering::SeqCst);
+                    self.events_sender.send(ServerCoreEvent::RequestIDR).ok();
+                    warn!("Dropping video packet. Reason: Can't push to network");
+                }
+                Err(TrySendError::Disconnected(_)) => {}
+            }
+        } else {
+            warn!("Dropping video packet. Reason: Waiting for IDR frame");
+        }
+    }
 }
 
 pub fn create_recording_file(connection_context: &ConnectionContext, settings: &Settings) {
@@ -242,6 +332,8 @@ impl ServerCoreContext {
             clients_to_be_removed: Mutex::new(HashSet::new()),
             video_channel_sender: Mutex::new(None),
             haptics_sender: Mutex::new(None),
+            stream_corrupted: AtomicBool::new(true),
+            enforce_idr_recovery: AtomicBool::new(false),
         });
 
         let webserver_runtime = Runtime::new().unwrap();
@@ -447,85 +539,41 @@ impl ServerCoreContext {
     ) {
         dbg_server_core!("send_video_nal");
 
-        // start in the corrupts state, the client didn't receive the initial IDR yet.
-        static STREAM_CORRUPTED: AtomicBool = AtomicBool::new(true);
         static LAST_IDR_INSTANT: LazyLock<Mutex<Instant>> =
             LazyLock::new(|| Mutex::new(Instant::now()));
 
         if let Some(sender) = &*self.connection_context.video_channel_sender.lock() {
-            let buffer_size = nal_buffer.len();
+            let avoid_video_glitching = {
+                let session_manager = SESSION_MANAGER.read();
+                let settings = session_manager.settings();
 
-            if is_idr {
-                STREAM_CORRUPTED.store(false, Ordering::SeqCst);
-            }
-
-            if let Switch::Enabled(config) = &SESSION_MANAGER
-                .read()
-                .settings()
-                .extra
-                .capture
-                .rolling_video_files
-                && Instant::now()
-                    > *LAST_IDR_INSTANT.lock() + Duration::from_secs(config.duration_s)
-            {
-                self.connection_context
-                    .events_sender
-                    .send(ServerCoreEvent::RequestIDR)
-                    .ok();
-
-                if is_idr {
-                    create_recording_file(
-                        &self.connection_context,
-                        SESSION_MANAGER.read().settings(),
-                    );
-                    *LAST_IDR_INSTANT.lock() = Instant::now();
-                }
-            }
-
-            if !STREAM_CORRUPTED.load(Ordering::SeqCst)
-                || !SESSION_MANAGER
-                    .read()
-                    .settings()
-                    .connection
-                    .avoid_video_glitching
-            {
-                if let Some(sender) = &*self.connection_context.video_mirror_sender.lock() {
-                    sender.send(nal_buffer.clone()).ok();
-                }
-
-                if let Some(file) = &mut *self.connection_context.video_recording_file.lock() {
-                    file.write_all(&nal_buffer).ok();
-                }
-
-                let sender_result = sender.try_send(VideoPacket {
-                    header: VideoPacketHeader {
-                        timestamp,
-                        global_view_params,
-                        foveation_center_shifts,
-                        is_idr,
-                    },
-                    payload: nal_buffer,
-                });
-                if matches!(sender_result, Err(TrySendError::Full(_))) {
-                    STREAM_CORRUPTED.store(true, Ordering::SeqCst);
+                if let Switch::Enabled(config) = &settings.extra.capture.rolling_video_files
+                    && Instant::now()
+                        > *LAST_IDR_INSTANT.lock() + Duration::from_secs(config.duration_s)
+                {
                     self.connection_context
                         .events_sender
                         .send(ServerCoreEvent::RequestIDR)
                         .ok();
-                    warn!("Dropping video packet. Reason: Can't push to network");
+
+                    if is_idr {
+                        create_recording_file(&self.connection_context, settings);
+                        *LAST_IDR_INSTANT.lock() = Instant::now();
+                    }
                 }
-            } else {
-                warn!("Dropping video packet. Reason: Waiting for IDR frame");
-            }
 
-            if let Some(stats) = &mut *self.connection_context.statistics_manager.write() {
-                let encoder_latency = stats.report_frame_encoded(timestamp, buffer_size);
+                settings.connection.avoid_video_glitching
+            };
 
-                self.connection_context
-                    .bitrate_manager
-                    .lock()
-                    .report_frame_encoded(timestamp, encoder_latency, buffer_size);
-            }
+            self.connection_context.send_video_nal_to_sender(
+                sender,
+                timestamp,
+                global_view_params,
+                foveation_center_shifts,
+                is_idr,
+                nal_buffer,
+                avoid_video_glitching,
+            );
         }
     }
 
@@ -653,5 +701,274 @@ impl Drop for ServerCoreContext {
         if !cfg!(target_os = "linux") {
             self.webserver_runtime.take();
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use alvr_system_info::Platform;
+
+    fn test_connection_context() -> (ConnectionContext, mpsc::Receiver<ServerCoreEvent>) {
+        let (events_sender, events_receiver) = mpsc::channel();
+        let ctx = ConnectionContext {
+            events_sender,
+            statistics_manager: RwLock::new(Some(StatisticsManager::new(
+                16,
+                Duration::from_secs_f32(1.0 / 70.0),
+                0.0,
+            ))),
+            bitrate_manager: Mutex::new(BitrateManager::new(16, 70.0)),
+            tracking_manager: RwLock::new(TrackingManager::new(16)),
+            decoder_config: Mutex::new(None),
+            control_sender: Mutex::new(None),
+            video_mirror_sender: Mutex::new(None),
+            video_recording_file: Mutex::new(None),
+            connection_threads: Mutex::new(Vec::new()),
+            clients_to_be_removed: Mutex::new(HashSet::new()),
+            video_channel_sender: Mutex::new(None),
+            haptics_sender: Mutex::new(None),
+            stream_corrupted: AtomicBool::new(true),
+            enforce_idr_recovery: AtomicBool::new(false),
+        };
+        (ctx, events_receiver)
+    }
+
+    fn send_test_nal(
+        ctx: &ConnectionContext,
+        ts_ms: u64,
+        is_idr: bool,
+        payload: Vec<u8>,
+        avoid_video_glitching: bool,
+    ) {
+        if let Some(sender) = &*ctx.video_channel_sender.lock() {
+            ctx.send_video_nal_to_sender(
+                sender,
+                Duration::from_millis(ts_ms),
+                [ViewParams::DUMMY; 2],
+                None,
+                is_idr,
+                payload,
+                avoid_video_glitching,
+            );
+        }
+    }
+
+    fn count_idr_requests(events_receiver: &mpsc::Receiver<ServerCoreEvent>) -> usize {
+        let mut count = 0;
+        while let Ok(event) = events_receiver.try_recv() {
+            if matches!(event, ServerCoreEvent::RequestIDR) {
+                count += 1;
+            }
+        }
+        count
+    }
+
+    #[test]
+    fn huawei_session_suppresses_orphan_p_frames_after_full_queue_until_idr_enqueued() {
+        let (ctx, events_rx) = test_connection_context();
+        let (video_tx, video_rx) = mpsc::sync_channel(1);
+
+        ctx.set_client_platform(&Platform::HuaweiVrGlass.to_string());
+        ctx.start_video_session(video_tx);
+
+        // Initial IDR succeeds and marks stream healthy.
+        send_test_nal(&ctx, 1, true, vec![1; 100], false);
+        assert!(!ctx.stream_corrupted.load(Ordering::SeqCst));
+        let pkt = video_rx.try_recv().expect("initial IDR should be queued");
+        assert!(pkt.header.is_idr);
+
+        // Fill the 1-frame queue with P-frame #1.
+        send_test_nal(&ctx, 2, false, vec![2; 50], false);
+        assert!(!ctx.stream_corrupted.load(Ordering::SeqCst));
+
+        // P-frame #2 hits TrySendError::Full -> marks stream corrupted and requests IDR.
+        send_test_nal(&ctx, 3, false, vec![3; 60], false);
+        assert!(ctx.stream_corrupted.load(Ordering::SeqCst));
+        assert_eq!(count_idr_requests(&events_rx), 1);
+
+        // Drain the queued P-frame #1 so the queue has room again.
+        let pkt = video_rx.try_recv().expect("P-frame #1 should be queued");
+        assert_eq!(pkt.header.timestamp, Duration::from_millis(2));
+
+        // Subsequent P-frame #3 must be suppressed before try_send even though queue is empty.
+        send_test_nal(&ctx, 4, false, vec![4; 70], false);
+        assert!(video_rx.try_recv().is_err());
+        assert!(ctx.stream_corrupted.load(Ordering::SeqCst));
+
+        // Next IDR succeeds, clears stream_corrupted, and allows subsequent P-frames.
+        send_test_nal(&ctx, 5, true, vec![5; 120], false);
+        assert!(!ctx.stream_corrupted.load(Ordering::SeqCst));
+        let pkt = video_rx.try_recv().expect("recovery IDR should be queued");
+        assert!(pkt.header.is_idr);
+        assert_eq!(pkt.header.timestamp, Duration::from_millis(5));
+
+        send_test_nal(&ctx, 6, false, vec![6; 40], false);
+        let pkt = video_rx
+            .try_recv()
+            .expect("P-frame after recovery IDR should be queued");
+        assert!(!pkt.header.is_idr);
+        assert_eq!(pkt.header.timestamp, Duration::from_millis(6));
+    }
+
+    #[test]
+    fn dropped_idr_on_full_queue_keeps_stream_corrupted_and_requests_another_idr() {
+        let (ctx, events_rx) = test_connection_context();
+        let (video_tx, video_rx) = mpsc::sync_channel(1);
+
+        ctx.set_client_platform(&Platform::HuaweiVrGlass.to_string());
+        ctx.start_video_session(video_tx);
+
+        // Occupy the single queue slot with an initial IDR.
+        send_test_nal(&ctx, 1, true, vec![1; 100], false);
+        assert!(!ctx.stream_corrupted.load(Ordering::SeqCst));
+
+        // Next IDR overflows the full queue -> must stay corrupted and request another IDR.
+        send_test_nal(&ctx, 2, true, vec![2; 110], false);
+        assert!(ctx.stream_corrupted.load(Ordering::SeqCst));
+        assert_eq!(count_idr_requests(&events_rx), 1);
+
+        // Drain the first packet; stream is still corrupted, so P-frame is dropped.
+        let _ = video_rx.try_recv().unwrap();
+        send_test_nal(&ctx, 3, false, vec![3; 50], false);
+        assert!(video_rx.try_recv().is_err());
+
+        // Another IDR while queue is still empty succeeds and clears stream_corrupted.
+        send_test_nal(&ctx, 4, true, vec![4; 90], false);
+        assert!(!ctx.stream_corrupted.load(Ordering::SeqCst));
+        let pkt = video_rx.try_recv().expect("retry IDR should be queued");
+        assert_eq!(pkt.header.timestamp, Duration::from_millis(4));
+    }
+
+    #[test]
+    fn disconnect_and_reconnect_resets_corruption_and_recomputes_platform_policy() {
+        let (ctx, _events_rx) = test_connection_context();
+
+        // Session 1: Huawei client becomes healthy after initial IDR.
+        let (video_tx_1, video_rx_1) = mpsc::sync_channel(1);
+        ctx.set_client_platform(&Platform::HuaweiVrGlass.to_string());
+        ctx.start_video_session(video_tx_1);
+        assert!(ctx.enforce_idr_recovery.load(Ordering::SeqCst));
+        assert!(ctx.stream_corrupted.load(Ordering::SeqCst));
+
+        send_test_nal(&ctx, 1, true, vec![1; 100], false);
+        assert!(!ctx.stream_corrupted.load(Ordering::SeqCst));
+        let _ = video_rx_1.try_recv().unwrap();
+
+        // Teardown resets stream_corrupted to true and clears enforce_idr_recovery.
+        ctx.reset_video_session();
+        assert!(ctx.stream_corrupted.load(Ordering::SeqCst));
+        assert!(!ctx.enforce_idr_recovery.load(Ordering::SeqCst));
+
+        // Session 2: Reconnect as Quest 3 -> starts corrupted with enforce_idr_recovery false.
+        let (video_tx_2, video_rx_2) = mpsc::sync_channel(1);
+        ctx.set_client_platform(&Platform::Quest3.to_string());
+        ctx.start_video_session(video_tx_2);
+        assert!(ctx.stream_corrupted.load(Ordering::SeqCst));
+        assert!(!ctx.enforce_idr_recovery.load(Ordering::SeqCst));
+
+        // With avoid_video_glitching = false, Quest 3 can still forward P-frames.
+        send_test_nal(&ctx, 2, false, vec![2; 50], false);
+        assert!(video_rx_2.try_recv().is_ok());
+
+        // Session 3: Reconnect as Huawei -> starts corrupted and gates P-frames until IDR.
+        ctx.reset_video_session();
+        let (video_tx_3, video_rx_3) = mpsc::sync_channel(1);
+        ctx.set_client_platform(&Platform::HuaweiVrGlass.to_string());
+        ctx.start_video_session(video_tx_3);
+        assert!(ctx.stream_corrupted.load(Ordering::SeqCst));
+        assert!(ctx.enforce_idr_recovery.load(Ordering::SeqCst));
+
+        send_test_nal(&ctx, 3, false, vec![3; 50], false);
+        assert!(video_rx_3.try_recv().is_err());
+    }
+
+    #[test]
+    fn dropped_and_idr_gated_frames_do_not_update_statistics_or_bitrate_history() {
+        let (ctx, _events_rx) = test_connection_context();
+        let (video_tx, video_rx) = mpsc::sync_channel(1);
+
+        ctx.set_client_platform(&Platform::HuaweiVrGlass.to_string());
+        ctx.start_video_session(video_tx);
+
+        // Initial P-frame before first IDR is gated -> must not affect stats or bitrate history.
+        send_test_nal(&ctx, 1, false, vec![1; 40], false);
+        {
+            let stats = ctx.statistics_manager.read();
+            let stats = stats.as_ref().unwrap();
+            assert_eq!(stats.video_packets_total(), 0);
+            assert_eq!(stats.video_bytes_total(), 0);
+            assert_eq!(ctx.bitrate_manager.lock().packet_bytes_history_len(), 0);
+        }
+
+        // Initial IDR succeeds (100 bytes) -> recorded once.
+        send_test_nal(&ctx, 2, true, vec![2; 100], false);
+        {
+            let stats = ctx.statistics_manager.read();
+            let stats = stats.as_ref().unwrap();
+            assert_eq!(stats.video_packets_total(), 1);
+            assert_eq!(stats.video_bytes_total(), 100);
+            assert_eq!(ctx.bitrate_manager.lock().packet_bytes_history_len(), 1);
+        }
+
+        // Queue is still full (capacity 1): P-frame overflows -> must NOT be recorded.
+        send_test_nal(&ctx, 3, false, vec![3; 75], false);
+        {
+            let stats = ctx.statistics_manager.read();
+            let stats = stats.as_ref().unwrap();
+            assert_eq!(stats.video_packets_total(), 1);
+            assert_eq!(stats.video_bytes_total(), 100);
+            assert_eq!(ctx.bitrate_manager.lock().packet_bytes_history_len(), 1);
+        }
+
+        // Drain queue; next P-frame is IDR-gated -> must NOT be recorded.
+        let _ = video_rx.try_recv().unwrap();
+        send_test_nal(&ctx, 4, false, vec![4; 60], false);
+        {
+            let stats = ctx.statistics_manager.read();
+            let stats = stats.as_ref().unwrap();
+            assert_eq!(stats.video_packets_total(), 1);
+            assert_eq!(stats.video_bytes_total(), 100);
+            assert_eq!(ctx.bitrate_manager.lock().packet_bytes_history_len(), 1);
+        }
+
+        // Recovery IDR succeeds (120 bytes) -> totals increment to 2 packets / 220 bytes.
+        send_test_nal(&ctx, 5, true, vec![5; 120], false);
+        {
+            let stats = ctx.statistics_manager.read();
+            let stats = stats.as_ref().unwrap();
+            assert_eq!(stats.video_packets_total(), 2);
+            assert_eq!(stats.video_bytes_total(), 220);
+            assert_eq!(ctx.bitrate_manager.lock().packet_bytes_history_len(), 2);
+        }
+    }
+
+    #[test]
+    fn non_huawei_session_with_avoid_video_glitching_false_still_forwards_p_frames_after_drop() {
+        let (ctx, events_rx) = test_connection_context();
+        let (video_tx, video_rx) = mpsc::sync_channel(1);
+
+        ctx.set_client_platform(&Platform::Quest3.to_string());
+        ctx.start_video_session(video_tx);
+
+        // Initial IDR fills queue.
+        send_test_nal(&ctx, 1, true, vec![1; 100], false);
+        assert!(!ctx.stream_corrupted.load(Ordering::SeqCst));
+
+        // P-frame #1 overflows queue -> stream_corrupted = true, RequestIDR emitted.
+        send_test_nal(&ctx, 2, false, vec![2; 50], false);
+        assert!(ctx.stream_corrupted.load(Ordering::SeqCst));
+        assert_eq!(count_idr_requests(&events_rx), 1);
+
+        // Drain initial IDR; with avoid_video_glitching = false, P-frame #2 is still forwarded.
+        let _ = video_rx.try_recv().unwrap();
+        send_test_nal(&ctx, 3, false, vec![3; 55], false);
+        let pkt = video_rx.try_recv().expect(
+            "non-Huawei session should still forward P-frame when avoid_video_glitching is false",
+        );
+        assert!(!pkt.header.is_idr);
+        assert_eq!(pkt.header.timestamp, Duration::from_millis(3));
+        // Stream remains marked corrupted until an IDR succeeds.
+        assert!(ctx.stream_corrupted.load(Ordering::SeqCst));
     }
 }
