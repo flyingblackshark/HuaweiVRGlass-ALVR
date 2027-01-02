@@ -65,6 +65,7 @@ ARGS:
     --version <VERSION> Specify version to set with the bump-versions subcommand
     --root <PATH>       Installation root. By default no root is set and paths are calculated using
                         relative paths, which requires conforming to FHS on Linux
+    --target-cpu <CPU>  Target CPU for build-client --huawei (default: cortex-a53)
 "#;
 
 enum BuildPlatform {
@@ -208,6 +209,16 @@ fn main() {
 
         let version: Option<String> = args.opt_value_from_str("--version").unwrap();
         let root: Option<String> = args.opt_value_from_str("--root").unwrap();
+        let target_cpu: Option<String> = args
+            .opt_value_from_str("--target-cpu")
+            .unwrap_or_else(|e| print_help_and_exit(&e.to_string()));
+        let target_cpu = target_cpu.map(|cpu| {
+            let trimmed = cpu.trim();
+            if trimmed.is_empty() || trimmed.chars().any(char::is_whitespace) {
+                print_help_and_exit("Invalid --target-cpu value.");
+            }
+            trimmed.to_owned()
+        });
 
         let package_flavor = if args.contains("--meta-store") {
             ReleaseFlavor::MetaStore
@@ -245,7 +256,9 @@ fn main() {
                 }
                 "build-launcher" => build::build_launcher(profile, false),
                 "build-server-lib" => build::build_server_lib(profile, None, false),
-                "build-client" => build::build_android_client(profile, huawei),
+                "build-client" => {
+                    build::build_android_client(profile, huawei, target_cpu.as_deref())
+                }
                 "build-client-lib" => {
                     build::build_android_client_core_lib(profile, link_stdcpp, all_targets)
                 }
