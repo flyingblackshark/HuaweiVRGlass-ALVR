@@ -230,7 +230,6 @@ dependencies = [
  "android_logger",
  "app_dirs2",
  "env_logger",
- "mdns-sd",
  "ndk",
  "ndk-context",
  "rand 0.10.1",

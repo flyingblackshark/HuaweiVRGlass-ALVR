@@ -90,6 +90,17 @@ pub struct VideoFrameMetadata {
     pub foveation_center_shifts: Option<[[f32; 2]; 2]>,
 }
 
+fn set_wifi_lock(enabled: bool) {
+    #[cfg(target_os = "android")]
+    alvr_system_info::set_wifi_lock(enabled);
+
+    #[cfg(all(not(target_os = "android"), test))]
+    tests::record_wifi_lock_transition(enabled);
+
+    #[cfg(all(not(target_os = "android"), not(test)))]
+    let _ = enabled;
+}
+
 pub struct ClientCoreContext {
     platform: Platform,
     lifecycle_state: Arc<RwLock<LifecycleState>>,
@@ -127,7 +138,6 @@ impl ClientCoreContext {
                 permissions.push(alvr_system_info::MICROPHONE_PERMISSION);
                 alvr_system_info::try_get_permissions(&permissions);
             }
-            alvr_system_info::set_wifi_lock(true);
         }
 
         let platform = capabilities.platform;
@@ -161,23 +171,29 @@ impl ClientCoreContext {
     pub fn resume(&self) {
         dbg_client_core!("resume");
 
+        set_wifi_lock(true);
+
         *self.lifecycle_state.write() = LifecycleState::Resumed;
     }
 
     pub fn pause(&self) {
         dbg_client_core!("pause");
 
-        let mut connection_state_lock = self.connection_context.state.write();
+        {
+            let mut connection_state_lock = self.connection_context.state.write();
 
-        *self.lifecycle_state.write() = LifecycleState::Idle;
+            *self.lifecycle_state.write() = LifecycleState::Idle;
 
-        // We want to shutdown streaming when pausing.
-        if *connection_state_lock != ConnectionState::Disconnected {
-            alvr_common::wait_rwlock(
-                &self.connection_context.disconnected_notif,
-                &mut connection_state_lock,
-            );
+            // We want to shutdown streaming when pausing.
+            if *connection_state_lock != ConnectionState::Disconnected {
+                alvr_common::wait_rwlock(
+                    &self.connection_context.disconnected_notif,
+                    &mut connection_state_lock,
+                );
+            }
         }
+
+        set_wifi_lock(false);
     }
 
     pub fn poll_event(&self) -> Option<ClientCoreEvent> {
@@ -400,7 +416,116 @@ impl Drop for ClientCoreContext {
             thread.join().ok();
         }
 
-        #[cfg(target_os = "android")]
-        alvr_system_info::set_wifi_lock(false);
+        set_wifi_lock(false);
+    }
+}
+
+#[cfg(all(not(target_os = "android"), test))]
+mod tests {
+    use super::*;
+    use std::sync::LazyLock;
+
+    static TEST_LOCK: LazyLock<Mutex<()>> = LazyLock::new(|| Mutex::new(()));
+    static WIFI_LOCK_TRANSITIONS: LazyLock<Mutex<Vec<bool>>> = LazyLock::new(|| Mutex::new(vec![]));
+
+    pub(super) fn record_wifi_lock_transition(enabled: bool) {
+        WIFI_LOCK_TRANSITIONS.lock().push(enabled);
+    }
+
+    fn take_wifi_lock_transitions() -> Vec<bool> {
+        std::mem::take(&mut *WIFI_LOCK_TRANSITIONS.lock())
+    }
+
+    fn test_capabilities() -> ClientCapabilities {
+        ClientCapabilities {
+            platform: Platform::HuaweiVrGlass,
+            default_view_resolution: UVec2::new(1600, 1600),
+            max_view_resolution: UVec2::new(1600, 1600),
+            refresh_rates: vec![70.0],
+            foveated_encoding: false,
+            encoder_high_profile: true,
+            encoder_10_bits: false,
+            encoder_av1: false,
+            prefer_10bit: false,
+            preferred_encoding_gamma: 1.0,
+            prefer_hdr: false,
+        }
+    }
+
+    #[test]
+    fn wifi_lock_is_bound_to_resume_pause_and_drop() {
+        let _guard = TEST_LOCK.lock();
+        take_wifi_lock_transitions();
+
+        let ctx = ClientCoreContext::new(test_capabilities(), vec![]);
+        assert!(
+            take_wifi_lock_transitions().is_empty(),
+            "ClientCoreContext::new must not acquire the Wi-Fi lock"
+        );
+
+        ctx.resume();
+        assert_eq!(take_wifi_lock_transitions(), vec![true]);
+
+        // Repeated resume calls request acquisition; WifiLockSlot handles idempotency.
+        ctx.resume();
+        assert_eq!(take_wifi_lock_transitions(), vec![true]);
+
+        ctx.pause();
+        assert_eq!(take_wifi_lock_transitions(), vec![false]);
+
+        // Repeated pause calls remain safe.
+        ctx.pause();
+        assert_eq!(take_wifi_lock_transitions(), vec![false]);
+
+        // Resuming again re-acquires the Wi-Fi lock.
+        ctx.resume();
+        assert_eq!(take_wifi_lock_transitions(), vec![true]);
+
+        drop(ctx);
+        assert_eq!(take_wifi_lock_transitions(), vec![false]);
+    }
+
+    #[test]
+    fn pause_releases_wifi_lock_after_streaming_disconnects() {
+        let _guard = TEST_LOCK.lock();
+        take_wifi_lock_transitions();
+
+        let lifecycle_state = Arc::new(RwLock::new(LifecycleState::Resumed));
+        let connection_context = Arc::new(ConnectionContext::default());
+        *connection_context.state.write() = ConnectionState::Streaming;
+
+        let ctx = ClientCoreContext {
+            platform: Platform::HuaweiVrGlass,
+            lifecycle_state: Arc::clone(&lifecycle_state),
+            event_queue: Arc::new(Mutex::new(VecDeque::new())),
+            connection_context: Arc::clone(&connection_context),
+            connection_thread: Arc::new(Mutex::new(None)),
+        };
+
+        let disconnect_handle = thread::spawn({
+            let lifecycle_state = Arc::clone(&lifecycle_state);
+            let connection_context = Arc::clone(&connection_context);
+            move || {
+                while *lifecycle_state.read() != LifecycleState::Idle {
+                    thread::sleep(Duration::from_millis(5));
+                }
+                // Wi-Fi lock must not be released before streaming finishes disconnecting.
+                assert!(WIFI_LOCK_TRANSITIONS.lock().is_empty());
+                *connection_context.state.write() = ConnectionState::Disconnected;
+                connection_context.disconnected_notif.notify_all();
+            }
+        });
+
+        ctx.pause();
+        disconnect_handle.join().unwrap();
+
+        assert_eq!(
+            *connection_context.state.read(),
+            ConnectionState::Disconnected
+        );
+        assert_eq!(take_wifi_lock_transitions(), vec![false]);
+
+        drop(ctx);
+        assert_eq!(take_wifi_lock_transitions(), vec![false]);
     }
 }
