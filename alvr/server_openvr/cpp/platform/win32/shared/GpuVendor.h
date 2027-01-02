@@ -21,9 +21,10 @@ constexpr uint32_t PCI_VENDOR_ID_AMD = 0x1002;
 constexpr uint32_t PCI_VENDOR_ID_NVIDIA = 0x10DE;
 constexpr uint32_t PCI_VENDOR_ID_INTEL = 0x8086;
 
-// Intel Arc Battlemage (BMG-G21, including Arc B580 / B570) PCI Device IDs fall in 0xE20x.
-constexpr uint32_t INTEL_ARC_BMG_DEVICE_ID_MASK = 0xFFF0;
-constexpr uint32_t INTEL_ARC_BMG_DEVICE_ID_PREFIX = 0xE200;
+// Intel Arc Battlemage (BMG-G21, including Arc B580 / B570 and Arc Pro B60 / B50) PCI Device IDs
+// fall in the inclusive range 0xE200..0xE22F.
+constexpr uint32_t INTEL_ARC_BMG_DEVICE_ID_MIN = 0xE200;
+constexpr uint32_t INTEL_ARC_BMG_DEVICE_ID_MAX = 0xE22F;
 
 // Intel integrated GPUs typically report 128 MiB of DedicatedVideoMemory in DXGI,
 // whereas discrete Intel Arc GPUs report >= 1 GiB.
@@ -56,10 +57,21 @@ inline const char* GpuVendorName(GpuVendor vendor) {
     }
 }
 
-inline bool IsIntelArcBattlemage(uint32_t vendorId, uint32_t deviceId) {
-    return vendorId == PCI_VENDOR_ID_INTEL
-        && (deviceId & INTEL_ARC_BMG_DEVICE_ID_MASK) == INTEL_ARC_BMG_DEVICE_ID_PREFIX;
+constexpr bool IsIntelArcBattlemage(uint32_t vendorId, uint32_t deviceId) {
+    return vendorId == PCI_VENDOR_ID_INTEL && deviceId >= INTEL_ARC_BMG_DEVICE_ID_MIN
+        && deviceId <= INTEL_ARC_BMG_DEVICE_ID_MAX;
 }
+
+static_assert(IsIntelArcBattlemage(PCI_VENDOR_ID_INTEL, 0xE200));
+static_assert(IsIntelArcBattlemage(PCI_VENDOR_ID_INTEL, 0xE20B));
+static_assert(IsIntelArcBattlemage(PCI_VENDOR_ID_INTEL, 0xE20C));
+static_assert(IsIntelArcBattlemage(PCI_VENDOR_ID_INTEL, 0xE211));
+static_assert(IsIntelArcBattlemage(PCI_VENDOR_ID_INTEL, 0xE212));
+static_assert(IsIntelArcBattlemage(PCI_VENDOR_ID_INTEL, 0xE22F));
+static_assert(!IsIntelArcBattlemage(PCI_VENDOR_ID_INTEL, 0xE1FF));
+static_assert(!IsIntelArcBattlemage(PCI_VENDOR_ID_INTEL, 0xE230));
+static_assert(!IsIntelArcBattlemage(PCI_VENDOR_ID_AMD, 0xE20B));
+static_assert(!IsIntelArcBattlemage(PCI_VENDOR_ID_NVIDIA, 0xE20B));
 
 inline bool IsDiscreteIntelGpu(
     uint32_t vendorId, uint32_t deviceId, size_t dedicatedVideoMemory

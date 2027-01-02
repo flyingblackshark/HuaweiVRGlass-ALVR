@@ -202,7 +202,7 @@ Does not work with the "Reduce color banding" option, requires enabling "Use pre
 #[schema(collapsible)]
 pub struct IntelConfig {
     #[schema(strings(
-        help = "Uses Intel's fixed-function VDENC low-power hardware encoder for lower latency and power consumption. Recommended on Intel Arc GPUs."
+        help = "Uses Intel's fixed-function VDENC low-power hardware encoder for lower latency and power consumption. Required on Intel Arc GPUs (the server automatically falls back to VDENC if disabled)."
     ))]
     #[schema(flag = "steamvr-restart")]
     pub low_power_mode: bool,
@@ -2318,7 +2318,7 @@ pub fn session_settings_default() -> SettingsDefault {
             server_buffer_config: socket_buffer_config.clone(),
             client_buffer_config: socket_buffer_config,
             max_queued_server_video_frames: 1,
-            avoid_video_glitching: false,
+            avoid_video_glitching: true,
             minimum_idr_interval_ms: 100,
             enable_on_connect_script: false,
             enable_on_disconnect_script: false,
