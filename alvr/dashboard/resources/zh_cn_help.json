@@ -4,7 +4,7 @@
   "Spatial: Helps reduce color banding, but high-complexity scenes might look worse.\nTemporal: Helps improve overall encoding quality, very small trade-off in speed.": "空间：有助于减少色带，但高复杂度场景可能看起来更糟。\n时间：有助于提高整体编码质量，速度方面的影响非常小。",
   "Enables high motion quality boost mode.\nAllows the encoder to perform pre-analysis the motion of the video and use the information for better encoding": "启用高运动质量增强模式。\n允许编码器对视频的运动进行预分析，并使用该信息进行更好的编码",
   "Enables pre-analysis during encoding. This will likely result in reduced performance, but may increase quality.\nDoes not work with the \"Reduce color banding\" option, requires enabling \"Use preproc\"": "在编码期间启用预分析。这可能会导致性能下降，但可能会提高质量。\n不适用于“减少色带”选项，需要启用“使用预处理”",
-  "Uses Intel's fixed-function VDENC low-power hardware encoder for lower latency and power consumption. Recommended on Intel Arc GPUs.": "使用 Intel 固定功能 VDENC 低功耗硬件编码器以降低延迟和功耗，建议在 Intel Arc 显卡上开启。",
+  "Uses Intel's fixed-function VDENC low-power hardware encoder for lower latency and power consumption. Required on Intel Arc GPUs (the server automatically falls back to VDENC if disabled).": "使用 Intel 固定功能 VDENC 低功耗硬件编码器以降低延迟和功耗。Intel Arc 显卡必须使用 VDENC（若关闭，服务端会自动回退启用）。",
   "Controls the Intel hardware encoder target usage level. Speed (TU7) offers the lowest latency, Balanced (TU4) balances latency and quality, and Quality (TU1) maximizes quality.": "控制 Intel 硬件编码器的目标使用级别。速度优先 (TU7) 延迟最低，均衡 (TU4) 兼顾延迟与画质，画质优先 (TU1) 提供最高画质。",
   "Number of asynchronous encoding operations queued in the Intel encoder pipeline. Keep at 1 for lowest VR streaming latency.": "Intel 编码器流水线中排队的异步编码操作数量。VR 串流建议保持为 1 以获得最低延迟。",
   "Spreads keyframe refresh across multiple frames to reduce latency spikes from large IDR frames.": "将关键帧刷新分散到多个连续帧中，以减少大型 IDR 帧带来的延迟波动。",

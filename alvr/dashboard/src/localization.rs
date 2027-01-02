@@ -303,4 +303,65 @@ mod tests {
         let _codec =
             PresetControl::new(localize_preset_schema(builtin_schema::codec_preset_schema()));
     }
+
+    #[test]
+    fn codec_preset_notice_reflects_intel_arc_h264_support() {
+        let PresetSchemaNode::HigherOrderChoice(choice) = builtin_schema::codec_preset_schema()
+        else {
+            panic!("codec_preset_schema must be a higher-order choice");
+        };
+        let notice = choice
+            .strings
+            .get("notice")
+            .expect("codec_preset_schema must contain a notice");
+        assert!(!notice.contains("NOT supported on Intel ARC"));
+        assert!(notice.contains("Intel oneVPL"));
+    }
+
+    #[test]
+    fn intel_low_power_help_is_localized() {
+        let schema = Settings::schema(session_settings_default());
+        let SchemaNode::Section { entries, .. } = schema else {
+            panic!("root settings schema must be a section");
+        };
+        let video = entries.iter().find(|e| e.name == "video").unwrap();
+        let SchemaNode::Section {
+            entries: video_entries,
+            ..
+        } = &video.content
+        else {
+            panic!("video must be a section");
+        };
+        let encoder = video_entries
+            .iter()
+            .find(|e| e.name == "encoder_config")
+            .unwrap();
+        let SchemaNode::Section {
+            entries: encoder_entries,
+            ..
+        } = &encoder.content
+        else {
+            panic!("encoder_config must be a section");
+        };
+        let intel = encoder_entries.iter().find(|e| e.name == "intel").unwrap();
+        let SchemaNode::Section {
+            entries: intel_entries,
+            ..
+        } = &intel.content
+        else {
+            panic!("intel must be a section");
+        };
+        let low_power = intel_entries
+            .iter()
+            .find(|e| e.name == "low_power_mode")
+            .unwrap();
+        let help = low_power
+            .strings
+            .get("help")
+            .expect("low_power_mode must have help text");
+        assert!(
+            SETTINGS_HELP.contains_key(help),
+            "zh_cn_help.json must contain a translation for low_power_mode help text"
+        );
+    }
 }

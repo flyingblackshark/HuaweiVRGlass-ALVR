@@ -1112,7 +1112,7 @@ void VideoEncoderVPL::QueryAndNegotiateEncodeParams() {
         }
     }
 
-    const mfxVideoParam baseParams = m_encodeParams;
+    const mfxVideoParam initialBaseParams = m_encodeParams;
     ExtBufferSet baseExt {};
     baseExt.codingOption = m_extCodingOption;
     baseExt.codingOption2 = m_extCodingOption2;
@@ -1140,177 +1140,208 @@ void VideoEncoderVPL::QueryAndNegotiateEncodeParams() {
         }
     };
 
-    auto tryQuery = [&](const std::vector<mfxU32>& ids,
-                        mfxVideoParam& outParams,
-                        ExtBufferSet& outExt,
-                        mfxStatus& outStatus) -> bool {
-        mfxVideoParam inParams = baseParams;
-        outParams = baseParams;
-        ExtBufferSet inExt = baseExt;
-        outExt = baseExt;
+    auto negotiateWithBaseParams = [&](const mfxVideoParam& baseParams,
+                                       std::vector<mfxU32>& outRequiredIds,
+                                       mfxStatus& outLastStatus) -> bool {
+        auto tryQuery = [&](const std::vector<mfxU32>& ids,
+                            mfxVideoParam& outParams,
+                            ExtBufferSet& outExt,
+                            mfxStatus& outStatus) -> bool {
+            mfxVideoParam inParams = baseParams;
+            outParams = baseParams;
+            ExtBufferSet inExt = baseExt;
+            outExt = baseExt;
 
-        std::vector<mfxExtBuffer*> inPtrs;
-        std::vector<mfxExtBuffer*> outPtrs;
-        inPtrs.reserve(ids.size());
-        outPtrs.reserve(ids.size());
-        for (mfxU32 id : ids) {
-            mfxExtBuffer* inPtr = inExt.GetPtr(id);
-            mfxExtBuffer* outPtr = outExt.GetPtr(id);
-            if (inPtr && outPtr) {
-                inPtrs.push_back(inPtr);
-                outPtrs.push_back(outPtr);
+            std::vector<mfxExtBuffer*> inPtrs;
+            std::vector<mfxExtBuffer*> outPtrs;
+            inPtrs.reserve(ids.size());
+            outPtrs.reserve(ids.size());
+            for (mfxU32 id : ids) {
+                mfxExtBuffer* inPtr = inExt.GetPtr(id);
+                mfxExtBuffer* outPtr = outExt.GetPtr(id);
+                if (inPtr && outPtr) {
+                    inPtrs.push_back(inPtr);
+                    outPtrs.push_back(outPtr);
+                }
             }
-        }
 
-        inParams.ExtParam = inPtrs.empty() ? nullptr : inPtrs.data();
-        inParams.NumExtParam = static_cast<mfxU16>(inPtrs.size());
-        outParams.ExtParam = outPtrs.empty() ? nullptr : outPtrs.data();
-        outParams.NumExtParam = static_cast<mfxU16>(outPtrs.size());
+            inParams.ExtParam = inPtrs.empty() ? nullptr : inPtrs.data();
+            inParams.NumExtParam = static_cast<mfxU16>(inPtrs.size());
+            outParams.ExtParam = outPtrs.empty() ? nullptr : outPtrs.data();
+            outParams.NumExtParam = static_cast<mfxU16>(outPtrs.size());
 
-        outStatus = MFXVideoENCODE_Query(m_session, &inParams, &outParams);
-        return outStatus >= MFX_ERR_NONE;
-    };
+            outStatus = MFXVideoENCODE_Query(m_session, &inParams, &outParams);
+            return outStatus >= MFX_ERR_NONE;
+        };
 
-    auto commitResult = [&](const std::vector<mfxU32>& acceptedIds,
-                            const mfxVideoParam& negotiatedParams,
-                            const ExtBufferSet& negotiatedExt,
-                            mfxStatus sts) {
-        if (sts > MFX_ERR_NONE) {
-            Warn(
-                "VideoEncoderVPL: MFXVideoENCODE_Query returned warning: %s (%d)\n",
-                MfxStatusToString(sts),
-                sts
+        auto commitResult = [&](const std::vector<mfxU32>& acceptedIds,
+                                const mfxVideoParam& negotiatedParams,
+                                const ExtBufferSet& negotiatedExt,
+                                mfxStatus sts) {
+            if (sts > MFX_ERR_NONE) {
+                Warn(
+                    "VideoEncoderVPL: MFXVideoENCODE_Query returned warning: %s (%d)\n",
+                    MfxStatusToString(sts),
+                    sts
+                );
+            }
+            LogAdjustedEncodeParams(
+                baseParams, negotiatedParams, baseExt, negotiatedExt, acceptedIds
             );
+
+            m_encodeParams = negotiatedParams;
+            m_encodeParams.AsyncDepth = (negotiatedParams.AsyncDepth == 0)
+                ? baseParams.AsyncDepth
+                : static_cast<mfxU16>(std::clamp<mfxU16>(negotiatedParams.AsyncDepth, 1, 4));
+            m_extCodingOption = negotiatedExt.codingOption;
+            m_extCodingOption2 = negotiatedExt.codingOption2;
+            m_extCodingOption3 = negotiatedExt.codingOption3;
+            m_extVideoSignalInfo = negotiatedExt.videoSignalInfo;
+            m_extAv1BitstreamParam = negotiatedExt.av1BitstreamParam;
+            m_extAv1TileParam = negotiatedExt.av1TileParam;
+
+            m_extBuffers.clear();
+            m_extBuffers.reserve(acceptedIds.size());
+            for (mfxU32 id : acceptedIds) {
+                if (mfxExtBuffer* ptr = getMemberPtr(id)) {
+                    m_extBuffers.push_back(ptr);
+                }
+            }
+            SyncExtParamPointers();
+        };
+
+        // Attempt 1: query with all configured extension buffers.
+        mfxVideoParam negotiatedParams = {};
+        ExtBufferSet negotiatedExt {};
+        mfxStatus sts = MFX_ERR_NONE;
+        if (tryQuery(configuredIds, negotiatedParams, negotiatedExt, sts)) {
+            commitResult(configuredIds, negotiatedParams, negotiatedExt, sts);
+            return true;
         }
-        LogAdjustedEncodeParams(baseParams, negotiatedParams, baseExt, negotiatedExt, acceptedIds);
 
-        m_encodeParams = negotiatedParams;
-        m_encodeParams.AsyncDepth = (negotiatedParams.AsyncDepth == 0)
-            ? baseParams.AsyncDepth
-            : static_cast<mfxU16>(std::clamp<mfxU16>(negotiatedParams.AsyncDepth, 1, 4));
-        m_extCodingOption = negotiatedExt.codingOption;
-        m_extCodingOption2 = negotiatedExt.codingOption2;
-        m_extCodingOption3 = negotiatedExt.codingOption3;
-        m_extVideoSignalInfo = negotiatedExt.videoSignalInfo;
-        m_extAv1BitstreamParam = negotiatedExt.av1BitstreamParam;
-        m_extAv1TileParam = negotiatedExt.av1TileParam;
+        Warn(
+            "VideoEncoderVPL: MFXVideoENCODE_Query rejected full extension set: %s (%d); "
+            "probing optional extensions for fallback\n",
+            MfxStatusToString(sts),
+            sts
+        );
 
-        m_extBuffers.clear();
-        m_extBuffers.reserve(acceptedIds.size());
-        for (mfxU32 id : acceptedIds) {
-            if (mfxExtBuffer* ptr = getMemberPtr(id)) {
-                m_extBuffers.push_back(ptr);
+        // Pass 1: try dropping a single optional extension (newest/most driver-sensitive first)
+        // so only the unsupported extension is removed.
+        const mfxU32 dropOrder[] = {
+            MFX_EXTBUFF_AV1_TILE_PARAM,    MFX_EXTBUFF_CODING_OPTION3, MFX_EXTBUFF_CODING_OPTION2,
+            MFX_EXTBUFF_VIDEO_SIGNAL_INFO, MFX_EXTBUFF_CODING_OPTION,
+        };
+
+        for (mfxU32 dropId : dropOrder) {
+            if (!IsOptionalExtBuffer(dropId)) {
+                continue;
+            }
+            if (std::find(configuredIds.begin(), configuredIds.end(), dropId)
+                == configuredIds.end()) {
+                continue;
+            }
+
+            std::vector<mfxU32> candidateIds;
+            candidateIds.reserve(configuredIds.size() - 1);
+            for (mfxU32 id : configuredIds) {
+                if (id != dropId) {
+                    candidateIds.push_back(id);
+                }
+            }
+
+            if (tryQuery(candidateIds, negotiatedParams, negotiatedExt, sts)) {
+                Warn(
+                    "VideoEncoderVPL: Dropped unsupported optional extension %s after "
+                    "MFXVideoENCODE_Query failure\n",
+                    ExtBufferName(dropId)
+                );
+                commitResult(candidateIds, negotiatedParams, negotiatedExt, sts);
+                return true;
             }
         }
-        SyncExtParamPointers();
+
+        // Pass 2: multiple optional extensions were rejected. Start from required-only
+        // extensions and greedily re-add each optional extension that passes Query.
+        std::vector<mfxU32> activeIds;
+        for (mfxU32 id : configuredIds) {
+            if (!IsOptionalExtBuffer(id)) {
+                activeIds.push_back(id);
+            }
+        }
+
+        mfxVideoParam bestParams = {};
+        ExtBufferSet bestExt {};
+        mfxStatus bestStatus = MFX_ERR_NONE;
+        if (!tryQuery(activeIds, bestParams, bestExt, bestStatus)) {
+            outRequiredIds = std::move(activeIds);
+            outLastStatus = bestStatus;
+            return false;
+        }
+
+        for (mfxU32 id : configuredIds) {
+            if (!IsOptionalExtBuffer(id)) {
+                continue;
+            }
+
+            std::vector<mfxU32> trialIds = activeIds;
+            trialIds.push_back(id);
+
+            mfxVideoParam trialParams = {};
+            ExtBufferSet trialExt {};
+            mfxStatus trialStatus = MFX_ERR_NONE;
+            if (tryQuery(trialIds, trialParams, trialExt, trialStatus)) {
+                activeIds = std::move(trialIds);
+                bestParams = trialParams;
+                bestExt = trialExt;
+                bestStatus = trialStatus;
+            } else {
+                Warn(
+                    "VideoEncoderVPL: Dropped unsupported optional extension %s (%s (%d))\n",
+                    ExtBufferName(id),
+                    MfxStatusToString(trialStatus),
+                    trialStatus
+                );
+            }
+        }
+
+        commitResult(activeIds, bestParams, bestExt, bestStatus);
+        return true;
     };
 
-    // Attempt 1: query with all configured extension buffers.
-    mfxVideoParam negotiatedParams = {};
-    ExtBufferSet negotiatedExt {};
-    mfxStatus sts = MFX_ERR_NONE;
-    if (tryQuery(configuredIds, negotiatedParams, negotiatedExt, sts)) {
-        commitResult(configuredIds, negotiatedParams, negotiatedExt, sts);
+    std::vector<mfxU32> requiredIds;
+    mfxStatus lastStatus = MFX_ERR_NONE;
+    if (negotiateWithBaseParams(initialBaseParams, requiredIds, lastStatus)) {
         return;
     }
 
-    Warn(
-        "VideoEncoderVPL: MFXVideoENCODE_Query rejected full extension set: %s (%d); "
-        "probing optional extensions for fallback\n",
-        MfxStatusToString(sts),
-        sts
-    );
-
-    // Pass 1: try dropping a single optional extension (newest/most driver-sensitive first)
-    // so only the unsupported extension is removed.
-    const mfxU32 dropOrder[] = {
-        MFX_EXTBUFF_AV1_TILE_PARAM,    MFX_EXTBUFF_CODING_OPTION3, MFX_EXTBUFF_CODING_OPTION2,
-        MFX_EXTBUFF_VIDEO_SIGNAL_INFO, MFX_EXTBUFF_CODING_OPTION,
-    };
-
-    for (mfxU32 dropId : dropOrder) {
-        if (!IsOptionalExtBuffer(dropId)) {
-            continue;
-        }
-        if (std::find(configuredIds.begin(), configuredIds.end(), dropId) == configuredIds.end()) {
-            continue;
-        }
-
-        std::vector<mfxU32> candidateIds;
-        candidateIds.reserve(configuredIds.size() - 1);
-        for (mfxU32 id : configuredIds) {
-            if (id != dropId) {
-                candidateIds.push_back(id);
-            }
-        }
-
-        if (tryQuery(candidateIds, negotiatedParams, negotiatedExt, sts)) {
-            Warn(
-                "VideoEncoderVPL: Dropped unsupported optional extension %s after "
-                "MFXVideoENCODE_Query failure\n",
-                ExtBufferName(dropId)
-            );
-            commitResult(candidateIds, negotiatedParams, negotiatedExt, sts);
+    if (initialBaseParams.mfx.LowPower == MFX_CODINGOPTION_OFF) {
+        Warn(
+            "VideoEncoderVPL: MFXVideoENCODE_Query failed with LowPower=OFF (%s (%d)); "
+            "retrying with LowPower=ON (VDENC)\n",
+            MfxStatusToString(lastStatus),
+            lastStatus
+        );
+        mfxVideoParam vdencBaseParams = initialBaseParams;
+        vdencBaseParams.mfx.LowPower = MFX_CODINGOPTION_ON;
+        if (negotiateWithBaseParams(vdencBaseParams, requiredIds, lastStatus)) {
             return;
         }
     }
 
-    // Pass 2: multiple optional extensions were rejected. Start from required-only
-    // extensions and greedily re-add each optional extension that passes Query.
-    std::vector<mfxU32> activeIds;
-    for (mfxU32 id : configuredIds) {
-        if (!IsOptionalExtBuffer(id)) {
-            activeIds.push_back(id);
+    Warn(
+        "VideoEncoderVPL: MFXVideoENCODE_Query failed even without optional extensions: "
+        "%s (%d); continuing with required extensions only\n",
+        MfxStatusToString(lastStatus),
+        lastStatus
+    );
+    m_extBuffers.clear();
+    for (mfxU32 id : requiredIds) {
+        if (mfxExtBuffer* ptr = getMemberPtr(id)) {
+            m_extBuffers.push_back(ptr);
         }
     }
-
-    mfxVideoParam bestParams = {};
-    ExtBufferSet bestExt {};
-    mfxStatus bestStatus = MFX_ERR_NONE;
-    if (!tryQuery(activeIds, bestParams, bestExt, bestStatus)) {
-        Warn(
-            "VideoEncoderVPL: MFXVideoENCODE_Query failed even without optional extensions: "
-            "%s (%d); continuing with required extensions only\n",
-            MfxStatusToString(bestStatus),
-            bestStatus
-        );
-        m_extBuffers.clear();
-        for (mfxU32 id : activeIds) {
-            if (mfxExtBuffer* ptr = getMemberPtr(id)) {
-                m_extBuffers.push_back(ptr);
-            }
-        }
-        SyncExtParamPointers();
-        return;
-    }
-
-    for (mfxU32 id : configuredIds) {
-        if (!IsOptionalExtBuffer(id)) {
-            continue;
-        }
-
-        std::vector<mfxU32> trialIds = activeIds;
-        trialIds.push_back(id);
-
-        mfxVideoParam trialParams = {};
-        ExtBufferSet trialExt {};
-        mfxStatus trialStatus = MFX_ERR_NONE;
-        if (tryQuery(trialIds, trialParams, trialExt, trialStatus)) {
-            activeIds = std::move(trialIds);
-            bestParams = trialParams;
-            bestExt = trialExt;
-            bestStatus = trialStatus;
-        } else {
-            Warn(
-                "VideoEncoderVPL: Dropped unsupported optional extension %s (%s (%d))\n",
-                ExtBufferName(id),
-                MfxStatusToString(trialStatus),
-                trialStatus
-            );
-        }
-    }
-
-    commitResult(activeIds, bestParams, bestExt, bestStatus);
+    SyncExtParamPointers();
 }
 
 void VideoEncoderVPL::UpdateBitrateAndFramerate(uint64_t bitrateBps, uint32_t framerate) {

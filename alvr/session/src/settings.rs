@@ -202,7 +202,7 @@ Does not work with the "Reduce color banding" option, requires enabling "Use pre
 #[schema(collapsible)]
 pub struct IntelConfig {
     #[schema(strings(
-        help = "Uses Intel's fixed-function VDENC low-power hardware encoder for lower latency and power consumption. Recommended on Intel Arc GPUs."
+        help = "Uses Intel's fixed-function VDENC low-power hardware encoder for lower latency and power consumption. Required on Intel Arc GPUs (the server automatically falls back to VDENC if disabled)."
     ))]
     #[schema(flag = "steamvr-restart")]
     pub low_power_mode: bool,
