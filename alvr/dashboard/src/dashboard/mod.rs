@@ -438,8 +438,7 @@ fn trust_confirmation_popup(
         .show(ui.ctx(), |ui| {
             ui.add_space(6.0);
             ui.label(
-                RichText::new("有新设备通过了 6 位 PIN 码验证，请求与本电脑建立信任：")
-                    .size(14.5),
+                RichText::new("有新设备通过了 6 位 PIN 码验证，请求与本电脑建立信任：").size(14.5),
             );
             ui.add_space(10.0);
 
