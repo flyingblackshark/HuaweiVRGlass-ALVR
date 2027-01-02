@@ -6,7 +6,7 @@ use crate::{
         FfeEyeMesh, FfeMeshVertex, build_ffe_eye_meshes, build_huawei_stream_fragment_shader,
         compute_stereo_eye_x_ranges,
     },
-    lobby_texture::{HUAWEI_LOBBY_TEXTURE_SIDE, render_huawei_lobby_texture},
+    lobby_texture::{HUAWEI_LOBBY_TEXTURE_SIDE, render_huawei_lobby_texture_into},
 };
 use alvr_common::{AlvrFoveatedEncodingParams, glam::UVec2};
 use glow::{self as gl, HasContext};
@@ -32,6 +32,7 @@ pub struct HuaweiFramebufferRenderer {
     resources: RefCell<Option<HuaweiLobbyResources>>,
     hud_message: RefCell<String>,
     hud_dirty: Cell<bool>,
+    pixel_buffer: RefCell<Vec<u8>>,
 }
 
 impl HuaweiFramebufferRenderer {
@@ -46,6 +47,7 @@ impl HuaweiFramebufferRenderer {
             resources: RefCell::new(None),
             hud_message: RefCell::new(initial_hud_message.to_owned()),
             hud_dirty: Cell::new(true),
+            pixel_buffer: RefCell::new(Vec::new()),
         }
     }
 
@@ -74,6 +76,13 @@ impl HuaweiFramebufferRenderer {
             ck!(gl.tex_parameter_i32(gl::TEXTURE_2D, gl::TEXTURE_MAG_FILTER, gl::LINEAR as i32));
             ck!(gl.tex_parameter_i32(gl::TEXTURE_2D, gl::TEXTURE_WRAP_S, gl::CLAMP_TO_EDGE as i32));
             ck!(gl.tex_parameter_i32(gl::TEXTURE_2D, gl::TEXTURE_WRAP_T, gl::CLAMP_TO_EDGE as i32));
+            ck!(gl.tex_storage_2d(
+                gl::TEXTURE_2D,
+                1,
+                gl::RGBA8,
+                HUAWEI_LOBBY_TEXTURE_SIDE as i32,
+                HUAWEI_LOBBY_TEXTURE_SIDE as i32,
+            ));
             ck!(gl.use_program(Some(program)));
             let sampler = ck!(gl.get_uniform_location(program, "lobby_texture")).unwrap();
             ck!(gl.uniform_1_i32(Some(&sampler), 0));
@@ -88,7 +97,8 @@ impl HuaweiFramebufferRenderer {
             return;
         }
 
-        let pixels = render_huawei_lobby_texture(&self.hud_message.borrow());
+        let mut pixels = self.pixel_buffer.borrow_mut();
+        render_huawei_lobby_texture_into(&self.hud_message.borrow(), &mut pixels);
         let gl = &self.context.gl_context;
         let resources = self.resources.borrow();
         let resources = resources.as_ref().unwrap();
@@ -97,13 +107,13 @@ impl HuaweiFramebufferRenderer {
             ck!(gl.active_texture(gl::TEXTURE0));
             ck!(gl.bind_texture(gl::TEXTURE_2D, Some(resources.texture)));
             ck!(gl.pixel_store_i32(gl::UNPACK_ALIGNMENT, 1));
-            ck!(gl.tex_image_2d(
+            ck!(gl.tex_sub_image_2d(
                 gl::TEXTURE_2D,
                 0,
-                gl::RGBA as i32,
-                HUAWEI_LOBBY_TEXTURE_SIDE as i32,
-                HUAWEI_LOBBY_TEXTURE_SIDE as i32,
                 0,
+                0,
+                HUAWEI_LOBBY_TEXTURE_SIDE as i32,
+                HUAWEI_LOBBY_TEXTURE_SIDE as i32,
                 gl::RGBA,
                 gl::UNSIGNED_BYTE,
                 gl::PixelUnpackData::Slice(Some(&pixels)),

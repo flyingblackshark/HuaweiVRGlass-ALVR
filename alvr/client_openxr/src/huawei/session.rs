@@ -17,7 +17,9 @@ use alvr_common::{
     parking_lot::RwLock,
     warn,
 };
-use alvr_huawei_graphics::{HuaweiEglContext, HuaweiFramebufferRenderer, HuaweiStreamRenderer};
+use alvr_huawei_graphics::{
+    HUAWEI_LOBBY_TEXTURE_SIDE, HuaweiEglContext, HuaweiFramebufferRenderer, HuaweiStreamRenderer,
+};
 use alvr_packets::TrackingData;
 use alvr_system_info::Platform;
 use openxr as xr;
@@ -268,6 +270,8 @@ fn run_inner(native_window: *mut c_void) -> Result<(), String> {
         views_config[0].recommended_image_rect_width,
         views_config[0].recommended_image_rect_height,
     );
+    let lobby_resolution =
+        UVec2::splat(HUAWEI_LOBBY_TEXTURE_SIDE as u32).min(default_view_resolution);
     let max_view_resolution = UVec2::new(
         views_config[0].max_image_rect_width,
         views_config[0].max_image_rect_height,
@@ -305,10 +309,16 @@ fn run_inner(native_window: *mut c_void) -> Result<(), String> {
         .enumerate_swapchain_formats()
         .map_err(|err| format!("enumerate_swapchain_formats failed: {err}"))?;
     diag_log(&format!("swapchain formats: {formats:?}"));
-    let mut lobby_swapchains =
-        create_swapchain_pair(&xr_session, default_view_resolution, GL_RGBA8)?;
+    let mut lobby_swapchains = Some(create_swapchain_pair(
+        &xr_session,
+        lobby_resolution,
+        GL_RGBA8,
+    )?);
     egl_context.make_current();
-    diag_log("lobby swapchains created");
+    diag_log(&format!(
+        "lobby swapchains created ({}x{})",
+        lobby_resolution.x, lobby_resolution.y
+    ));
 
     let core_ctx = Arc::new(ClientCoreContext::new(
         ClientCapabilities {
@@ -358,7 +368,7 @@ fn run_inner(native_window: *mut c_void) -> Result<(), String> {
 
     let lobby_renderer = HuaweiFramebufferRenderer::new(
         Rc::clone(&egl_context),
-        default_view_resolution,
+        lobby_resolution,
         "正在搜索电脑串流端…",
     );
 
@@ -472,8 +482,9 @@ fn run_inner(native_window: *mut c_void) -> Result<(), String> {
                         resolution.y,
                         parsed.foveated_encoding_config.is_some(),
                     ));
-                    // Keep lobby swapchains alive (matching v0.5.0) so HxrSwapchain::~HxrSwapchain
-                    // is never called while initializing the streaming swapchains.
+                    // Keep lobby swapchains alive while initializing streaming swapchains so
+                    // HxrSwapchain::~HxrSwapchain is not called during creation; they are dropped
+                    // after the first stream frame submits via xrEndFrame.
                     let _ = xr_session.enumerate_swapchain_formats();
                     stream_swapchains =
                         Some(create_swapchain_pair(&xr_session, resolution, GL_RGBA8)?);
@@ -519,6 +530,28 @@ fn run_inner(native_window: *mut c_void) -> Result<(), String> {
                     decoder = None;
                     stream_swapchains = None;
                     stream_config = None;
+                    if lobby_swapchains.is_none() {
+                        egl_context.make_current();
+                        if let Err(err) = xr_session.enumerate_swapchain_formats() {
+                            warn!(
+                                "enumerate_swapchain_formats failed before recreating lobby swapchains: {err}"
+                            );
+                            diag_log(&format!("lobby swapchain format enumeration failed: {err}"));
+                        } else {
+                            match create_swapchain_pair(&xr_session, lobby_resolution, GL_RGBA8) {
+                                Ok(swapchains) => {
+                                    egl_context.make_current();
+                                    lobby_swapchains = Some(swapchains);
+                                    logged_first_lobby_frame = false;
+                                    diag_log("lobby swapchains recreated");
+                                }
+                                Err(err) => {
+                                    error!("Failed to recreate Huawei lobby swapchains: {err}");
+                                    diag_log(&format!("lobby swapchains recreate failed: {err}"));
+                                }
+                            }
+                        }
+                    }
                     head_velocity_estimator.reset();
                     controller_velocity_estimators = [input::HuaweiVelocityEstimator::default(); 2];
                     last_poll_timestamp = None;
@@ -835,11 +868,23 @@ fn run_inner(native_window: *mut c_void) -> Result<(), String> {
             });
         }
 
-        let active_swapchains = stream_swapchains.as_mut().unwrap_or(&mut lobby_swapchains);
+        let Some(active_swapchains) = stream_swapchains.as_mut().or(lobby_swapchains.as_mut())
+        else {
+            if let Err(err) = xr_frame_stream.end(
+                frame_state.predicted_display_time,
+                xr::EnvironmentBlendMode::OPAQUE,
+                &[],
+            ) {
+                error!("Huawei OpenXR empty frame end failed: {err}");
+                diag_log(&format!("empty xrEndFrame failed: {err}"));
+                break 'render_loop;
+            }
+            continue;
+        };
         let resolution = stream_config
             .as_ref()
             .map(|c| alvr_session::compute_target_view_resolution(c.view_resolution, &c.upscaling))
-            .unwrap_or(default_view_resolution);
+            .unwrap_or(lobby_resolution);
 
         if should_report_frame
             && let Some(metadata) = core_ctx.report_compositor_start(frame_timestamp)
@@ -893,13 +938,8 @@ fn run_inner(native_window: *mut c_void) -> Result<(), String> {
                         .image_rect(rect),
                 ),
         ];
-        let layer_flags = if stream_renderer.is_some() {
-            xr::CompositionLayerFlags::EMPTY
-        } else {
-            xr::CompositionLayerFlags::BLEND_TEXTURE_SOURCE_ALPHA
-        };
         let layer = xr::CompositionLayerProjection::new()
-            .layer_flags(layer_flags)
+            .layer_flags(xr::CompositionLayerFlags::EMPTY)
             .space(&stage_space)
             .views(&projection_views);
 
@@ -920,6 +960,9 @@ fn run_inner(native_window: *mut c_void) -> Result<(), String> {
             break 'render_loop;
         }
         if stream_renderer.is_some() {
+            if lobby_swapchains.take().is_some() {
+                diag_log("lobby swapchains released after first stream frame");
+            }
             if !logged_first_stream_frame {
                 diag_log(&format!(
                     "first stream frame submitted (decoded={})",

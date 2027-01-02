@@ -107,6 +107,8 @@ mod tests {
         ] {
             assert!(shader.starts_with("#version 300 es"));
         }
+        assert!(HUAWEI_LOBBY_FRAGMENT_SHADER.contains("precision mediump float;"));
+        assert!(HUAWEI_LOBBY_FRAGMENT_SHADER.contains("in highp vec2 uv;"));
         assert!(HUAWEI_STREAM_FRAGMENT_SHADER.contains("FIX_LIMITED_RANGE"));
         assert!(HUAWEI_STREAM_FRAGMENT_SHADER.contains("precision mediump float;"));
         assert!(HUAWEI_STREAM_FRAGMENT_SHADER.contains("in highp vec2 stereo_uv;"));

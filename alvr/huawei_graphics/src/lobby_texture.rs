@@ -3,18 +3,24 @@ use glyph_brush_layout::{
     ab_glyph::{Font, FontRef, ScaleFont},
 };
 
-pub const HUAWEI_LOBBY_TEXTURE_SIDE: usize = 1552;
+pub const HUAWEI_LOBBY_TEXTURE_SIDE: usize = 1024;
 const HUAWEI_LOBBY_DESIGN_SIDE: f32 = 1024.0;
 const HUAWEI_LOBBY_FONT_SIZE: f32 = 41.0;
 const HUAWEI_LOBBY_CONTENT_SCALE: f32 = 0.62;
 
 pub fn render_huawei_lobby_texture(message: &str) -> Vec<u8> {
+    let mut buffer = Vec::with_capacity(HUAWEI_LOBBY_TEXTURE_SIDE * HUAWEI_LOBBY_TEXTURE_SIDE * 4);
+    render_huawei_lobby_texture_into(message, &mut buffer);
+    buffer
+}
+
+pub fn render_huawei_lobby_texture_into(message: &str, buffer: &mut Vec<u8>) {
     let side = HUAWEI_LOBBY_TEXTURE_SIDE;
     let layout_scale = side as f32 / HUAWEI_LOBBY_DESIGN_SIDE * HUAWEI_LOBBY_CONTENT_SCALE;
     let scaled_coord =
         |value: f32| side as f32 / 2.0 + (value - HUAWEI_LOBBY_DESIGN_SIDE / 2.0) * layout_scale;
     let scaled_size = |value: f32| value * layout_scale;
-    let mut buffer = vec![0_u8; side * side * 4];
+    buffer.resize(side * side * 4, 0);
 
     for y in 0..side {
         let blend = y as f32 / side as f32;
@@ -27,7 +33,7 @@ pub fn render_huawei_lobby_texture(message: &str) -> Vec<u8> {
     }
 
     fill_rounded_rect(
-        &mut buffer,
+        buffer,
         scaled_coord(92.0).round() as usize,
         scaled_coord(116.0).round() as usize,
         scaled_size(840.0).round() as usize,
@@ -36,7 +42,7 @@ pub fn render_huawei_lobby_texture(message: &str) -> Vec<u8> {
         [17, 42, 56],
     );
     fill_rounded_rect(
-        &mut buffer,
+        buffer,
         scaled_coord(92.0).round() as usize,
         scaled_coord(116.0).round() as usize,
         scaled_size(12.0).round() as usize,
@@ -45,7 +51,7 @@ pub fn render_huawei_lobby_texture(message: &str) -> Vec<u8> {
         [44, 178, 199],
     );
     fill_circle(
-        &mut buffer,
+        buffer,
         scaled_coord(151.0).round() as usize,
         scaled_coord(187.0).round() as usize,
         scaled_size(14.0).round() as usize,
@@ -56,7 +62,7 @@ pub fn render_huawei_lobby_texture(message: &str) -> Vec<u8> {
         FontRef::try_from_slice(include_bytes!("../resources/NotoSansCJKsc-HuaweiLobby.otf"))
             .unwrap();
     draw_text(
-        &mut buffer,
+        buffer,
         &font,
         "HUAWEI VR GLASS · ALVR",
         (scaled_coord(184.0), scaled_coord(170.0)),
@@ -67,7 +73,7 @@ pub fn render_huawei_lobby_texture(message: &str) -> Vec<u8> {
         VerticalAlign::Top,
     );
     draw_text(
-        &mut buffer,
+        buffer,
         &font,
         "正在准备电脑 VR 串流",
         (scaled_coord(146.0), scaled_coord(240.0)),
@@ -78,7 +84,7 @@ pub fn render_huawei_lobby_texture(message: &str) -> Vec<u8> {
         VerticalAlign::Top,
     );
     draw_text(
-        &mut buffer,
+        buffer,
         &font,
         message,
         (scaled_coord(146.0), scaled_coord(348.0)),
@@ -89,7 +95,7 @@ pub fn render_huawei_lobby_texture(message: &str) -> Vec<u8> {
         VerticalAlign::Top,
     );
     fill_rounded_rect(
-        &mut buffer,
+        buffer,
         scaled_coord(146.0).round() as usize,
         scaled_coord(768.0).round() as usize,
         scaled_size(730.0).round() as usize,
@@ -98,7 +104,7 @@ pub fn render_huawei_lobby_texture(message: &str) -> Vec<u8> {
         [52, 79, 91],
     );
     draw_text(
-        &mut buffer,
+        buffer,
         &font,
         "请保持电脑端 ALVR Dashboard 与 SteamVR 运行",
         (scaled_coord(146.0), scaled_coord(803.0)),
@@ -108,8 +114,6 @@ pub fn render_huawei_lobby_texture(message: &str) -> Vec<u8> {
         HorizontalAlign::Left,
         VerticalAlign::Top,
     );
-
-    buffer
 }
 
 fn background_color(blend: f32) -> [u8; 3] {
@@ -237,16 +241,33 @@ mod tests {
 
     #[test]
     fn renders_expected_rgba_lobby_texture_dimensions() {
+        assert_eq!(HUAWEI_LOBBY_TEXTURE_SIDE, 1024);
         let pixels = render_huawei_lobby_texture("正在搜索电脑串流端…");
         assert_eq!(
             pixels.len(),
             HUAWEI_LOBBY_TEXTURE_SIDE * HUAWEI_LOBBY_TEXTURE_SIDE * 4
         );
-        // Verify alpha channel is opaque and foreground card differs from background corner.
-        assert_eq!(pixels[3], 255);
+        // Verify alpha channel is opaque across all pixels and foreground card differs from background corner.
+        assert!(pixels.as_chunks::<4>().0.iter().all(|rgba| rgba[3] == 255));
         let center_offset = (HUAWEI_LOBBY_TEXTURE_SIDE / 2 * HUAWEI_LOBBY_TEXTURE_SIDE
             + HUAWEI_LOBBY_TEXTURE_SIDE / 2)
             * 4;
         assert_ne!(&pixels[0..3], &pixels[center_offset..center_offset + 3]);
+    }
+
+    #[test]
+    fn render_into_reuses_existing_buffer_allocation() {
+        let mut buffer = Vec::new();
+        render_huawei_lobby_texture_into("正在搜索电脑串流端…", &mut buffer);
+        let expected_len = HUAWEI_LOBBY_TEXTURE_SIDE * HUAWEI_LOBBY_TEXTURE_SIDE * 4;
+        let ptr = buffer.as_ptr();
+        let cap = buffer.capacity();
+        assert_eq!(buffer.len(), expected_len);
+
+        render_huawei_lobby_texture_into("已连接到电脑端，等待开始串流", &mut buffer);
+        assert_eq!(buffer.as_ptr(), ptr);
+        assert_eq!(buffer.capacity(), cap);
+        assert_eq!(buffer.len(), expected_len);
+        assert!(buffer.as_chunks::<4>().0.iter().all(|rgba| rgba[3] == 255));
     }
 }
