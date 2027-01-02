@@ -683,39 +683,6 @@ fn run_inner(native_window: *mut c_void) -> Result<(), String> {
             Duration::from_secs_f32(1.0 / HUAWEI_REFRESH_RATE_HZ)
         };
 
-        let (flags, views) = xr_session
-            .locate_views(
-                xr::ViewConfigurationType::PRIMARY_STEREO,
-                frame_state.predicted_display_time,
-                &stage_space,
-            )
-            .map_err(|err| format!("locate_views failed: {err}"))?;
-
-        if flags.contains(xr::ViewStateFlags::ORIENTATION_VALID) && views.len() >= 2 {
-            last_view_params = [
-                ViewParams {
-                    pose: crate::from_xr_pose(views[0].pose),
-                    fov: crate::from_xr_fov(views[0].fov),
-                },
-                ViewParams {
-                    pose: crate::from_xr_pose(views[1].pose),
-                    fov: crate::from_xr_fov(views[1].fov),
-                },
-            ];
-        }
-
-        let frame_poll_deadline = Instant::now() + frame_interval.mul_f32(0.8);
-        let (frame_timestamp, hardware_buffer, should_report_frame) = if let Some((_, source)) =
-            &mut decoder
-            && let Some(frame) = source.get_frame_until(frame_poll_deadline)
-        {
-            let should_report = frame_telemetry.should_report(frame.timestamp, frame.is_reused)
-                && !frame.buffer_ptr.is_null();
-            (frame.timestamp, frame.buffer_ptr, should_report)
-        } else {
-            (display_time, ptr::null_mut(), false)
-        };
-
         if stream_renderer.is_some() {
             let int_ctx = interaction_context.read();
             let _ = xr_session.sync_actions(&[(&int_ctx.action_set).into()]);
@@ -833,7 +800,41 @@ fn run_inner(native_window: *mut c_void) -> Result<(), String> {
                 face: Default::default(),
                 body: None,
             });
+        } else {
+            let (flags, views) = xr_session
+                .locate_views(
+                    xr::ViewConfigurationType::PRIMARY_STEREO,
+                    frame_state.predicted_display_time,
+                    &stage_space,
+                )
+                .map_err(|err| format!("locate_views failed: {err}"))?;
+
+            if flags.contains(xr::ViewStateFlags::ORIENTATION_VALID) && views.len() >= 2 {
+                last_view_params = [
+                    ViewParams {
+                        pose: crate::from_xr_pose(views[0].pose),
+                        fov: crate::from_xr_fov(views[0].fov),
+                    },
+                    ViewParams {
+                        pose: crate::from_xr_pose(views[1].pose),
+                        fov: crate::from_xr_fov(views[1].fov),
+                    },
+                ];
+            }
         }
+
+        let frame_poll_deadline =
+            input::compute_frame_poll_deadline(frame_wait_end, frame_interval);
+        let (frame_timestamp, hardware_buffer, should_report_frame) = if let Some((_, source)) =
+            &mut decoder
+            && let Some(frame) = source.get_frame_until(frame_poll_deadline)
+        {
+            let should_report = frame_telemetry.should_report(frame.timestamp, frame.is_reused)
+                && !frame.buffer_ptr.is_null();
+            (frame.timestamp, frame.buffer_ptr, should_report)
+        } else {
+            (display_time, ptr::null_mut(), false)
+        };
 
         let active_swapchains = stream_swapchains.as_mut().unwrap_or(&mut lobby_swapchains);
         let resolution = stream_config
