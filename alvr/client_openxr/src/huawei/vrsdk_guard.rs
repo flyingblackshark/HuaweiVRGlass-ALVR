@@ -70,9 +70,214 @@ pub fn contiguous_readable_len_from_maps(maps: &str, addr: usize) -> Option<usiz
     readable_end.map(|end| end.saturating_sub(addr))
 }
 
+#[cfg(any(
+    all(target_os = "android", target_arch = "arm"),
+    all(test, any(target_os = "linux", target_os = "android"))
+))]
+mod pipe_probe {
+    use std::{
+        cell::RefCell,
+        ffi::c_void,
+        io,
+        sync::atomic::{AtomicUsize, Ordering},
+    };
+
+    pub(super) const IOV_CHUNK_SIZE: usize = 64;
+    pub(super) const DRAIN_THRESHOLD: usize = 512;
+    const DRAIN_BUF_SIZE: usize = 512;
+
+    static CACHED_PAGE_SIZE: AtomicUsize = AtomicUsize::new(0);
+
+    pub(super) fn page_size() -> usize {
+        let cached = CACHED_PAGE_SIZE.load(Ordering::Relaxed);
+        if cached != 0 {
+            return cached;
+        }
+        let queried = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
+        let size = if queried > 0 && (queried as usize).is_power_of_two() {
+            queried as usize
+        } else {
+            4096
+        };
+        CACHED_PAGE_SIZE.store(size, Ordering::Relaxed);
+        size
+    }
+
+    struct PipeProbe {
+        read_fd: libc::c_int,
+        write_fd: libc::c_int,
+        pending_bytes: usize,
+    }
+
+    impl PipeProbe {
+        fn new() -> Option<Self> {
+            let mut fds = [-1 as libc::c_int; 2];
+            let rc = unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_NONBLOCK | libc::O_CLOEXEC) };
+            if rc != 0 {
+                return None;
+            }
+            Some(Self {
+                read_fd: fds[0],
+                write_fd: fds[1],
+                pending_bytes: 0,
+            })
+        }
+
+        fn drain(&mut self) -> bool {
+            let mut buf = [0u8; DRAIN_BUF_SIZE];
+            let mut drained_any = false;
+            loop {
+                let rc = unsafe {
+                    libc::read(self.read_fd, buf.as_mut_ptr().cast::<c_void>(), buf.len())
+                };
+                if rc > 0 {
+                    drained_any = true;
+                    self.pending_bytes = self.pending_bytes.saturating_sub(rc as usize);
+                    if (rc as usize) < buf.len() {
+                        break;
+                    }
+                } else if rc == 0 {
+                    self.pending_bytes = 0;
+                    break;
+                } else {
+                    let err = io::Error::last_os_error().raw_os_error().unwrap_or(0);
+                    if err == libc::EINTR {
+                        continue;
+                    }
+                    if err == libc::EAGAIN || err == libc::EWOULDBLOCK {
+                        self.pending_bytes = 0;
+                    }
+                    break;
+                }
+            }
+            drained_any
+        }
+
+        fn writev_chunk(&mut self, iov: &[libc::iovec]) -> bool {
+            if iov.is_empty() {
+                return true;
+            }
+            if self.pending_bytes >= DRAIN_THRESHOLD {
+                self.drain();
+            }
+
+            let mut retried_after_drain = false;
+            loop {
+                let rc =
+                    unsafe { libc::writev(self.write_fd, iov.as_ptr(), iov.len() as libc::c_int) };
+                if rc > 0 {
+                    let written = rc as usize;
+                    self.pending_bytes += written;
+                    if written == iov.len() {
+                        return true;
+                    }
+                    // Short write indicates copy_from_user faulted on a subsequent iovec (or an
+                    // unexpectedly small pipe buffer); fall back to /proc/self/maps.
+                    if self.pending_bytes >= DRAIN_THRESHOLD {
+                        self.drain();
+                    }
+                    return false;
+                }
+                if rc == 0 {
+                    return false;
+                }
+
+                let err = io::Error::last_os_error().raw_os_error().unwrap_or(0);
+                if err == libc::EINTR {
+                    continue;
+                }
+                if (err == libc::EAGAIN || err == libc::EWOULDBLOCK) && !retried_after_drain {
+                    retried_after_drain = true;
+                    if self.drain() {
+                        continue;
+                    }
+                }
+                return false;
+            }
+        }
+
+        fn is_readable(&mut self, addr: usize, len: usize) -> bool {
+            if len == 0 {
+                return true;
+            }
+            let Some(end) = addr.checked_add(len) else {
+                return false;
+            };
+
+            let ps = page_size();
+            let page_mask = !(ps - 1);
+            let last_page = (end - 1) & page_mask;
+
+            let mut iovs = [libc::iovec {
+                iov_base: std::ptr::null_mut(),
+                iov_len: 1,
+            }; IOV_CHUNK_SIZE];
+            let mut count = 0usize;
+
+            let mut cur = Some(addr);
+            while let Some(probe_addr) = cur {
+                iovs[count] = libc::iovec {
+                    iov_base: probe_addr as *mut c_void,
+                    iov_len: 1,
+                };
+                count += 1;
+
+                if count == IOV_CHUNK_SIZE {
+                    if !self.writev_chunk(&iovs[..count]) {
+                        return false;
+                    }
+                    count = 0;
+                }
+
+                let cur_page = probe_addr & page_mask;
+                if cur_page >= last_page {
+                    break;
+                }
+                cur = cur_page.checked_add(ps);
+            }
+
+            count == 0 || self.writev_chunk(&iovs[..count])
+        }
+    }
+
+    impl Drop for PipeProbe {
+        fn drop(&mut self) {
+            unsafe {
+                libc::close(self.read_fd);
+                libc::close(self.write_fd);
+            }
+        }
+    }
+
+    thread_local! {
+        static PIPE_PROBE: RefCell<Option<PipeProbe>> = const { RefCell::new(None) };
+    }
+
+    /// Probes whether every page spanned by `[addr, addr + len)` is readable using a thread-local
+    /// non-blocking pipe and `writev`. Returns `false` if any spanned page faults (`EFAULT` or
+    /// short write) or if the pipe cannot be initialized, signaling the caller to fall back to
+    /// `/proc/self/maps`.
+    pub(super) fn is_range_readable(addr: usize, len: usize) -> bool {
+        PIPE_PROBE
+            .try_with(|cell| {
+                let Ok(mut slot) = cell.try_borrow_mut() else {
+                    return false;
+                };
+                if slot.is_none() {
+                    *slot = PipeProbe::new();
+                }
+                let Some(probe) = slot.as_mut() else {
+                    return false;
+                };
+                probe.is_readable(addr, len)
+            })
+            .unwrap_or(false)
+    }
+}
+
 #[cfg(all(target_os = "android", target_arch = "arm"))]
 mod android_arm {
-    use super::contiguous_readable_len_from_maps;
+    use super::{contiguous_readable_len_from_maps, pipe_probe};
     use alvr_common::{info, warn};
     use std::{
         ffi::{CStr, c_void},
@@ -147,6 +352,7 @@ mod android_arm {
         let sub_ptr = REAL_GL_BUFFER_SUB_DATA.load(Ordering::Acquire);
         if requested >= MIN_GUARD_CHECK_BYTES
             && sub_ptr != 0
+            && !pipe_probe::is_range_readable(data as usize, requested)
             && let Ok(maps) = fs::read_to_string("/proc/self/maps")
             && let Some(readable) = contiguous_readable_len_from_maps(&maps, data as usize)
             && readable < requested
@@ -179,7 +385,7 @@ mod android_arm {
     }
 
     unsafe fn patch_got_slot(slot: *mut usize, replacement: usize) -> Result<usize, i32> {
-        let page_size = unsafe { libc::sysconf(libc::_SC_PAGESIZE) }.max(4096) as usize;
+        let page_size = pipe_probe::page_size();
         let slot_addr = slot as usize;
         let page_start = slot_addr & !(page_size - 1);
 
@@ -388,5 +594,135 @@ c0020000-c0030000 rw-p 00000000 00:00 0
             contiguous_readable_len_from_maps(SAMPLE_MAPS, 0xc001_5000),
             None
         );
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    mod pipe_probe_tests {
+        use super::super::pipe_probe::{
+            DRAIN_THRESHOLD, IOV_CHUNK_SIZE, is_range_readable, page_size,
+        };
+        use std::ffi::c_void;
+
+        struct MmapRegion {
+            ptr: *mut c_void,
+            len: usize,
+        }
+
+        impl MmapRegion {
+            fn new(len: usize) -> Self {
+                let ptr = unsafe {
+                    libc::mmap(
+                        std::ptr::null_mut(),
+                        len,
+                        libc::PROT_READ | libc::PROT_WRITE,
+                        libc::MAP_PRIVATE | libc::MAP_ANONYMOUS,
+                        -1,
+                        0,
+                    )
+                };
+                assert_ne!(ptr, libc::MAP_FAILED, "mmap failed");
+                Self { ptr, len }
+            }
+
+            fn addr(&self) -> usize {
+                self.ptr as usize
+            }
+        }
+
+        impl Drop for MmapRegion {
+            fn drop(&mut self) {
+                unsafe {
+                    libc::munmap(self.ptr, self.len);
+                }
+            }
+        }
+
+        #[test]
+        fn probes_readable_heap_buffers() {
+            let ps = page_size();
+            let buf = vec![0x5Au8; ps * 4 + 137];
+            let base = buf.as_ptr() as usize;
+
+            assert!(is_range_readable(base, buf.len()));
+            assert!(is_range_readable(base + 13, buf.len() - 13));
+            assert!(is_range_readable(base, 0));
+            assert!(is_range_readable(base, 1));
+        }
+
+        #[test]
+        fn detects_prot_none_guard_page() {
+            let ps = page_size();
+            let region = MmapRegion::new(ps * 3);
+            let guard_ptr = (region.addr() + ps * 2) as *mut c_void;
+            let rc = unsafe { libc::mprotect(guard_ptr, ps, libc::PROT_NONE) };
+            assert_eq!(rc, 0, "mprotect PROT_NONE failed");
+
+            // Exact readable prefix ending right before the guard page succeeds.
+            assert!(is_range_readable(region.addr(), ps * 2));
+            assert!(is_range_readable(region.addr() + 64, ps * 2 - 64));
+
+            // Extending 1 byte or past the guard page boundary must fail.
+            assert!(!is_range_readable(region.addr(), ps * 2 + 1));
+            assert!(!is_range_readable(region.addr() + ps - 64, ps + 65));
+            assert!(!is_range_readable(guard_ptr as usize, ps));
+        }
+
+        #[test]
+        fn detects_unmapped_tail_address() {
+            let ps = page_size();
+            let ptr = unsafe {
+                libc::mmap(
+                    std::ptr::null_mut(),
+                    ps * 2,
+                    libc::PROT_READ | libc::PROT_WRITE,
+                    libc::MAP_PRIVATE | libc::MAP_ANONYMOUS,
+                    -1,
+                    0,
+                )
+            };
+            assert_ne!(ptr, libc::MAP_FAILED, "mmap failed");
+
+            let tail_ptr = (ptr as usize + ps) as *mut c_void;
+            let rc = unsafe { libc::munmap(tail_ptr, ps) };
+            assert_eq!(rc, 0, "munmap tail page failed");
+
+            let readable_prefix = is_range_readable(ptr as usize, ps);
+            let over_read_tail = is_range_readable(ptr as usize, ps + 1);
+            let tail_only = is_range_readable(tail_ptr as usize, ps);
+
+            unsafe {
+                libc::munmap(ptr, ps);
+            }
+
+            assert!(readable_prefix);
+            assert!(!over_read_tail);
+            assert!(!tail_only);
+        }
+
+        #[test]
+        fn probes_multi_chunk_buffers_and_drains_pipe() {
+            let ps = page_size();
+            let pages = IOV_CHUNK_SIZE * 2 + 17;
+            let region = MmapRegion::new(ps * (pages + 1));
+
+            // Repeated multi-chunk probes exceed DRAIN_THRESHOLD to exercise pipe draining.
+            let iterations = (DRAIN_THRESHOLD / pages) + 4;
+            for _ in 0..iterations {
+                assert!(is_range_readable(region.addr(), ps * pages));
+            }
+
+            // Guard page placed beyond the first IOV_CHUNK_SIZE chunk must still be detected.
+            let guard_ptr = (region.addr() + ps * pages) as *mut c_void;
+            let rc = unsafe { libc::mprotect(guard_ptr, ps, libc::PROT_NONE) };
+            assert_eq!(rc, 0, "mprotect PROT_NONE failed");
+
+            assert!(is_range_readable(region.addr(), ps * pages));
+            assert!(!is_range_readable(region.addr(), ps * pages + 1));
+        }
+
+        #[test]
+        fn rejects_address_overflow() {
+            assert!(!is_range_readable(usize::MAX - 16, 64));
+        }
     }
 }

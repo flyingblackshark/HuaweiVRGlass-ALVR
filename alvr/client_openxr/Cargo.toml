@@ -32,6 +32,9 @@ libc = "0.2"
 ndk = { version = "0.9", features = ["nativewindow"] }
 ndk-context = "0.1"
 
+[target.'cfg(target_os = "linux")'.dev-dependencies]
+libc = "0.2"
+
 [package.metadata.android]
 package = "alvr.client.dev"                # Changed for Meta Store
 install_location = "auto"
