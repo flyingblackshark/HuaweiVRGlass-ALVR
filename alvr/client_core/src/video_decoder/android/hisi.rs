@@ -18,6 +18,8 @@ pub const OUTPUT_DEQUEUE_TIMEOUT: Duration = Duration::from_millis(20);
 // request 14..17 buffers on output port reconfiguration and fail with ERROR_UNSUPPORTED (-1010).
 pub const IMAGE_READER_MAX_IMAGES: usize = 3;
 pub const MAX_BOUNDED_OPERATING_RATE: i32 = 240;
+pub const DEFAULT_BOUNDED_OPERATING_RATE: i32 = 120;
+pub const OPERATING_RATE_HEADROOM_FACTOR: f32 = 1.5;
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum OptionDecision {
@@ -46,56 +48,83 @@ pub fn supports_codec(codec: CodecType) -> bool {
     decoder_name_for_codec(codec).is_some()
 }
 
-pub fn filter_mediacodec_option(key: &str, prop: &MediacodecProperty) -> OptionDecision {
+pub fn bounded_operating_rate(refresh_rate_hint: Option<f32>) -> i32 {
+    match refresh_rate_hint {
+        Some(hz) if hz.is_finite() && hz > 0.0 => {
+            let scaled = (hz * OPERATING_RATE_HEADROOM_FACTOR).ceil();
+            if !scaled.is_finite() || scaled >= MAX_BOUNDED_OPERATING_RATE as f32 {
+                MAX_BOUNDED_OPERATING_RATE
+            } else {
+                (scaled as i32).clamp(1, MAX_BOUNDED_OPERATING_RATE)
+            }
+        }
+        _ => DEFAULT_BOUNDED_OPERATING_RATE,
+    }
+}
+
+pub fn configured_frame_rate(refresh_rate_hint: Option<f32>) -> Option<i32> {
+    match refresh_rate_hint {
+        Some(hz) if hz.is_finite() && hz > 0.0 => {
+            let rounded = hz.round();
+            if !rounded.is_finite() || rounded < 1.0 {
+                None
+            } else if rounded >= MAX_BOUNDED_OPERATING_RATE as f32 {
+                Some(MAX_BOUNDED_OPERATING_RATE)
+            } else {
+                Some(rounded as i32)
+            }
+        }
+        _ => None,
+    }
+}
+
+pub fn filter_mediacodec_option(
+    key: &str,
+    prop: &MediacodecProperty,
+    refresh_rate_hint: Option<f32>,
+) -> OptionDecision {
     if key.starts_with("vendor.qti-") {
         return OptionDecision::Skip("Qualcomm vendor key");
     }
 
     match key {
         "priority" => OptionDecision::Apply,
-        "operating-rate" => match prop.ty {
-            MediacodecPropType::Int32 => match prop.value.parse::<i32>() {
-                Ok(rate) if (1..=MAX_BOUNDED_OPERATING_RATE).contains(&rate) => {
-                    OptionDecision::Apply
-                }
-                Ok(rate) if rate > MAX_BOUNDED_OPERATING_RATE => {
-                    OptionDecision::Clamp(MediacodecProperty {
+        "operating-rate" => {
+            let max_rate = bounded_operating_rate(refresh_rate_hint);
+            match prop.ty {
+                MediacodecPropType::Int32 => match prop.value.parse::<i32>() {
+                    Ok(rate) if (1..=max_rate).contains(&rate) => OptionDecision::Apply,
+                    Ok(rate) if rate > max_rate => OptionDecision::Clamp(MediacodecProperty {
                         ty: MediacodecPropType::Int32,
-                        value: MAX_BOUNDED_OPERATING_RATE.to_string(),
-                    })
-                }
-                _ => OptionDecision::Skip("invalid operating-rate"),
-            },
-            MediacodecPropType::Int64 => match prop.value.parse::<i64>() {
-                Ok(rate) if (1..=i64::from(MAX_BOUNDED_OPERATING_RATE)).contains(&rate) => {
-                    OptionDecision::Apply
-                }
-                Ok(rate) if rate > i64::from(MAX_BOUNDED_OPERATING_RATE) => {
-                    OptionDecision::Clamp(MediacodecProperty {
-                        ty: MediacodecPropType::Int64,
-                        value: MAX_BOUNDED_OPERATING_RATE.to_string(),
-                    })
-                }
-                _ => OptionDecision::Skip("invalid operating-rate"),
-            },
-            MediacodecPropType::Float => match prop.value.parse::<f32>() {
-                Ok(rate)
-                    if rate.is_finite()
-                        && rate > 0.0
-                        && rate <= MAX_BOUNDED_OPERATING_RATE as f32 =>
-                {
-                    OptionDecision::Apply
-                }
-                Ok(rate) if rate.is_finite() && rate > MAX_BOUNDED_OPERATING_RATE as f32 => {
-                    OptionDecision::Clamp(MediacodecProperty {
-                        ty: MediacodecPropType::Float,
-                        value: MAX_BOUNDED_OPERATING_RATE.to_string(),
-                    })
-                }
-                _ => OptionDecision::Skip("invalid operating-rate"),
-            },
-            MediacodecPropType::String => OptionDecision::Skip("invalid operating-rate"),
-        },
+                        value: max_rate.to_string(),
+                    }),
+                    _ => OptionDecision::Skip("invalid operating-rate"),
+                },
+                MediacodecPropType::Int64 => match prop.value.parse::<i64>() {
+                    Ok(rate) if (1..=i64::from(max_rate)).contains(&rate) => OptionDecision::Apply,
+                    Ok(rate) if rate > i64::from(max_rate) => {
+                        OptionDecision::Clamp(MediacodecProperty {
+                            ty: MediacodecPropType::Int64,
+                            value: max_rate.to_string(),
+                        })
+                    }
+                    _ => OptionDecision::Skip("invalid operating-rate"),
+                },
+                MediacodecPropType::Float => match prop.value.parse::<f32>() {
+                    Ok(rate) if rate.is_finite() && rate > 0.0 && rate <= max_rate as f32 => {
+                        OptionDecision::Apply
+                    }
+                    Ok(rate) if rate.is_finite() && rate > max_rate as f32 => {
+                        OptionDecision::Clamp(MediacodecProperty {
+                            ty: MediacodecPropType::Float,
+                            value: max_rate.to_string(),
+                        })
+                    }
+                    _ => OptionDecision::Skip("invalid operating-rate"),
+                },
+                MediacodecPropType::String => OptionDecision::Skip("invalid operating-rate"),
+            }
+        }
         _ => OptionDecision::Skip("not in HiSilicon allowlist"),
     }
 }
@@ -271,57 +300,146 @@ mod tests {
     }
 
     #[test]
+    fn computes_bounded_operating_rate_and_frame_rate_from_refresh_rate() {
+        assert_eq!(bounded_operating_rate(Some(70.0)), 105);
+        assert_eq!(bounded_operating_rate(Some(90.0)), 135);
+        assert_eq!(bounded_operating_rate(Some(120.0)), 180);
+        assert_eq!(bounded_operating_rate(Some(160.0)), 240);
+        assert_eq!(
+            bounded_operating_rate(Some(200.0)),
+            MAX_BOUNDED_OPERATING_RATE
+        );
+        assert_eq!(
+            bounded_operating_rate(Some(f32::MAX)),
+            MAX_BOUNDED_OPERATING_RATE
+        );
+        assert_eq!(bounded_operating_rate(None), DEFAULT_BOUNDED_OPERATING_RATE);
+        for invalid in [0.0, -70.0, f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            assert_eq!(
+                bounded_operating_rate(Some(invalid)),
+                DEFAULT_BOUNDED_OPERATING_RATE,
+                "expected invalid refresh rate {invalid} to fall back to default"
+            );
+            assert_eq!(
+                configured_frame_rate(Some(invalid)),
+                None,
+                "expected invalid refresh rate {invalid} to produce no frame-rate"
+            );
+        }
+
+        assert_eq!(configured_frame_rate(Some(70.0)), Some(70));
+        assert_eq!(configured_frame_rate(Some(69.6)), Some(70));
+        assert_eq!(configured_frame_rate(Some(90.0)), Some(90));
+        assert_eq!(configured_frame_rate(Some(0.4)), None);
+        assert_eq!(configured_frame_rate(None), None);
+        assert_eq!(
+            configured_frame_rate(Some(300.0)),
+            Some(MAX_BOUNDED_OPERATING_RATE)
+        );
+    }
+
+    #[test]
     fn filters_mediacodec_options_for_hisilicon() {
         assert_eq!(
-            filter_mediacodec_option("priority", &int32_prop(0)),
+            filter_mediacodec_option("priority", &int32_prop(0), Some(70.0)),
             OptionDecision::Apply
         );
         assert_eq!(
-            filter_mediacodec_option("operating-rate", &int32_prop(70)),
+            filter_mediacodec_option("operating-rate", &int32_prop(70), Some(70.0)),
             OptionDecision::Apply
         );
         assert_eq!(
-            filter_mediacodec_option("operating-rate", &int32_prop(i32::MAX)),
+            filter_mediacodec_option("operating-rate", &int32_prop(85), Some(70.0)),
+            OptionDecision::Apply
+        );
+        assert_eq!(
+            filter_mediacodec_option("operating-rate", &int32_prop(i32::MAX), Some(70.0)),
+            OptionDecision::Clamp(int32_prop(105))
+        );
+        assert_eq!(
+            filter_mediacodec_option("operating-rate", &int32_prop(i32::MAX), Some(90.0)),
+            OptionDecision::Clamp(int32_prop(135))
+        );
+        assert_eq!(
+            filter_mediacodec_option("operating-rate", &int32_prop(i32::MAX), None),
+            OptionDecision::Clamp(int32_prop(DEFAULT_BOUNDED_OPERATING_RATE))
+        );
+        assert_eq!(
+            filter_mediacodec_option("operating-rate", &int32_prop(i32::MAX), Some(200.0)),
             OptionDecision::Clamp(int32_prop(MAX_BOUNDED_OPERATING_RATE))
         );
         assert!(matches!(
-            filter_mediacodec_option("vendor.qti-ext-dec-low-latency.enable", &int32_prop(1)),
+            filter_mediacodec_option(
+                "vendor.qti-ext-dec-low-latency.enable",
+                &int32_prop(1),
+                Some(70.0)
+            ),
+            OptionDecision::Skip(_)
+        ));
+        assert!(matches!(
+            filter_mediacodec_option("frame-rate", &int32_prop(70), Some(70.0)),
             OptionDecision::Skip(_)
         ));
     }
 
     #[test]
     fn clamps_and_validates_operating_rate_options() {
-        // Int32: positive <= 240 applies, > 240 clamps, <= 0 or unparseable skips.
+        // 70 Hz stream -> ceiling is 105 fps.
         assert_eq!(
-            filter_mediacodec_option("operating-rate", &int32_prop(1)),
+            filter_mediacodec_option("operating-rate", &int32_prop(1), Some(70.0)),
             OptionDecision::Apply
         );
         assert_eq!(
-            filter_mediacodec_option("operating-rate", &int32_prop(MAX_BOUNDED_OPERATING_RATE)),
+            filter_mediacodec_option("operating-rate", &int32_prop(105), Some(70.0)),
+            OptionDecision::Apply
+        );
+        assert_eq!(
+            filter_mediacodec_option("operating-rate", &int32_prop(106), Some(70.0)),
+            OptionDecision::Clamp(int32_prop(105))
+        );
+        assert_eq!(
+            filter_mediacodec_option("operating-rate", &int32_prop(i32::MAX), Some(70.0)),
+            OptionDecision::Clamp(int32_prop(105))
+        );
+        // High refresh rate (200 Hz) still caps at MAX_BOUNDED_OPERATING_RATE (240).
+        assert_eq!(
+            filter_mediacodec_option(
+                "operating-rate",
+                &int32_prop(MAX_BOUNDED_OPERATING_RATE),
+                Some(200.0)
+            ),
             OptionDecision::Apply
         );
         assert_eq!(
             filter_mediacodec_option(
                 "operating-rate",
-                &int32_prop(MAX_BOUNDED_OPERATING_RATE + 1)
+                &int32_prop(MAX_BOUNDED_OPERATING_RATE + 1),
+                Some(200.0)
             ),
             OptionDecision::Clamp(int32_prop(MAX_BOUNDED_OPERATING_RATE))
         );
-        assert_eq!(
-            filter_mediacodec_option("operating-rate", &int32_prop(i32::MAX)),
-            OptionDecision::Clamp(int32_prop(MAX_BOUNDED_OPERATING_RATE))
-        );
+        // Non-finite refresh rate falls back to 120 fps ceiling.
+        for invalid_hz in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY, 0.0, -70.0] {
+            assert_eq!(
+                filter_mediacodec_option("operating-rate", &int32_prop(120), Some(invalid_hz)),
+                OptionDecision::Apply
+            );
+            assert_eq!(
+                filter_mediacodec_option("operating-rate", &int32_prop(121), Some(invalid_hz)),
+                OptionDecision::Clamp(int32_prop(DEFAULT_BOUNDED_OPERATING_RATE))
+            );
+        }
+        // <= 0 or unparseable Int32 skips.
         assert!(matches!(
-            filter_mediacodec_option("operating-rate", &int32_prop(0)),
+            filter_mediacodec_option("operating-rate", &int32_prop(0), Some(70.0)),
             OptionDecision::Skip(_)
         ));
         assert!(matches!(
-            filter_mediacodec_option("operating-rate", &int32_prop(-1)),
+            filter_mediacodec_option("operating-rate", &int32_prop(-1), Some(70.0)),
             OptionDecision::Skip(_)
         ));
         assert!(matches!(
-            filter_mediacodec_option("operating-rate", &int32_prop(i32::MIN)),
+            filter_mediacodec_option("operating-rate", &int32_prop(i32::MIN), Some(70.0)),
             OptionDecision::Skip(_)
         ));
         assert!(matches!(
@@ -330,42 +448,59 @@ mod tests {
                 &MediacodecProperty {
                     ty: MediacodecPropType::Int32,
                     value: "not-a-number".to_string(),
-                }
+                },
+                Some(70.0)
             ),
             OptionDecision::Skip(_)
         ));
 
-        // Int64: positive <= 240 applies, > 240 clamps, <= 0 skips.
+        // Int64: positive <= ceiling applies, > ceiling clamps, <= 0 skips.
         assert_eq!(
-            filter_mediacodec_option("operating-rate", &int64_prop(120)),
+            filter_mediacodec_option("operating-rate", &int64_prop(105), Some(70.0)),
             OptionDecision::Apply
         );
         assert_eq!(
-            filter_mediacodec_option("operating-rate", &int64_prop(i64::MAX)),
-            OptionDecision::Clamp(int64_prop(i64::from(MAX_BOUNDED_OPERATING_RATE)))
+            filter_mediacodec_option("operating-rate", &int64_prop(120), Some(70.0)),
+            OptionDecision::Clamp(int64_prop(105))
+        );
+        assert_eq!(
+            filter_mediacodec_option("operating-rate", &int64_prop(120), None),
+            OptionDecision::Apply
+        );
+        assert_eq!(
+            filter_mediacodec_option("operating-rate", &int64_prop(i64::MAX), Some(90.0)),
+            OptionDecision::Clamp(int64_prop(135))
         );
         assert!(matches!(
-            filter_mediacodec_option("operating-rate", &int64_prop(0)),
+            filter_mediacodec_option("operating-rate", &int64_prop(0), Some(70.0)),
             OptionDecision::Skip(_)
         ));
         assert!(matches!(
-            filter_mediacodec_option("operating-rate", &int64_prop(-10)),
+            filter_mediacodec_option("operating-rate", &int64_prop(-10), Some(70.0)),
             OptionDecision::Skip(_)
         ));
 
-        // Float: finite positive <= 240 applies, finite > 240 clamps, non-positive or non-finite skips.
+        // Float: finite positive <= ceiling applies, finite > ceiling clamps, non-positive or non-finite skips.
         assert_eq!(
-            filter_mediacodec_option("operating-rate", &float_prop("240.0")),
+            filter_mediacodec_option("operating-rate", &float_prop("105.0"), Some(70.0)),
             OptionDecision::Apply
         );
         assert_eq!(
-            filter_mediacodec_option("operating-rate", &float_prop("300.5")),
+            filter_mediacodec_option("operating-rate", &float_prop("105.5"), Some(70.0)),
+            OptionDecision::Clamp(float_prop("105"))
+        );
+        assert_eq!(
+            filter_mediacodec_option("operating-rate", &float_prop("240.0"), Some(200.0)),
+            OptionDecision::Apply
+        );
+        assert_eq!(
+            filter_mediacodec_option("operating-rate", &float_prop("300.5"), Some(200.0)),
             OptionDecision::Clamp(float_prop(&MAX_BOUNDED_OPERATING_RATE.to_string()))
         );
         for invalid in ["0.0", "-1.0", "NaN", "inf", "-inf", "abc"] {
             assert!(
                 matches!(
-                    filter_mediacodec_option("operating-rate", &float_prop(invalid)),
+                    filter_mediacodec_option("operating-rate", &float_prop(invalid), Some(70.0)),
                     OptionDecision::Skip(_)
                 ),
                 "expected float operating-rate {invalid} to be skipped"
@@ -374,7 +509,7 @@ mod tests {
 
         // String is always skipped.
         assert!(matches!(
-            filter_mediacodec_option("operating-rate", &string_prop("240")),
+            filter_mediacodec_option("operating-rate", &string_prop("105"), Some(70.0)),
             OptionDecision::Skip(_)
         ));
     }

@@ -547,12 +547,16 @@ fn run_inner(native_window: *mut c_void) -> Result<(), String> {
                             encoded_view_resolution.x.saturating_mul(2),
                             encoded_view_resolution.y,
                         ));
+                        let refresh_rate_hint = (cfg.refresh_rate_hint.is_finite()
+                            && cfg.refresh_rate_hint > 0.0)
+                            .then_some(cfg.refresh_rate_hint);
                         let new_config = VideoDecoderConfig {
                             codec,
                             force_software_decoder: cfg.force_software_decoder,
                             max_buffering_frames: cfg.max_buffering_frames,
                             buffering_history_weight: cfg.buffering_history_weight,
                             configured_frame_size,
+                            refresh_rate_hint,
                             options: cfg.decoder_options.clone(),
                             config_buffer: config_nal,
                         };
@@ -569,7 +573,7 @@ fn run_inner(native_window: *mut c_void) -> Result<(), String> {
                         }
 
                         diag_log(&format!(
-                            "DecoderConfig: codec={codec:?}, nal_len={}, size={configured_frame_size:?}",
+                            "DecoderConfig: codec={codec:?}, nal_len={}, size={configured_frame_size:?}, refresh_rate={refresh_rate_hint:?}",
                             new_config.config_buffer.len(),
                         ));
                         if let Some(renderer) = &stream_renderer {

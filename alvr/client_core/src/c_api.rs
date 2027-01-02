@@ -899,6 +899,7 @@ pub extern "C" fn alvr_create_decoder(config: AlvrDecoderConfig) {
         max_buffering_frames: config.max_buffering_frames,
         buffering_history_weight: config.buffering_history_weight,
         configured_frame_size: None,
+        refresh_rate_hint: None,
         options: if !config.options.is_null() {
             let options =
                 unsafe { slice::from_raw_parts(config.options, config.options_count as usize) };

@@ -45,6 +45,7 @@ pub struct VideoDecoderConfig {
     pub max_buffering_frames: f32,
     pub buffering_history_weight: f32,
     pub configured_frame_size: Option<(u32, u32)>,
+    pub refresh_rate_hint: Option<f32>,
     pub options: Vec<(String, MediacodecProperty)>,
     pub config_buffer: Vec<u8>,
 }
@@ -679,5 +680,34 @@ mod tests {
             alvr_system_info::AndroidThreadPriority::UrgentDisplay
         );
         assert_eq!(DEQUEUE_THREAD_PRIORITY.as_nice(), -8);
+    }
+
+    #[test]
+    fn video_decoder_config_equality_is_deterministic_with_refresh_rate_hint() {
+        let default_cfg = VideoDecoderConfig::default();
+        assert_eq!(default_cfg.refresh_rate_hint, None);
+
+        let cfg_70_a = VideoDecoderConfig {
+            codec: CodecType::H264,
+            configured_frame_size: Some((3072, 1536)),
+            refresh_rate_hint: Some(70.0),
+            config_buffer: vec![0, 0, 0, 1, 0x67],
+            ..Default::default()
+        };
+        let cfg_70_b = cfg_70_a.clone();
+        assert!(cfg_70_a == cfg_70_b);
+        assert!(!(cfg_70_a != cfg_70_b));
+
+        let cfg_90 = VideoDecoderConfig {
+            refresh_rate_hint: Some(90.0),
+            ..cfg_70_a.clone()
+        };
+        assert!(cfg_70_a != cfg_90);
+
+        let cfg_none = VideoDecoderConfig {
+            refresh_rate_hint: None,
+            ..cfg_70_a.clone()
+        };
+        assert!(cfg_70_a != cfg_none);
     }
 }
