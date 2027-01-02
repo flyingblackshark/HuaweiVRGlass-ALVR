@@ -351,16 +351,7 @@ pub fn build_android_client_openxr_lib(profile: Profile, link_stdcpp: bool) {
     build_android_lib_impl("client_openxr", profile, link_stdcpp, false)
 }
 
-pub fn build_android_client(profile: Profile, huawei: bool) {
-    let sh = Shell::new().unwrap();
-
-    let profile_name = match (profile, huawei) {
-        (Profile::Distribution, true) => "distribution-huawei",
-        (Profile::Distribution, false) => "distribution",
-        (Profile::Release, _) => "release",
-        (Profile::Debug, _) => "debug",
-    };
-
+fn android_client_build_flags(profile: Profile, huawei: bool) -> Vec<&'static str> {
     let mut flags = vec![];
     match (profile, huawei) {
         (Profile::Distribution, true) => {
@@ -375,10 +366,26 @@ pub fn build_android_client(profile: Profile, huawei: bool) {
         (Profile::Debug, _) => (),
     }
     if huawei {
-        flags.push("--target");
-        flags.push("armv7-linux-androideabi");
         flags.push("--no-default-features");
     }
+    flags
+}
+
+fn should_create_debug_keystore(profile: Profile, huawei: bool) -> bool {
+    huawei || matches!(profile, Profile::Release | Profile::Distribution)
+}
+
+pub fn build_android_client(profile: Profile, huawei: bool) {
+    let sh = Shell::new().unwrap();
+
+    let profile_name = match (profile, huawei) {
+        (Profile::Distribution, true) => "distribution-huawei",
+        (Profile::Distribution, false) => "distribution",
+        (Profile::Release, _) => "release",
+        (Profile::Debug, _) => "debug",
+    };
+
+    let flags = android_client_build_flags(profile, huawei);
     let flags_ref = &flags;
 
     const ARTIFACT_NAME: &str = "alvr_client_android";
@@ -398,7 +405,7 @@ pub fn build_android_client(profile: Profile, huawei: bool) {
             profile.to_string().to_uppercase()
         ))
         .is_err()
-        && matches!(profile, Profile::Release | Profile::Distribution)
+        && should_create_debug_keystore(profile, huawei)
     {
         let keystore_path = build_dir.join("debug.keystore");
         if !keystore_path.exists() {
@@ -434,10 +441,14 @@ pub fn build_android_client(profile: Profile, huawei: bool) {
     let _push_guard = sh.push_dir(afs::crate_dir("client_openxr"));
     if huawei {
         // Huawei VR Glass packages a custom 32-bit Activity APK directly from the cdylib;
-        // standard cargo-apk does not accept `--target armv7-linux-androideabi`.
-        cmd!(sh, "cargo build --target-dir={target_dir} {flags_ref...}")
-            .run()
-            .unwrap();
+        // use cargo-ndk with API level 26 (matching android_huawei/AndroidManifest.xml)
+        // because standard cargo-apk does not accept `--target armv7-linux-androideabi`.
+        cmd!(
+            sh,
+            "cargo ndk -p 26 -t armeabi-v7a build --target-dir={target_dir} {flags_ref...}"
+        )
+        .run()
+        .unwrap();
         return;
     }
 
@@ -455,4 +466,48 @@ pub fn build_android_client(profile: Profile, huawei: bool) {
         build_dir.join(format!("{ARTIFACT_NAME}.apk")),
     )
     .unwrap();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn huawei_build_flags_omit_explicit_target_for_cargo_ndk() {
+        assert_eq!(
+            android_client_build_flags(Profile::Distribution, true),
+            vec!["--profile", "distribution-huawei", "--no-default-features"]
+        );
+        assert_eq!(
+            android_client_build_flags(Profile::Release, true),
+            vec!["--release", "--no-default-features"]
+        );
+        assert_eq!(
+            android_client_build_flags(Profile::Debug, true),
+            vec!["--no-default-features"]
+        );
+    }
+
+    #[test]
+    fn standard_android_build_flags_unchanged() {
+        assert_eq!(
+            android_client_build_flags(Profile::Distribution, false),
+            vec!["--profile", "distribution"]
+        );
+        assert_eq!(
+            android_client_build_flags(Profile::Release, false),
+            vec!["--release"]
+        );
+        assert!(android_client_build_flags(Profile::Debug, false).is_empty());
+    }
+
+    #[test]
+    fn debug_keystore_guard_covers_huawei_debug_and_release_profiles() {
+        assert!(should_create_debug_keystore(Profile::Debug, true));
+        assert!(should_create_debug_keystore(Profile::Release, true));
+        assert!(should_create_debug_keystore(Profile::Distribution, true));
+        assert!(!should_create_debug_keystore(Profile::Debug, false));
+        assert!(should_create_debug_keystore(Profile::Release, false));
+        assert!(should_create_debug_keystore(Profile::Distribution, false));
+    }
 }
