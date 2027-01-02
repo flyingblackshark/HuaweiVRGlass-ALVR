@@ -1,6 +1,7 @@
 #pragma once
 
 #include "VideoEncoder.h"
+#include <chrono>
 #include <cstdint>
 #include <d3d11.h>
 #include <d3d11_1.h>
@@ -37,7 +38,8 @@ private:
     void SyncExtParamPointers();
     void ConfigureBitrateAndVbv(uint64_t bitrateBps, uint32_t framerate, bool configureVbv);
     void SyncEncodeParams();
-    void UpdateBitrateAndFramerate(uint64_t bitrateBps, uint32_t framerate);
+    void EnsureBitstreamBufferCapacity();
+    void UpdateBitrateAndFramerate(uint64_t bitrateBps, uint32_t framerate, bool insertIDR = false);
     ID3D11Texture2D* PrepareYuvTexture(ID3D11Texture2D* pTexture);
     void CopyToEncoderSurface(ID3D11Texture2D* srcYuvTex, mfxFrameSurface1* dstSurface);
 
@@ -53,6 +55,8 @@ private:
     bool m_useFullRange;
     mfxU32 m_mfxCodecId;
     bool m_forceNextIdr;
+    std::chrono::steady_clock::time_point m_lastVbvRebandTime;
+    bool m_hasVbvRebandTime;
     UINT m_timerResolution;
 
     mfxLoader m_loader;
