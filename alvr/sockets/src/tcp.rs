@@ -3,19 +3,29 @@ use super::{
     SHARD_COMMON_PREFIX_SIZE, ShardPrefix, SocketConnectionConfig, StreamRecvQueues,
 };
 use crate::LOCAL_IP;
-use alvr_common::{ConResult, HandleTryAgain, ToCon, anyhow::Result, con_bail, parking_lot::Mutex};
+use alvr_common::{
+    ConResult, HandleTryAgain, ToCon,
+    anyhow::{Result, bail},
+    con_bail,
+    parking_lot::{Condvar, Mutex},
+};
+use alvr_session::SocketTransport;
 use socket2::Socket;
 use std::{
-    collections::HashMap,
+    collections::{HashMap, VecDeque},
     io::{self, Read, Write},
     mem,
     net::{IpAddr, SocketAddr, TcpListener, TcpStream},
     sync::Arc,
+    thread::{self, JoinHandle},
     time::Duration,
 };
 
 pub const SHARD_PREFIX_SIZE: usize = SHARD_COMMON_PREFIX_SIZE + mem::size_of::<u32>(); // shard size
 const READ_BUFFER_CAPACITY: usize = 64 * 1024;
+const COALESCE_CHUNK_SIZE: usize = 32 * 1024;
+const MAX_PENDING_VIDEO_FRAMES: usize = 2;
+const MAX_RECYCLED_BUFFERS: usize = 8;
 
 pub fn bind(timeout: Duration, port: u16) -> Result<TcpListener> {
     let socket: Socket = TcpListener::bind((LOCAL_IP, port))?.into();
@@ -43,6 +53,9 @@ pub fn accept_from_server(
     }
 
     socket.set_read_timeout(Some(timeout)).to_con()?;
+    socket
+        .set_write_timeout(Some(crate::tcp_write_timeout(timeout)))
+        .to_con()?;
     socket.set_nodelay(true).to_con()?;
 
     Ok(socket)
@@ -67,14 +80,308 @@ pub fn connect_to_client(
     let socket = res?;
 
     socket.set_read_timeout(Some(timeout)).to_con()?;
+    socket
+        .set_write_timeout(Some(crate::tcp_write_timeout(timeout)))
+        .to_con()?;
     socket.set_nodelay(true).to_con()?;
 
     Ok(socket)
 }
 
+struct QueuedPacket {
+    stream_id: u16,
+    packet_index: u32,
+    buffer: Vec<u8>,
+}
+
+struct WriterQueueState {
+    high_priority: VecDeque<QueuedPacket>,
+    video: VecDeque<QueuedPacket>,
+    recycled_buffers: Vec<Vec<u8>>,
+    fatal_error: Option<String>,
+    shutdown: bool,
+}
+
+struct WriterShared {
+    state: Mutex<WriterQueueState>,
+    condvar: Condvar,
+}
+
+struct SocketWriter(Arc<Socket>);
+
+impl Write for SocketWriter {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        self.0.as_ref().write(buf)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.0.as_ref().flush()
+    }
+}
+
+fn recycle_buffer(recycled_buffers: &mut Vec<Vec<u8>>, mut buffer: Vec<u8>) {
+    if recycled_buffers.len() < MAX_RECYCLED_BUFFERS {
+        buffer.clear();
+        recycled_buffers.push(buffer);
+    }
+}
+
+fn append_shard(
+    staging_buf: &mut Vec<u8>,
+    stream_id: u16,
+    packet_index: u32,
+    shards_count: usize,
+    shard_index: usize,
+    shard_payload: &[u8],
+) {
+    let header_start = staging_buf.len();
+    staging_buf.resize(header_start + SHARD_PREFIX_SIZE, 0);
+    ShardPrefix {
+        stream_id,
+        packet_index,
+        shards_count,
+        shard_index,
+    }
+    .write(&mut staging_buf[header_start..header_start + SHARD_COMMON_PREFIX_SIZE]);
+    staging_buf[header_start + SHARD_COMMON_PREFIX_SIZE..header_start + SHARD_PREFIX_SIZE]
+        .copy_from_slice(&(shard_payload.len() as u32).to_le_bytes());
+    staging_buf.extend_from_slice(shard_payload);
+}
+
+fn flush_staging<W: Write>(sink: &mut W, staging_buf: &mut Vec<u8>) -> io::Result<()> {
+    if !staging_buf.is_empty() {
+        sink.write_all(staging_buf)?;
+        staging_buf.clear();
+    }
+    Ok(())
+}
+
+fn drain_high_priority_packets<W: Write>(
+    sink: &mut W,
+    shared: &WriterShared,
+    max_shard_payload_size: usize,
+    staging_buf: &mut Vec<u8>,
+) -> io::Result<()> {
+    loop {
+        let maybe_packet = {
+            let mut state = shared.state.lock();
+            if state.shutdown {
+                None
+            } else {
+                state.high_priority.pop_front()
+            }
+        };
+
+        let Some(packet) = maybe_packet else {
+            break;
+        };
+
+        write_high_priority_packet(sink, shared, packet, max_shard_payload_size, staging_buf)?;
+    }
+
+    flush_staging(sink, staging_buf)
+}
+
+fn write_high_priority_packet<W: Write>(
+    sink: &mut W,
+    shared: &WriterShared,
+    packet: QueuedPacket,
+    max_shard_payload_size: usize,
+    staging_buf: &mut Vec<u8>,
+) -> io::Result<()> {
+    let payload = &packet.buffer[SHARD_PREFIX_SIZE..];
+    let payload_size = payload.len();
+    let shards_count = usize::max(payload_size.div_ceil(max_shard_payload_size), 1);
+
+    for shard_idx in 0..shards_count {
+        let start = shard_idx * max_shard_payload_size;
+        let shard_len = usize::min(max_shard_payload_size, payload_size - start);
+        let wire_len = SHARD_PREFIX_SIZE + shard_len;
+
+        if !staging_buf.is_empty() && staging_buf.len() + wire_len > COALESCE_CHUNK_SIZE {
+            flush_staging(sink, staging_buf)?;
+        }
+
+        append_shard(
+            staging_buf,
+            packet.stream_id,
+            packet.packet_index,
+            shards_count,
+            shard_idx,
+            &payload[start..start + shard_len],
+        );
+    }
+
+    let mut state = shared.state.lock();
+    if !state.shutdown {
+        recycle_buffer(&mut state.recycled_buffers, packet.buffer);
+    }
+
+    Ok(())
+}
+
+fn write_video_packet<W: Write>(
+    sink: &mut W,
+    shared: &WriterShared,
+    packet: QueuedPacket,
+    max_shard_payload_size: usize,
+    staging_buf: &mut Vec<u8>,
+) -> io::Result<()> {
+    let payload = &packet.buffer[SHARD_PREFIX_SIZE..];
+    let payload_size = payload.len();
+    let shards_count = usize::max(payload_size.div_ceil(max_shard_payload_size), 1);
+
+    for shard_idx in 0..shards_count {
+        let start = shard_idx * max_shard_payload_size;
+        let shard_len = usize::min(max_shard_payload_size, payload_size - start);
+        let wire_len = SHARD_PREFIX_SIZE + shard_len;
+
+        if !staging_buf.is_empty() && staging_buf.len() + wire_len > COALESCE_CHUNK_SIZE {
+            flush_staging(sink, staging_buf)?;
+            // Complete shard boundary: let any waiting high-priority packets preempt
+            // before sending the next chunk of this video frame.
+            drain_high_priority_packets(sink, shared, max_shard_payload_size, staging_buf)?;
+        }
+
+        append_shard(
+            staging_buf,
+            packet.stream_id,
+            packet.packet_index,
+            shards_count,
+            shard_idx,
+            &payload[start..start + shard_len],
+        );
+    }
+
+    flush_staging(sink, staging_buf)?;
+
+    let mut state = shared.state.lock();
+    if !state.shutdown {
+        recycle_buffer(&mut state.recycled_buffers, packet.buffer);
+    }
+
+    Ok(())
+}
+
+fn latch_fatal_error(shared: &WriterShared, err: io::Error) {
+    let mut state = shared.state.lock();
+    if state.fatal_error.is_none() {
+        state.fatal_error = Some(err.to_string());
+    }
+    state.high_priority.clear();
+    state.video.clear();
+    state.recycled_buffers.clear();
+}
+
+fn writer_loop<W: Write>(mut sink: W, shared: Arc<WriterShared>, max_packet_size: usize) {
+    let max_shard_payload_size = max_packet_size - SHARD_PREFIX_SIZE;
+    let mut staging_buf = Vec::with_capacity(COALESCE_CHUNK_SIZE + max_packet_size);
+
+    loop {
+        let packet = {
+            let mut state = shared.state.lock();
+            loop {
+                if state.shutdown {
+                    break None;
+                }
+                if let Some(pkt) = state.high_priority.pop_front() {
+                    break Some(pkt);
+                }
+                if let Some(pkt) = state.video.pop_front() {
+                    break Some(pkt);
+                }
+                shared.condvar.wait(&mut state);
+            }
+        };
+
+        let Some(packet) = packet else {
+            break;
+        };
+
+        let res = if packet.stream_id == alvr_packets::VIDEO {
+            write_video_packet(
+                &mut sink,
+                &shared,
+                packet,
+                max_shard_payload_size,
+                &mut staging_buf,
+            )
+        } else {
+            write_high_priority_packet(
+                &mut sink,
+                &shared,
+                packet,
+                max_shard_payload_size,
+                &mut staging_buf,
+            )
+            .and_then(|()| {
+                drain_high_priority_packets(
+                    &mut sink,
+                    &shared,
+                    max_shard_payload_size,
+                    &mut staging_buf,
+                )
+            })
+        };
+
+        if let Err(err) = res {
+            latch_fatal_error(&shared, err);
+            break;
+        }
+    }
+}
+
 pub struct MultiplexedTcpWriter {
-    inner: Mutex<Arc<Socket>>,
-    max_packet_size: usize,
+    shared: Arc<WriterShared>,
+    writer_thread: Mutex<Option<JoinHandle<()>>>,
+}
+
+impl MultiplexedTcpWriter {
+    fn from_sink<W: Write + Send + 'static>(sink: W, max_packet_size: usize) -> Result<Self> {
+        if max_packet_size <= SHARD_PREFIX_SIZE {
+            bail!(
+                "Invalid max_packet_size {max_packet_size}: must exceed SHARD_PREFIX_SIZE ({SHARD_PREFIX_SIZE})"
+            );
+        }
+
+        let shared = Arc::new(WriterShared {
+            state: Mutex::new(WriterQueueState {
+                high_priority: VecDeque::new(),
+                video: VecDeque::new(),
+                recycled_buffers: Vec::new(),
+                fatal_error: None,
+                shutdown: false,
+            }),
+            condvar: Condvar::new(),
+        });
+
+        let thread_shared = Arc::clone(&shared);
+        let handle = thread::Builder::new()
+            .name("alvr-tcp-writer".to_owned())
+            .spawn(move || writer_loop(sink, thread_shared, max_packet_size))?;
+
+        Ok(Self {
+            shared,
+            writer_thread: Mutex::new(Some(handle)),
+        })
+    }
+}
+
+impl Drop for MultiplexedTcpWriter {
+    fn drop(&mut self) {
+        {
+            let mut state = self.shared.state.lock();
+            state.shutdown = true;
+            state.high_priority.clear();
+            state.video.clear();
+            state.recycled_buffers.clear();
+            self.shared.condvar.notify_all();
+        }
+
+        if let Some(handle) = self.writer_thread.get_mut().take() {
+            handle.join().ok();
+        }
+    }
 }
 
 impl MultiplexedSocketWriter for MultiplexedTcpWriter {
@@ -83,22 +390,47 @@ impl MultiplexedSocketWriter for MultiplexedTcpWriter {
     }
 
     fn send(&self, stream_id: u16, packet_index: u32, buffer: &mut Vec<u8>) -> Result<()> {
-        super::send_sharded(
-            buffer,
-            SHARD_PREFIX_SIZE,
-            self.max_packet_size,
+        if buffer.len() < SHARD_PREFIX_SIZE {
+            bail!(
+                "Packet buffer length {} is smaller than SHARD_PREFIX_SIZE ({SHARD_PREFIX_SIZE})",
+                buffer.len()
+            );
+        }
+
+        let mut state = self.shared.state.lock();
+
+        if let Some(err) = &state.fatal_error {
+            bail!("TCP writer failed: {err}");
+        }
+        if state.shutdown {
+            bail!("TCP writer is shut down");
+        }
+
+        let packet_buffer = mem::take(buffer);
+        if let Some(recycled) = state.recycled_buffers.pop() {
+            *buffer = recycled;
+        }
+
+        let packet = QueuedPacket {
             stream_id,
             packet_index,
-            |shard| {
-                let shard_size = (shard.len() - SHARD_PREFIX_SIZE) as u32;
-                shard[SHARD_COMMON_PREFIX_SIZE..SHARD_PREFIX_SIZE]
-                    .copy_from_slice(&shard_size.to_le_bytes());
+            buffer: packet_buffer,
+        };
 
-                self.inner.lock().as_ref().write_all(shard)?;
+        if stream_id == alvr_packets::VIDEO {
+            while state.video.len() >= MAX_PENDING_VIDEO_FRAMES {
+                if let Some(dropped) = state.video.pop_front() {
+                    recycle_buffer(&mut state.recycled_buffers, dropped.buffer);
+                }
+            }
+            state.video.push_back(packet);
+        } else {
+            state.high_priority.push_back(packet);
+        }
 
-                Ok(())
-            },
-        )
+        self.shared.condvar.notify_one();
+
+        Ok(())
     }
 }
 
@@ -359,12 +691,10 @@ pub fn split_multiplexed(
     config: &SocketConnectionConfig,
 ) -> Result<(MultiplexedTcpWriter, MultiplexedTcpReader)> {
     let socket = Arc::new(Socket::from(socket));
-    crate::configure_socket(&socket, config)?;
+    crate::configure_socket(&socket, config, SocketTransport::Tcp)?;
 
-    let writer = MultiplexedTcpWriter {
-        inner: Mutex::new(Arc::clone(&socket)),
-        max_packet_size: config.max_packet_size,
-    };
+    let writer =
+        MultiplexedTcpWriter::from_sink(SocketWriter(Arc::clone(&socket)), config.max_packet_size)?;
 
     let reader = MultiplexedTcpReader {
         read_buf: TcpReadBuffer::new(socket, READ_BUFFER_CAPACITY),
@@ -729,5 +1059,495 @@ mod tests {
         while video_rx.try_recv().is_err() {
             unwrap_con(reader.recv(&stream_queues));
         }
+    }
+
+    fn make_packet_buffer(payload: &[u8]) -> Vec<u8> {
+        let mut buf = vec![0u8; SHARD_PREFIX_SIZE];
+        buf.extend_from_slice(payload);
+        buf
+    }
+
+    struct RecordingSink {
+        data: Arc<Mutex<Vec<u8>>>,
+        write_sizes: Arc<Mutex<Vec<usize>>>,
+        write_count_cv: Arc<Condvar>,
+    }
+
+    impl Write for RecordingSink {
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            self.data.lock().extend_from_slice(buf);
+            self.write_sizes.lock().push(buf.len());
+            self.write_count_cv.notify_all();
+            Ok(buf.len())
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    struct GatedRecordingSink {
+        data: Arc<Mutex<Vec<u8>>>,
+        write_sizes: Arc<Mutex<Vec<usize>>>,
+        gate_state: Arc<(Mutex<(bool, bool)>, Condvar)>, // (first_write_entered, released)
+    }
+
+    impl Write for GatedRecordingSink {
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            {
+                let (lock, cv) = &*self.gate_state;
+                let mut state = lock.lock();
+                if !state.0 {
+                    state.0 = true;
+                    cv.notify_all();
+                    while !state.1 {
+                        cv.wait(&mut state);
+                    }
+                }
+            }
+            self.data.lock().extend_from_slice(buf);
+            self.write_sizes.lock().push(buf.len());
+            Ok(buf.len())
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    fn parse_wire_shards(mut bytes: &[u8]) -> Vec<(ShardPrefix, Vec<u8>)> {
+        let mut shards = Vec::new();
+        while !bytes.is_empty() {
+            assert!(bytes.len() >= SHARD_PREFIX_SIZE);
+            let prefix = ShardPrefix::read(&bytes[..SHARD_COMMON_PREFIX_SIZE]);
+            let payload_len = u32::from_le_bytes(
+                bytes[SHARD_COMMON_PREFIX_SIZE..SHARD_PREFIX_SIZE]
+                    .try_into()
+                    .unwrap(),
+            ) as usize;
+            bytes = &bytes[SHARD_PREFIX_SIZE..];
+            assert!(bytes.len() >= payload_len);
+            let payload = bytes[..payload_len].to_vec();
+            bytes = &bytes[payload_len..];
+            shards.push((prefix, payload));
+        }
+        shards
+    }
+
+    #[test]
+    fn coalesced_video_frames_use_bounded_write_calls_and_reconstruct_identically() {
+        let max_packet_size = 1400;
+        let max_shard_payload = max_packet_size - SHARD_PREFIX_SIZE;
+
+        // 1. Verify write syscall count for 25 KB (1 write) and 100 KB (<= 4 writes).
+        let data = Arc::new(Mutex::new(Vec::new()));
+        let write_sizes = Arc::new(Mutex::new(Vec::new()));
+        let write_count_cv = Arc::new(Condvar::new());
+        let sink = RecordingSink {
+            data: Arc::clone(&data),
+            write_sizes: Arc::clone(&write_sizes),
+            write_count_cv: Arc::clone(&write_count_cv),
+        };
+        let writer = MultiplexedTcpWriter::from_sink(sink, max_packet_size).unwrap();
+
+        let payload_25k: Vec<u8> = (0..(25 * 1024)).map(|i| (i % 251) as u8).collect();
+        let mut pkt_25k = make_packet_buffer(&payload_25k);
+        writer.send(alvr_packets::VIDEO, 0, &mut pkt_25k).unwrap();
+
+        // Wait until the 25 KB frame is flushed.
+        {
+            let mut sizes = write_sizes.lock();
+            while sizes.is_empty() {
+                write_count_cv.wait(&mut sizes);
+            }
+            assert_eq!(
+                sizes.len(),
+                1,
+                "25 KB video frame should coalesce into 1 write call"
+            );
+            assert!(sizes[0] <= COALESCE_CHUNK_SIZE);
+            sizes.clear();
+        }
+
+        let payload_100k: Vec<u8> = (0..(100 * 1024))
+            .map(|i| ((i * 7 + 3) % 251) as u8)
+            .collect();
+        let mut pkt_100k = make_packet_buffer(&payload_100k);
+        writer.send(alvr_packets::VIDEO, 1, &mut pkt_100k).unwrap();
+
+        let expected_100k_shards = payload_100k.len().div_ceil(max_shard_payload);
+        let expected_100k_wire_len = payload_100k.len() + expected_100k_shards * SHARD_PREFIX_SIZE;
+        let expected_total_wire_len = data.lock().len() + expected_100k_wire_len;
+
+        // Wait until all bytes for the 100 KB frame have been written.
+        {
+            let mut sizes = write_sizes.lock();
+            while data.lock().len() < expected_total_wire_len {
+                write_count_cv.wait(&mut sizes);
+            }
+            assert!(
+                (1..=4).contains(&sizes.len()),
+                "100 KB video frame should complete in 1..=4 write calls, got {}",
+                sizes.len()
+            );
+            for &sz in sizes.iter() {
+                assert!(sz <= COALESCE_CHUNK_SIZE);
+            }
+        }
+        drop(writer);
+
+        // Verify every shard header on the wire obeys max_shard_payload.
+        let captured = data.lock().clone();
+        let shards = parse_wire_shards(&captured);
+        assert_eq!(
+            shards.len(),
+            payload_25k.len().div_ceil(max_shard_payload) + expected_100k_shards
+        );
+        for (prefix, payload) in &shards {
+            assert!(payload.len() <= max_shard_payload);
+            assert!(prefix.shard_index < prefix.shards_count);
+        }
+
+        // 2. End-to-end reconstruction through real TCP sockets including interleaved streams
+        //    and zero-byte payloads.
+        let (sender_stream, receiver_stream) = connected_tcp_pair();
+        let config = test_config(max_packet_size, Duration::from_secs(2));
+        let (writer, _) = split_multiplexed(sender_stream, &config).unwrap();
+        let (_, mut reader) = split_multiplexed(receiver_stream, &config).unwrap();
+
+        let (mut queues, video_rx, _video_used) = make_stream_queues(alvr_packets::VIDEO, 4);
+        let (ctrl_q, ctrl_rx, _ctrl_used) = make_stream_queues(alvr_packets::CONTROL, 4);
+        let (audio_q, audio_rx, _audio_used) = make_stream_queues(alvr_packets::AUDIO, 4);
+        queues.extend(ctrl_q);
+        queues.extend(audio_q);
+
+        writer
+            .send(
+                alvr_packets::VIDEO,
+                10,
+                &mut make_packet_buffer(&payload_100k),
+            )
+            .unwrap();
+        writer
+            .send(alvr_packets::CONTROL, 20, &mut make_packet_buffer(b""))
+            .unwrap();
+        writer
+            .send(
+                alvr_packets::AUDIO,
+                30,
+                &mut make_packet_buffer(b"audio-frame-payload"),
+            )
+            .unwrap();
+
+        let mut got_video = None;
+        let mut got_ctrl = None;
+        let mut got_audio = None;
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while (got_video.is_none() || got_ctrl.is_none() || got_audio.is_none())
+            && Instant::now() < deadline
+        {
+            unwrap_con(reader.recv(&queues));
+            if got_video.is_none() {
+                got_video = video_rx.try_recv().ok();
+            }
+            if got_ctrl.is_none() {
+                got_ctrl = ctrl_rx.try_recv().ok();
+            }
+            if got_audio.is_none() {
+                got_audio = audio_rx.try_recv().ok();
+            }
+        }
+
+        let v = got_video.expect("video packet should reconstruct");
+        assert_eq!(v.index, 10);
+        assert_eq!(&v.buffer[SHARD_PREFIX_SIZE..], payload_100k.as_slice());
+
+        let c = got_ctrl.expect("zero-byte control packet should reconstruct");
+        assert_eq!(c.index, 20);
+        assert_eq!(&c.buffer[SHARD_PREFIX_SIZE..], b"");
+
+        let a = got_audio.expect("audio packet should reconstruct");
+        assert_eq!(a.index, 30);
+        assert_eq!(&a.buffer[SHARD_PREFIX_SIZE..], b"audio-frame-payload");
+    }
+
+    #[test]
+    fn control_preempts_queued_video_and_stale_video_frames_drop_cleanly() {
+        let max_packet_size = 1400;
+        let data = Arc::new(Mutex::new(Vec::new()));
+        let write_sizes = Arc::new(Mutex::new(Vec::new()));
+        let gate_state = Arc::new((Mutex::new((false, false)), Condvar::new()));
+
+        let sink = GatedRecordingSink {
+            data: Arc::clone(&data),
+            write_sizes: Arc::clone(&write_sizes),
+            gate_state: Arc::clone(&gate_state),
+        };
+        let writer = MultiplexedTcpWriter::from_sink(sink, max_packet_size).unwrap();
+
+        // Send an in-flight multi-chunk video frame (80 KB -> 3 chunks).
+        let frame0_payload = vec![0x10u8; 80 * 1024];
+        writer
+            .send(
+                alvr_packets::VIDEO,
+                0,
+                &mut make_packet_buffer(&frame0_payload),
+            )
+            .unwrap();
+
+        // Wait until the writer thread enters the first chunk's write_all and pauses at the gate.
+        {
+            let (lock, cv) = &*gate_state;
+            let mut state = lock.lock();
+            while !state.0 {
+                cv.wait(&mut state);
+            }
+        }
+
+        // While frame 0's first chunk is in progress, enqueue 4 more video frames (#1..=#4).
+        // With MAX_PENDING_VIDEO_FRAMES = 2, frames #1 and #2 must be dropped before serialization,
+        // leaving only #3 and #4 queued.
+        let frame3_payload = vec![0x33u8; 4096];
+        let frame4_payload = vec![0x44u8; 4096];
+        writer
+            .send(
+                alvr_packets::VIDEO,
+                1,
+                &mut make_packet_buffer(&vec![0x11u8; 4096]),
+            )
+            .unwrap();
+        writer
+            .send(
+                alvr_packets::VIDEO,
+                2,
+                &mut make_packet_buffer(&vec![0x22u8; 4096]),
+            )
+            .unwrap();
+        writer
+            .send(
+                alvr_packets::VIDEO,
+                3,
+                &mut make_packet_buffer(&frame3_payload),
+            )
+            .unwrap();
+        writer
+            .send(
+                alvr_packets::VIDEO,
+                4,
+                &mut make_packet_buffer(&frame4_payload),
+            )
+            .unwrap();
+
+        // Enqueue high-priority CONTROL and AUDIO packets behind the queued video frames.
+        writer
+            .send(
+                alvr_packets::CONTROL,
+                99,
+                &mut make_packet_buffer(b"keepalive-control"),
+            )
+            .unwrap();
+        writer
+            .send(
+                alvr_packets::AUDIO,
+                100,
+                &mut make_packet_buffer(b"urgent-audio"),
+            )
+            .unwrap();
+
+        // Release the gate and wait for the writer thread to drain all queued packets.
+        {
+            let (lock, cv) = &*gate_state;
+            let mut state = lock.lock();
+            state.1 = true;
+            cv.notify_all();
+        }
+
+        let deadline = Instant::now() + Duration::from_secs(2);
+        loop {
+            let state = writer.shared.state.lock();
+            let drained = state.high_priority.is_empty() && state.video.is_empty();
+            drop(state);
+            if drained {
+                // Wait until the last frame (#4) is present in captured bytes.
+                let shards = parse_wire_shards(&data.lock());
+                let has_frame4_end = shards.iter().any(|(p, _)| {
+                    p.stream_id == alvr_packets::VIDEO
+                        && p.packet_index == 4
+                        && p.shard_index + 1 == p.shards_count
+                });
+                if has_frame4_end {
+                    break;
+                }
+            }
+            assert!(
+                Instant::now() < deadline,
+                "timed out waiting for gated writer to drain"
+            );
+            thread::sleep(Duration::from_millis(5));
+        }
+        drop(writer);
+
+        let captured = data.lock().clone();
+        let shards = parse_wire_shards(&captured);
+
+        // Verify CONTROL #99 and AUDIO #100 preempted between chunks of VIDEO #0
+        // (after shard 0 of VIDEO #0, before the final shard of VIDEO #0 and before VIDEO #3/#4).
+        let ctrl_pos = shards
+            .iter()
+            .position(|(p, _)| p.stream_id == alvr_packets::CONTROL && p.packet_index == 99)
+            .expect("CONTROL packet should be written");
+        let audio_pos = shards
+            .iter()
+            .position(|(p, _)| p.stream_id == alvr_packets::AUDIO && p.packet_index == 100)
+            .expect("AUDIO packet should be written");
+        let video0_last_pos = shards
+            .iter()
+            .rposition(|(p, _)| p.stream_id == alvr_packets::VIDEO && p.packet_index == 0)
+            .expect("VIDEO #0 should complete");
+        let video3_first_pos = shards
+            .iter()
+            .position(|(p, _)| p.stream_id == alvr_packets::VIDEO && p.packet_index == 3)
+            .expect("VIDEO #3 should be written");
+
+        assert!(
+            ctrl_pos < video0_last_pos && audio_pos < video0_last_pos,
+            "CONTROL and AUDIO should interleave before VIDEO #0 finishes remaining chunks"
+        );
+        assert!(
+            ctrl_pos < video3_first_pos && audio_pos < video3_first_pos,
+            "CONTROL and AUDIO should preempt queued VIDEO frames"
+        );
+
+        // Verify stale VIDEO #1 and #2 were never serialized onto the wire.
+        assert!(
+            !shards
+                .iter()
+                .any(|(p, _)| p.stream_id == alvr_packets::VIDEO
+                    && (p.packet_index == 1 || p.packet_index == 2)),
+            "stale VIDEO #1 and #2 should have been dropped before serialization"
+        );
+
+        // Feed the exact captured wire bytes through MultiplexedTcpReader to prove framing integrity.
+        let (mut sender_sock, mut reader, _unused_writer) =
+            tcp_pair(max_packet_size, Duration::from_secs(2));
+        let (mut queues, video_rx, _v_used) = make_stream_queues(alvr_packets::VIDEO, 8);
+        let (ctrl_q, ctrl_rx, _c_used) = make_stream_queues(alvr_packets::CONTROL, 4);
+        let (audio_q, audio_rx, _a_used) = make_stream_queues(alvr_packets::AUDIO, 4);
+        queues.extend(ctrl_q);
+        queues.extend(audio_q);
+
+        let writer_thread = thread::spawn(move || {
+            sender_sock.write_all(&captured).unwrap();
+        });
+        for _ in 0..shards.len() {
+            unwrap_con(reader.recv(&queues));
+        }
+        writer_thread.join().unwrap();
+
+        let ctrl_pkt = ctrl_rx.recv_timeout(Duration::from_secs(1)).unwrap();
+        assert_eq!(ctrl_pkt.index, 99);
+        assert_eq!(&ctrl_pkt.buffer[SHARD_PREFIX_SIZE..], b"keepalive-control");
+
+        let audio_pkt = audio_rx.recv_timeout(Duration::from_secs(1)).unwrap();
+        assert_eq!(audio_pkt.index, 100);
+        assert_eq!(&audio_pkt.buffer[SHARD_PREFIX_SIZE..], b"urgent-audio");
+
+        let v0 = video_rx.recv_timeout(Duration::from_secs(1)).unwrap();
+        assert_eq!(v0.index, 0);
+        assert_eq!(&v0.buffer[SHARD_PREFIX_SIZE..], frame0_payload.as_slice());
+
+        let v3 = video_rx.recv_timeout(Duration::from_secs(1)).unwrap();
+        assert_eq!(v3.index, 3);
+        assert_eq!(&v3.buffer[SHARD_PREFIX_SIZE..], frame3_payload.as_slice());
+
+        let v4 = video_rx.recv_timeout(Duration::from_secs(1)).unwrap();
+        assert_eq!(v4.index, 4);
+        assert_eq!(&v4.buffer[SHARD_PREFIX_SIZE..], frame4_payload.as_slice());
+
+        assert!(video_rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn stalled_peer_triggers_bounded_write_timeout_and_latches_fatal_error() {
+        let (sender_stream, _stalled_receiver) = connected_tcp_pair();
+        // Use small custom socket buffers and a 100ms timeout so the loopback send buffer fills
+        // quickly and triggers the bounded write timeout deterministically.
+        let config = SocketConnectionConfig {
+            timeout: Duration::from_millis(100),
+            buffer_config: SocketBufferConfig {
+                send_size_bytes: alvr_session::SocketBufferSize::Custom(16 * 1024),
+                recv_size_bytes: alvr_session::SocketBufferSize::Custom(16 * 1024),
+            },
+            max_packet_size: 1400,
+            dscp: None,
+            enable_udp: false,
+        };
+        let (writer, _) = split_multiplexed(sender_stream, &config).unwrap();
+
+        let payload = vec![0xABu8; 64 * 1024];
+        let start = Instant::now();
+        let mut observed_fatal = false;
+
+        for idx in 0u32..500 {
+            let send_start = Instant::now();
+            let res = writer.send(alvr_packets::VIDEO, idx, &mut make_packet_buffer(&payload));
+            assert!(
+                send_start.elapsed() < Duration::from_millis(50),
+                "send() should never block on socket I/O"
+            );
+
+            if res.is_err() {
+                observed_fatal = true;
+                break;
+            }
+
+            // Also verify control_sender never hangs while the writer is blocked on the stalled peer.
+            let ctrl_start = Instant::now();
+            let ctrl_res = writer.send(
+                alvr_packets::CONTROL,
+                idx,
+                &mut make_packet_buffer(b"keepalive"),
+            );
+            assert!(
+                ctrl_start.elapsed() < Duration::from_millis(50),
+                "control_sender must not hang when peer stalls"
+            );
+            if ctrl_res.is_err() {
+                observed_fatal = true;
+                break;
+            }
+
+            if start.elapsed() > Duration::from_secs(2) {
+                break;
+            }
+            thread::sleep(Duration::from_millis(5));
+        }
+
+        assert!(
+            observed_fatal,
+            "stalled peer should trigger a bounded write timeout and latch a fatal error"
+        );
+        assert!(
+            start.elapsed() < crate::KEEPALIVE_TIMEOUT,
+            "write timeout error should surface before KEEPALIVE_TIMEOUT"
+        );
+
+        // Subsequent sends must immediately fail with the latched fatal error.
+        let followup_start = Instant::now();
+        assert!(
+            writer
+                .send(
+                    alvr_packets::CONTROL,
+                    999,
+                    &mut make_packet_buffer(b"keepalive")
+                )
+                .is_err()
+        );
+        assert!(followup_start.elapsed() < Duration::from_millis(50));
+
+        // Dropping writer shuts down cleanly without hanging.
+        let drop_start = Instant::now();
+        drop(writer);
+        assert!(drop_start.elapsed() < Duration::from_millis(200));
     }
 }

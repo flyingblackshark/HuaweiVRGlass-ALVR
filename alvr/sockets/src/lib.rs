@@ -45,6 +45,27 @@ pub const CLIENT_PORT: u16 = 9944;
 pub const KEEPALIVE_INTERVAL: Duration = Duration::from_millis(500);
 pub const KEEPALIVE_TIMEOUT: Duration = Duration::from_secs(2);
 
+pub(crate) const MAX_TCP_WRITE_TIMEOUT: Duration = Duration::from_secs(1);
+pub(crate) const TCP_MAX_SOCKET_BUFFER_SIZE: u32 = 256 * 1024;
+
+pub(crate) fn tcp_write_timeout(timeout: Duration) -> Duration {
+    timeout.min(MAX_TCP_WRITE_TIMEOUT)
+}
+
+pub(crate) fn resolve_socket_buffer_size(
+    size: SocketBufferSize,
+    transport: SocketTransport,
+) -> Option<usize> {
+    match size {
+        SocketBufferSize::Default => None,
+        SocketBufferSize::Maximum => match transport {
+            SocketTransport::Tcp => Some(TCP_MAX_SOCKET_BUFFER_SIZE as usize),
+            SocketTransport::Udp => Some(u32::MAX as usize),
+        },
+        SocketBufferSize::Custom(size) => Some(size as usize),
+    }
+}
+
 pub const MDNS_SERVICE_TYPE: &str = "_alvr._tcp.local.";
 pub const MDNS_PROTOCOL_KEY: &str = "protocol";
 pub const MDNS_DEVICE_ID_KEY: &str = "device_id";
@@ -56,48 +77,38 @@ const SHARD_COMMON_PREFIX_SIZE: usize = mem::size_of::<u16>() // stream ID
     + mem::size_of::<u32>() // shards count
     + mem::size_of::<u32>(); // shards index
 
-fn configure_socket(socket: &Socket, config: &SocketConnectionConfig) -> Result<()> {
+fn configure_socket(
+    socket: &Socket,
+    config: &SocketConnectionConfig,
+    transport: SocketTransport,
+) -> Result<()> {
     info!(
         "Initial socket buffer size: send: {}B, recv: {}B",
         socket.send_buffer_size()?,
         socket.recv_buffer_size()?
     );
 
+    if let Some(size) = resolve_socket_buffer_size(config.buffer_config.send_size_bytes, transport)
     {
-        let maybe_size = match config.buffer_config.send_size_bytes {
-            SocketBufferSize::Default => None,
-            SocketBufferSize::Maximum => Some(u32::MAX),
-            SocketBufferSize::Custom(size) => Some(size),
-        };
-
-        if let Some(size) = maybe_size {
-            if let Err(e) = socket.set_send_buffer_size(size as usize) {
-                info!("Error setting socket send buffer: {e}");
-            } else {
-                info!(
-                    "Set socket send buffer succeeded: {}",
-                    socket.send_buffer_size()?
-                );
-            }
+        if let Err(e) = socket.set_send_buffer_size(size) {
+            info!("Error setting socket send buffer: {e}");
+        } else {
+            info!(
+                "Set socket send buffer succeeded: {}",
+                socket.send_buffer_size()?
+            );
         }
     }
 
+    if let Some(size) = resolve_socket_buffer_size(config.buffer_config.recv_size_bytes, transport)
     {
-        let maybe_size = match config.buffer_config.recv_size_bytes {
-            SocketBufferSize::Default => None,
-            SocketBufferSize::Maximum => Some(u32::MAX),
-            SocketBufferSize::Custom(size) => Some(size),
-        };
-
-        if let Some(size) = maybe_size {
-            if let Err(e) = socket.set_recv_buffer_size(size as usize) {
-                info!("Error setting socket recv buffer: {e}");
-            } else {
-                info!(
-                    "Set socket recv buffer succeeded: {}",
-                    socket.recv_buffer_size()?
-                );
-            }
+        if let Err(e) = socket.set_recv_buffer_size(size) {
+            info!("Error setting socket recv buffer: {e}");
+        } else {
+            info!(
+                "Set socket recv buffer succeeded: {}",
+                socket.recv_buffer_size()?
+            );
         }
     }
 
@@ -117,6 +128,9 @@ fn configure_socket(socket: &Socket, config: &SocketConnectionConfig) -> Result<
     }
 
     socket.set_read_timeout(Some(config.timeout))?;
+    if matches!(transport, SocketTransport::Tcp) {
+        socket.set_write_timeout(Some(tcp_write_timeout(config.timeout)))?;
+    }
 
     Ok(())
 }
@@ -800,5 +814,69 @@ mod tests {
 
         let pkt = unwrap_con(client_rx.recv(Duration::from_secs(1)));
         assert_eq!(pkt.get().unwrap(), (77u32, b"all-tcp".as_slice()));
+    }
+
+    #[test]
+    fn tcp_buffer_sizing_and_write_timeout_are_bounded_while_udp_is_unchanged() {
+        // TCP Maximum is capped to a bounded low-latency limit instead of u32::MAX.
+        assert_eq!(
+            resolve_socket_buffer_size(SocketBufferSize::Maximum, SocketTransport::Tcp),
+            Some(TCP_MAX_SOCKET_BUFFER_SIZE as usize)
+        );
+        assert!((TCP_MAX_SOCKET_BUFFER_SIZE as usize) < u32::MAX as usize);
+
+        // UDP Maximum retains u32::MAX unchanged.
+        assert_eq!(
+            resolve_socket_buffer_size(SocketBufferSize::Maximum, SocketTransport::Udp),
+            Some(u32::MAX as usize)
+        );
+
+        // Default and Custom behave consistently across transports.
+        assert_eq!(
+            resolve_socket_buffer_size(SocketBufferSize::Default, SocketTransport::Tcp),
+            None
+        );
+        assert_eq!(
+            resolve_socket_buffer_size(SocketBufferSize::Default, SocketTransport::Udp),
+            None
+        );
+        assert_eq!(
+            resolve_socket_buffer_size(SocketBufferSize::Custom(65536), SocketTransport::Tcp),
+            Some(65536)
+        );
+        assert_eq!(
+            resolve_socket_buffer_size(SocketBufferSize::Custom(65536), SocketTransport::Udp),
+            Some(65536)
+        );
+
+        // TCP write timeout is strictly shorter than KEEPALIVE_TIMEOUT, while respecting smaller
+        // configured timeouts.
+        assert!(tcp_write_timeout(KEEPALIVE_TIMEOUT) < KEEPALIVE_TIMEOUT);
+        assert_eq!(
+            tcp_write_timeout(Duration::from_millis(120)),
+            Duration::from_millis(120)
+        );
+
+        // Verify configure_socket applies write_timeout on TCP sockets and leaves UDP write_timeout unset.
+        let (tcp_a, _tcp_b) = connected_tcp_pair();
+        let tcp_sock = Socket::from(tcp_a);
+        let cfg = SocketConnectionConfig {
+            timeout: KEEPALIVE_TIMEOUT,
+            buffer_config: SocketBufferConfig::default(),
+            max_packet_size: 1400,
+            dscp: None,
+            enable_udp: true,
+        };
+        configure_socket(&tcp_sock, &cfg, SocketTransport::Tcp).unwrap();
+        let tcp_wto = tcp_sock
+            .write_timeout()
+            .unwrap()
+            .expect("TCP write timeout should be set");
+        assert!(tcp_wto < KEEPALIVE_TIMEOUT);
+
+        let (udp_a, _udp_b) = connected_udp_pair();
+        let udp_sock = Socket::from(udp_a);
+        configure_socket(&udp_sock, &cfg, SocketTransport::Udp).unwrap();
+        assert!(udp_sock.write_timeout().unwrap().is_none());
     }
 }

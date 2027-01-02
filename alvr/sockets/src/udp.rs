@@ -327,7 +327,7 @@ pub fn split_multiplexed(
     config: &SocketConnectionConfig,
 ) -> Result<(MultiplexedUdpWriter, MultiplexedUdpReader)> {
     let socket = Arc::new(Socket::from(socket));
-    crate::configure_socket(&socket, config)?;
+    crate::configure_socket(&socket, config, alvr_session::SocketTransport::Udp)?;
 
     let writer = MultiplexedUdpWriter {
         inner: Arc::clone(&socket),

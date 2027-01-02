@@ -133,6 +133,9 @@ impl HandshakeConnection {
     ) -> ConResult<(Self, IpAddr)> {
         let socket = TcpStream::connect_timeout(&addr, connect_timeout).handle_try_again()?;
         socket.set_read_timeout(Some(io_timeout)).to_con()?;
+        socket
+            .set_write_timeout(Some(crate::tcp_write_timeout(io_timeout)))
+            .to_con()?;
         socket.set_nodelay(true).to_con()?;
 
         let peer_ip = socket.peer_addr().to_con()?.ip();
