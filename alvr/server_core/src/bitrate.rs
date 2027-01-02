@@ -5,6 +5,7 @@ use alvr_session::{
 };
 use alvr_system_info::ThermalStatus;
 use std::{
+    cmp::Ordering,
     collections::VecDeque,
     num::NonZeroUsize,
     time::{Duration, Instant},
@@ -14,6 +15,7 @@ const UPDATE_INTERVAL: Duration = Duration::from_secs(1);
 const THERMAL_MIN_BITRATE_BPS: f32 = 4_000_000.0;
 const THERMAL_RECOVERY_COOLDOWN: Duration = Duration::from_secs(5);
 const THERMAL_RECOVERY_STEP: f32 = 0.05;
+const DECODER_RECOVERY_STEP: f32 = 0.05;
 
 fn thermal_scale_for_status(status: ThermalStatus) -> f32 {
     match status {
@@ -39,6 +41,7 @@ pub struct BitrateManager {
     network_latency_average: SlidingWindowAverage<Duration>,
     encoder_latency_average: SlidingWindowAverage<Duration>,
     decoder_latency_overstep_count: usize,
+    decoder_latency_healthy_count: usize,
     last_frame_instant: Instant,
     last_update_instant: Instant,
     dynamic_decoder_max_bytes_per_frame: f32,
@@ -68,6 +71,7 @@ impl BitrateManager {
                 max_history_size,
             ),
             decoder_latency_overstep_count: 0,
+            decoder_latency_healthy_count: 0,
             last_frame_instant: Instant::now(),
             last_update_instant: Instant::now(),
             dynamic_decoder_max_bytes_per_frame: f32::MAX,
@@ -143,15 +147,21 @@ impl BitrateManager {
         }
 
         while let Some(&(history_timestamp, size_bytes)) = self.packet_bytes_history.front() {
-            if history_timestamp == timestamp {
-                self.packet_bytes_average.submit_sample(size_bytes as f32);
-                self.network_latency_average.submit_sample(network_latency);
+            match history_timestamp.cmp(&timestamp) {
+                Ordering::Equal => {
+                    self.packet_bytes_average.submit_sample(size_bytes as f32);
+                    self.network_latency_average.submit_sample(network_latency);
 
-                self.packet_bytes_history.pop_front();
+                    self.packet_bytes_history.pop_front();
 
-                break;
-            } else {
-                self.packet_bytes_history.pop_front();
+                    break;
+                }
+                Ordering::Less => {
+                    self.packet_bytes_history.pop_front();
+                }
+                Ordering::Greater => {
+                    break;
+                }
             }
         }
 
@@ -161,9 +171,10 @@ impl BitrateManager {
         } = &config
         {
             if decoder_latency > Duration::from_millis(config.max_decoder_latency_ms) {
+                self.decoder_latency_healthy_count = 0;
                 self.decoder_latency_overstep_count += 1;
 
-                if self.decoder_latency_overstep_count == config.latency_overstep_frames {
+                if self.decoder_latency_overstep_count >= config.latency_overstep_frames.max(1) {
                     self.dynamic_decoder_max_bytes_per_frame = f32::min(
                         self.packet_bytes_average.get_average(),
                         self.dynamic_decoder_max_bytes_per_frame,
@@ -176,7 +187,15 @@ impl BitrateManager {
                 }
             } else {
                 self.decoder_latency_overstep_count = 0;
+                if self.dynamic_decoder_max_bytes_per_frame < f32::MAX {
+                    self.decoder_latency_healthy_count =
+                        self.decoder_latency_healthy_count.saturating_add(1);
+                }
             }
+        } else {
+            self.dynamic_decoder_max_bytes_per_frame = f32::MAX;
+            self.decoder_latency_overstep_count = 0;
+            self.decoder_latency_healthy_count = 0;
         }
     }
 
@@ -227,7 +246,12 @@ impl BitrateManager {
         let mut bitrate_directives = BitrateDirectives::default();
 
         let base_bitrate_bps = match &config.mode {
-            BitrateMode::ConstantMbps(bitrate_mbps) => *bitrate_mbps as f32 * 1e6,
+            BitrateMode::ConstantMbps(bitrate_mbps) => {
+                self.dynamic_decoder_max_bytes_per_frame = f32::MAX;
+                self.decoder_latency_overstep_count = 0;
+                self.decoder_latency_healthy_count = 0;
+                *bitrate_mbps as f32 * 1e6
+            }
             BitrateMode::Adaptive {
                 saturation_multiplier,
                 max_throughput_mbps,
@@ -239,27 +263,56 @@ impl BitrateManager {
                 let packet_bytes_average = self.packet_bytes_average.get_average();
                 let network_latency_average_s =
                     self.network_latency_average.get_average().as_secs_f32();
+                let frame_interval_s = frame_interval.as_secs_f32();
 
                 let mut throughput_bps =
                     packet_bytes_average * 8.0 * saturation_multiplier / network_latency_average_s;
                 bitrate_directives.scaled_calculated_throughput_bps = Some(throughput_bps);
 
-                if decoder_latency_limiter.enabled()
-                    && self.dynamic_decoder_max_bytes_per_frame.is_finite()
-                    && self.dynamic_decoder_max_bytes_per_frame < f32::MAX
-                {
-                    let frame_interval_s = frame_interval.as_secs_f32();
-                    if frame_interval_s > 0.0 {
-                        let max_bps =
-                            self.dynamic_decoder_max_bytes_per_frame * 8.0 / frame_interval_s;
-                        throughput_bps = f32::min(throughput_bps, max_bps);
-                        bitrate_directives.decoder_latency_limiter_bps = Some(max_bps);
+                if let Switch::Enabled(decoder_config) = decoder_latency_limiter {
+                    if self.dynamic_decoder_max_bytes_per_frame.is_finite()
+                        && self.dynamic_decoder_max_bytes_per_frame < f32::MAX
+                        && frame_interval_s > 0.0
+                    {
+                        let uncapped_bytes_per_frame = throughput_bps * frame_interval_s / 8.0;
+
+                        if self.decoder_latency_healthy_count
+                            >= decoder_config.latency_overstep_frames.max(1)
+                        {
+                            if self.dynamic_decoder_max_bytes_per_frame <= 0.0 {
+                                self.dynamic_decoder_max_bytes_per_frame = f32::MAX;
+                                self.decoder_latency_healthy_count = 0;
+                            } else {
+                                let recovered = self.dynamic_decoder_max_bytes_per_frame
+                                    * (1.0 + DECODER_RECOVERY_STEP);
+                                if !recovered.is_finite() || recovered >= uncapped_bytes_per_frame {
+                                    self.dynamic_decoder_max_bytes_per_frame = f32::MAX;
+                                    self.decoder_latency_healthy_count = 0;
+                                } else {
+                                    self.dynamic_decoder_max_bytes_per_frame = recovered;
+                                }
+                            }
+                        }
+
+                        if self.dynamic_decoder_max_bytes_per_frame.is_finite()
+                            && self.dynamic_decoder_max_bytes_per_frame < f32::MAX
+                        {
+                            let max_bps =
+                                self.dynamic_decoder_max_bytes_per_frame * 8.0 / frame_interval_s;
+                            throughput_bps = f32::min(throughput_bps, max_bps);
+                            bitrate_directives.decoder_latency_limiter_bps = Some(max_bps);
+                        }
                     }
+                } else {
+                    self.dynamic_decoder_max_bytes_per_frame = f32::MAX;
+                    self.decoder_latency_overstep_count = 0;
+                    self.decoder_latency_healthy_count = 0;
                 }
 
-                if let Switch::Enabled(max_ms) = max_network_latency_ms {
-                    let max_bps =
-                        throughput_bps * (*max_ms as f32 / 1000.0) / network_latency_average_s;
+                if let Switch::Enabled(max_ms) = max_network_latency_ms
+                    && frame_interval_s > 0.0
+                {
+                    let max_bps = throughput_bps * (*max_ms as f32 / 1000.0) / frame_interval_s;
                     throughput_bps = f32::min(throughput_bps, max_bps);
 
                     bitrate_directives.network_latency_limiter_bps = Some(max_bps);
@@ -268,13 +321,19 @@ impl BitrateManager {
                 if let Switch::Enabled(config) = encoder_latency_limiter {
                     // Note: this assumes linear relationship between bitrate and encoder latency
                     // but this may not be the case
-                    let saturation = self.encoder_latency_average.get_average().as_secs_f32()
-                        / self.nominal_frame_interval.as_secs_f32();
-                    let max_bps = throughput_bps * config.max_saturation_multiplier / saturation;
-                    bitrate_directives.encoder_latency_limiter_bps = Some(max_bps);
+                    let nominal_frame_interval_s = self.nominal_frame_interval.as_secs_f32();
+                    if nominal_frame_interval_s > 0.0 {
+                        let saturation = self.encoder_latency_average.get_average().as_secs_f32()
+                            / nominal_frame_interval_s;
+                        if saturation > 0.0 {
+                            let max_bps =
+                                throughput_bps * config.max_saturation_multiplier / saturation;
+                            bitrate_directives.encoder_latency_limiter_bps = Some(max_bps);
 
-                    if saturation > config.max_saturation_multiplier {
-                        throughput_bps = f32::min(throughput_bps, max_bps);
+                            if saturation > config.max_saturation_multiplier {
+                                throughput_bps = f32::min(throughput_bps, max_bps);
+                            }
+                        }
                     }
                 }
 
@@ -321,7 +380,7 @@ impl BitrateManager {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use alvr_session::DecoderLatencyLimiter;
+    use alvr_session::{DecoderLatencyLimiter, EncoderLatencyLimiter};
 
     fn constant_config(mbps: u64) -> BitrateConfig {
         BitrateConfig {
@@ -519,5 +578,293 @@ mod tests {
             .get_encoder_params_at(&low_config, t0 + Duration::from_secs(8))
             .expect("Critical update on 10 Mbps config");
         assert!((floored.bitrate_bps - THERMAL_MIN_BITRATE_BPS).abs() < 1.0);
+    }
+
+    #[test]
+    fn report_frame_latencies_preserves_inflight_history_on_late_and_duplicate_timestamps() {
+        let mut manager = BitrateManager::new(1, 72.0);
+        let config = adaptive_config(Switch::Disabled, Switch::Disabled, Switch::Disabled);
+
+        let ts1 = Duration::from_millis(10);
+        let ts2 = Duration::from_millis(20);
+        let ts3 = Duration::from_millis(30);
+
+        manager.report_frame_encoded(ts1, Duration::from_millis(3), 10_000);
+        manager.report_frame_encoded(ts2, Duration::from_millis(3), 20_000);
+        manager.report_frame_encoded(ts3, Duration::from_millis(3), 30_000);
+
+        // Late timestamp older than the queue head must not drain in-flight entries.
+        manager.report_frame_latencies(
+            &config.mode,
+            Duration::from_millis(5),
+            Duration::from_millis(4),
+            Duration::from_millis(5),
+        );
+        assert_eq!(manager.packet_bytes_history.len(), 3);
+
+        // Normal match consumes ts1.
+        manager.report_frame_latencies(
+            &config.mode,
+            ts1,
+            Duration::from_millis(4),
+            Duration::from_millis(5),
+        );
+        assert_eq!(manager.packet_bytes_history.len(), 2);
+        assert!((manager.packet_bytes_average.get_average() - 10_000.0).abs() < 1.0);
+
+        // Duplicate ts1 must not drain ts2 and ts3.
+        manager.report_frame_latencies(
+            &config.mode,
+            ts1,
+            Duration::from_millis(10),
+            Duration::from_millis(5),
+        );
+        assert_eq!(manager.packet_bytes_history.len(), 2);
+        assert!((manager.packet_bytes_average.get_average() - 10_000.0).abs() < 1.0);
+
+        // Subsequent in-flight ts3 skips older ts2 and submits ts3.
+        manager.report_frame_latencies(
+            &config.mode,
+            ts3,
+            Duration::from_millis(6),
+            Duration::from_millis(5),
+        );
+        assert!(manager.packet_bytes_history.is_empty());
+        assert!((manager.packet_bytes_average.get_average() - 30_000.0).abs() < 1.0);
+        assert_eq!(
+            manager.network_latency_average.get_average(),
+            Duration::from_millis(6)
+        );
+    }
+
+    #[test]
+    fn decoder_latency_limiter_recovers_gradually_after_healthy_frames() {
+        let fps = 72.0_f32;
+        let mut manager = BitrateManager::new(16, fps);
+        let config = adaptive_config(
+            Switch::Enabled(DecoderLatencyLimiter {
+                max_decoder_latency_ms: 10,
+                latency_overstep_frames: 2,
+                latency_overstep_multiplier: 0.8,
+            }),
+            Switch::Disabled,
+            Switch::Disabled,
+        );
+
+        let t0 = Instant::now();
+        for i in 0..2 {
+            let ts = Duration::from_millis(i * 14);
+            manager.report_frame_encoded(ts, Duration::from_millis(3), 50_000);
+            manager.report_frame_latencies(
+                &config.mode,
+                ts,
+                Duration::from_millis(5),
+                Duration::from_millis(15),
+            );
+        }
+
+        let (capped, capped_directives) = manager
+            .get_encoder_params_at(&config, t0)
+            .expect("expected capped params after overstep");
+        let initial_cap_bps = capped_directives
+            .decoder_latency_limiter_bps
+            .expect("expected active decoder cap");
+        assert!((capped.bitrate_bps - initial_cap_bps).abs() < 100.0);
+
+        // A single healthy frame is below the recovery window (2 frames) and should not raise the cap.
+        let ts_h0 = Duration::from_millis(28);
+        manager.report_frame_encoded(ts_h0, Duration::from_millis(3), 50_000);
+        manager.report_frame_latencies(
+            &config.mode,
+            ts_h0,
+            Duration::from_millis(5),
+            Duration::from_millis(8),
+        );
+        let (_, still_capped_directives) = manager
+            .get_encoder_params_at(&config, t0 + UPDATE_INTERVAL)
+            .expect("expected periodic update");
+        assert!(
+            (still_capped_directives.decoder_latency_limiter_bps.unwrap() - initial_cap_bps).abs()
+                < 100.0
+        );
+
+        // Second consecutive healthy frame meets the recovery window.
+        let ts_h1 = Duration::from_millis(42);
+        manager.report_frame_encoded(ts_h1, Duration::from_millis(3), 50_000);
+        manager.report_frame_latencies(
+            &config.mode,
+            ts_h1,
+            Duration::from_millis(5),
+            Duration::from_millis(8),
+        );
+
+        let mut last_bps = initial_cap_bps;
+        let mut now = t0 + UPDATE_INTERVAL * 2;
+        let mut recovered_fully = false;
+        for _ in 0..40 {
+            let (params, directives) = manager
+                .get_encoder_params_at(&config, now)
+                .expect("expected periodic adaptive update");
+            assert!(params.bitrate_bps > last_bps);
+            last_bps = params.bitrate_bps;
+            if directives.decoder_latency_limiter_bps.is_none() {
+                recovered_fully = true;
+                break;
+            }
+            now += UPDATE_INTERVAL;
+        }
+
+        assert!(recovered_fully, "expected decoder cap to fully recover");
+        assert!(
+            (last_bps - 80_000_000.0).abs() < 100.0,
+            "expected full recovery to 80 Mbps, got {last_bps}"
+        );
+    }
+
+    #[test]
+    fn decoder_latency_limiter_multiplier_one_recovers_and_disable_resets_cap() {
+        let mut manager = BitrateManager::new(16, 72.0);
+        let config = adaptive_config(
+            Switch::Enabled(DecoderLatencyLimiter {
+                max_decoder_latency_ms: 10,
+                latency_overstep_frames: 2,
+                latency_overstep_multiplier: 1.0,
+            }),
+            Switch::Disabled,
+            Switch::Disabled,
+        );
+
+        let t0 = Instant::now();
+        for i in 0..2 {
+            let ts = Duration::from_millis(i * 14);
+            manager.report_frame_encoded(ts, Duration::from_millis(3), 50_000);
+            manager.report_frame_latencies(
+                &config.mode,
+                ts,
+                Duration::from_millis(5),
+                Duration::from_millis(15),
+            );
+        }
+
+        let (_, capped_directives) = manager
+            .get_encoder_params_at(&config, t0)
+            .expect("expected capped params");
+        let initial_cap = capped_directives
+            .decoder_latency_limiter_bps
+            .expect("expected cap even when multiplier is 1.0");
+        assert!(initial_cap.is_finite());
+
+        // Feed healthy frames and verify recovery progresses without stalling or overflowing.
+        for i in 2..4 {
+            let ts = Duration::from_millis(i * 14);
+            manager.report_frame_encoded(ts, Duration::from_millis(3), 50_000);
+            manager.report_frame_latencies(
+                &config.mode,
+                ts,
+                Duration::from_millis(5),
+                Duration::from_millis(5),
+            );
+        }
+        let (_, stepped_directives) = manager
+            .get_encoder_params_at(&config, t0 + UPDATE_INTERVAL)
+            .expect("expected stepped update");
+        let stepped_cap = stepped_directives
+            .decoder_latency_limiter_bps
+            .expect("expected gradual step before full recovery");
+        assert!(stepped_cap.is_finite());
+        assert!(stepped_cap > initial_cap);
+
+        // Disabling decoder_latency_limiter resets the stored cap to f32::MAX.
+        let disabled_config = adaptive_config(Switch::Disabled, Switch::Disabled, Switch::Disabled);
+        let (_, disabled_directives) = manager
+            .get_encoder_params_at(&disabled_config, t0 + UPDATE_INTERVAL * 2)
+            .expect("expected update on config change");
+        assert!(disabled_directives.decoder_latency_limiter_bps.is_none());
+        assert_eq!(manager.dynamic_decoder_max_bytes_per_frame, f32::MAX);
+    }
+
+    #[test]
+    fn max_network_latency_scales_linearly_with_network_latency() {
+        let fps = 72.0_f32;
+        let frame_interval_s = 1.0 / fps;
+        let max_network_latency_ms = 8_u64;
+        let config = BitrateConfig {
+            mode: BitrateMode::Adaptive {
+                saturation_multiplier: 1.0,
+                max_throughput_mbps: Switch::Disabled,
+                min_throughput_mbps: Switch::Disabled,
+                max_network_latency_ms: Switch::Enabled(max_network_latency_ms),
+                encoder_latency_limiter: Switch::Disabled,
+                decoder_latency_limiter: Switch::Disabled,
+            },
+            adapt_to_framerate: Switch::Disabled,
+            history_size: 1,
+            image_corruption_fix: false,
+        };
+
+        let mut manager_fast = BitrateManager::new(1, fps);
+        let ts = Duration::from_millis(10);
+        manager_fast.report_frame_encoded(ts, Duration::from_millis(3), 50_000);
+        manager_fast.report_frame_latencies(
+            &config.mode,
+            ts,
+            Duration::from_millis(5),
+            Duration::from_millis(5),
+        );
+        let (_, fast_directives) = manager_fast.get_encoder_params(&config).unwrap();
+
+        let mut manager_slow = BitrateManager::new(1, fps);
+        manager_slow.report_frame_encoded(ts, Duration::from_millis(3), 50_000);
+        manager_slow.report_frame_latencies(
+            &config.mode,
+            ts,
+            Duration::from_millis(10),
+            Duration::from_millis(5),
+        );
+        let (_, slow_directives) = manager_slow.get_encoder_params(&config).unwrap();
+
+        let fast_throughput = 50_000.0 * 8.0 / 0.005;
+        let expected_fast_limit =
+            fast_throughput * (max_network_latency_ms as f32 / 1000.0) / frame_interval_s;
+        let fast_limit = fast_directives.network_latency_limiter_bps.unwrap();
+        let slow_limit = slow_directives.network_latency_limiter_bps.unwrap();
+
+        assert!(
+            (fast_limit - expected_fast_limit).abs() < 100.0,
+            "expected ~{expected_fast_limit} bps, got {fast_limit}"
+        );
+        // Doubling network latency should halve the limit (linear), not quarter it (quadratic).
+        assert!(
+            (fast_limit / slow_limit - 2.0).abs() < 0.01,
+            "expected linear 2x ratio, got {} (fast={fast_limit}, slow={slow_limit})",
+            fast_limit / slow_limit
+        );
+    }
+
+    #[test]
+    fn zero_encoder_latency_does_not_produce_infinite_limiter_directive() {
+        let mut manager = BitrateManager::new(1, 72.0);
+        let config = BitrateConfig {
+            mode: BitrateMode::Adaptive {
+                saturation_multiplier: 1.0,
+                max_throughput_mbps: Switch::Disabled,
+                min_throughput_mbps: Switch::Disabled,
+                max_network_latency_ms: Switch::Disabled,
+                encoder_latency_limiter: Switch::Enabled(EncoderLatencyLimiter {
+                    max_saturation_multiplier: 0.9,
+                }),
+                decoder_latency_limiter: Switch::Disabled,
+            },
+            adapt_to_framerate: Switch::Disabled,
+            history_size: 1,
+            image_corruption_fix: false,
+        };
+
+        manager.report_frame_encoded(Duration::from_millis(10), Duration::ZERO, 50_000);
+        let (params, directives) = manager.get_encoder_params(&config).unwrap();
+
+        assert!(directives.encoder_latency_limiter_bps.is_none());
+        assert!(params.bitrate_bps.is_finite());
+        assert!((params.bitrate_bps - 80_000_000.0).abs() < 1.0);
     }
 }
