@@ -46,6 +46,7 @@ fn main() {
         .into_iter()
         .filter_entry(|entry| {
             entry.file_name() != "tools"
+                && entry.file_name() != "tests"
                 && entry.file_name() != "platform"
                 && (platform_name != "macos" || entry.file_name() != "amf")
                 && (platform_name != "linux" || entry.file_name() != "amf")

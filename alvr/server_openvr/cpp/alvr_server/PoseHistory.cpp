@@ -2,6 +2,7 @@
 #include "Logger.h"
 #include "Utils.h"
 #include "include/openvr_math.h"
+#include <limits>
 #include <mutex>
 #include <optional>
 
@@ -42,9 +43,9 @@ void PoseHistory::OnPoseUpdated(uint64_t targetTimestampNs, FfiDeviceMotion moti
 std::optional<PoseHistory::TrackingHistoryFrame>
 PoseHistory::GetBestPoseMatch(const vr::HmdMatrix34_t& pose) const {
     std::unique_lock<std::mutex> lock(m_mutex);
-    float minDiff = 100000;
-    auto minIt = m_poseBuffer.begin();
-    for (auto it = m_poseBuffer.begin(); it != m_poseBuffer.end(); ++it) {
+    float minDiff = std::numeric_limits<float>::infinity();
+    auto minIt = m_poseBuffer.rend();
+    for (auto it = m_poseBuffer.rbegin(); it != m_poseBuffer.rend(); ++it) {
         float distance = 0;
         // Rotation matrix composes a part of ViewMatrix of TrackingInfo.
         // Be carefull of transpose.
@@ -55,12 +56,15 @@ PoseHistory::GetBestPoseMatch(const vr::HmdMatrix34_t& pose) const {
                 distance += pow(it->rotationMatrix.m[j][i] - pose.m[j][i], 2);
             }
         }
-        if (minDiff > distance) {
+        if (distance < minDiff) {
             minIt = it;
             minDiff = distance;
+            if (distance == 0.0f) {
+                break;
+            }
         }
     }
-    if (minIt != m_poseBuffer.end()) {
+    if (minIt != m_poseBuffer.rend()) {
         return *minIt;
     }
 
