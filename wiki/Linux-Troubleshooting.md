@@ -52,11 +52,11 @@ For other distros (e.g. Manjaro):
 
 ## Nvidia driver version requirements
 
-ALVR requires the Nvidia driver version 535 or newer and CUDA version 12.1 or newer. If your configuration doesn't meet these requirements, SteamVR or the encoder might not work.
+ALVR requires the Nvidia driver version 570 or newer and CUDA version 12.1 or newer. If your configuration doesn't meet these requirements, SteamVR or the encoder might not work.
 
 ### Fix
 
-Install the minimum or newer versions of the Nvidia and CUDA drivers.
+Install the minimum or newer versions of the Nvidia (570+) and CUDA drivers. If you cannot upgrade to Nvidia driver version 570 or newer, you can enable software encoding in ALVR settings as a fallback.
 
 If errors saying CUDA was not detected persist, try using the latest ALVR nightly release.
 

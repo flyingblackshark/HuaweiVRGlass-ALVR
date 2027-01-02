@@ -41,8 +41,8 @@ std::unique_ptr<alvr::EncodePipeline> alvr::EncodePipeline::Create(
                 return nvenc;
             } catch (std::exception& e) {
                 Error(
-                    "Failed to create NvEnc encoder: %s\nPlease make sure you have installed CUDA "
-                    "runtime.",
+                    "Failed to create NvEnc encoder: %s\nPlease make sure you have NVIDIA driver "
+                    "570 or newer and CUDA runtime installed.",
                     e.what()
                 );
             }
