@@ -703,4 +703,23 @@ mod tests {
         let parsed: SessionConfig = json::from_value(value).unwrap();
         assert!(is_valid_pairing_pin(&parsed.pairing_pin));
     }
+
+    #[test]
+    fn test_legacy_session_without_chaperone_sync_upgrades_to_enabled() {
+        let mut value = json::to_value(SessionConfig::default()).unwrap();
+        let headset = value
+            .pointer_mut("/session_settings/headset")
+            .unwrap()
+            .as_object_mut()
+            .unwrap();
+        headset.remove("enable_chaperone_sync");
+        headset.insert("tracking_ref_only".into(), json::Value::Bool(true));
+
+        let mut session = SessionConfig::default();
+        session.merge_from_json(&value).unwrap();
+
+        let settings = session.to_settings();
+        assert!(settings.headset.enable_chaperone_sync);
+        assert!(settings.headset.tracking_ref_only);
+    }
 }

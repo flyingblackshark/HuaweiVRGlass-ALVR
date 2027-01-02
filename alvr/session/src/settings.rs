@@ -1370,6 +1370,12 @@ This is mainly for Quest headsets, mileage may vary on other devices."#
     #[schema(flag = "steamvr-restart")]
     pub tracking_ref_only: bool,
 
+    #[schema(strings(
+        help = "Automatically sync the headset playspace boundary to SteamVR Chaperone. Disable to preserve manual SteamVR Room Setup across restarts and reconnects."
+    ))]
+    #[schema(flag = "real-time")]
+    pub enable_chaperone_sync: bool,
+
     #[schema(flag = "steamvr-restart")]
     pub enable_vive_tracker_proxy: bool,
 
@@ -2081,6 +2087,7 @@ pub fn session_settings_default() -> SettingsDefault {
             },
             extra_openvr_props: default_custom_openvr_props.clone(),
             tracking_ref_only: false,
+            enable_chaperone_sync: true,
             enable_vive_tracker_proxy: false,
             face_tracking: SwitchDefault {
                 enabled: false,

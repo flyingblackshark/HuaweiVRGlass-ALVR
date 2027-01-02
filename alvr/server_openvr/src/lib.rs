@@ -29,7 +29,7 @@ use alvr_server_core::{
     HandType, ServerCoreContext, ServerCoreEvent, ServerNegotiatedStreamingConfig,
 };
 use alvr_session::{
-    BodyTrackingSinkConfig, CodecType, ControllersConfig, ControllersEmulationMode,
+    BodyTrackingSinkConfig, CodecType, ControllersConfig, ControllersEmulationMode, HeadsetConfig,
 };
 use foveated_encoding::EyeTrackedFoveation;
 use std::{
@@ -285,9 +285,11 @@ fn spawn_event_loop(events_receiver: mpsc::Receiver<ServerCoreEvent>) {
                 ServerCoreEvent::Battery(info) => unsafe {
                     SetBattery(info.device_id, info.gauge_value, info.is_plugged)
                 },
-                ServerCoreEvent::PlayspaceSync(bounds) => unsafe {
-                    SetChaperoneArea(bounds.x, bounds.y)
-                },
+                ServerCoreEvent::PlayspaceSync(bounds) => {
+                    if should_sync_chaperone(&alvr_server_core::settings().headset) {
+                        unsafe { SetChaperoneArea(bounds.x, bounds.y) }
+                    }
+                }
                 ServerCoreEvent::LocalViewParams(params) => unsafe {
                     *LOCAL_VIEW_PARAMS.write() = params;
                     if let Some(foveation) = &mut *EYE_TRACKED_FOVEATION.lock() {
@@ -529,12 +531,18 @@ fn spawn_event_loop(events_receiver: mpsc::Receiver<ServerCoreEvent>) {
     *EVENT_LOOP_HANDLE.lock() = Some(handle);
 }
 
+fn should_sync_chaperone(headset: &HeadsetConfig) -> bool {
+    !headset.tracking_ref_only && headset.enable_chaperone_sync
+}
+
 #[unsafe(export_name = "DriverReadyIdle")]
 extern "C" fn driver_ready_idle(set_default_chap: bool) {
+    let should_set_default_chap =
+        set_default_chap && should_sync_chaperone(&alvr_server_core::settings().headset);
     let handle = thread::spawn(move || {
         unsafe { InitOpenvrClient() };
 
-        if set_default_chap {
+        if should_set_default_chap {
             // call this when inside a new thread. Calling this on the parent thread will crash SteamVR
             unsafe {
                 SetChaperoneArea(2.0, 2.0);

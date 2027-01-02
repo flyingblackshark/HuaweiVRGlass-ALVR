@@ -61,6 +61,7 @@
   "edge_threshold": "边缘阈值",
   "emulated_headset_view_resolution": "模拟头显单眼分辨率",
   "emulation_mode": "模拟模式",
+  "enable_chaperone_sync": "启用安全边界同步",
   "enable_hdr": "启用 HDR",
   "enable_hmqb": "启用高运动画质增强",
   "enable_intra_refresh": "启用帧内刷新",

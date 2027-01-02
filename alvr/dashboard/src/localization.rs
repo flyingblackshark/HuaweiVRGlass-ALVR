@@ -272,8 +272,8 @@ mod tests {
 
     #[test]
     fn chinese_resources_are_complete_and_parseable() {
-        assert_eq!(SETTINGS_NAMES.len(), 240);
-        assert_eq!(SETTINGS_HELP.len(), 98);
+        assert_eq!(SETTINGS_NAMES.len(), 241);
+        assert_eq!(SETTINGS_HELP.len(), 99);
         assert!(include_bytes!("../resources/NotoSansCJKsc-Regular.otf").len() > 1_000_000);
     }
 
@@ -289,6 +289,28 @@ mod tests {
         assert_eq!(
             video_entry.strings.get("display_name").map(String::as_str),
             SETTINGS_NAMES.get("video").map(String::as_str)
+        );
+
+        let headset_entry = entries.iter().find(|e| e.name == "headset").unwrap();
+        let SchemaNode::Section {
+            entries: headset_entries,
+            ..
+        } = &headset_entry.content
+        else {
+            panic!("headset settings schema must be a section");
+        };
+        let chaperone_entry = headset_entries
+            .iter()
+            .find(|e| e.name == "enable_chaperone_sync")
+            .unwrap();
+        assert_eq!(
+            chaperone_entry
+                .strings
+                .get("display_name")
+                .map(String::as_str),
+            SETTINGS_NAMES
+                .get("enable_chaperone_sync")
+                .map(String::as_str)
         );
     }
 

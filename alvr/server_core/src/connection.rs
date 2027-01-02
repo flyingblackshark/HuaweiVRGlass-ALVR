@@ -1552,17 +1552,21 @@ fn connection_pipeline(
                                 .write()
                                 .recenter(&config.recentering_mode);
 
-                            let area = packet.unwrap_or(Vec2::new(2.0, 2.0));
-                            let wh = area.x * area.y;
-                            if wh.is_finite() && wh > 0.0 {
-                                info!("Received new playspace with size: {}", area);
+                            if let Some((area, valid)) = resolve_playspace_sync_area(
+                                packet,
+                                config.tracking_ref_only,
+                                config.enable_chaperone_sync,
+                            ) {
+                                if valid {
+                                    info!("Received new playspace with size: {}", area);
+                                } else {
+                                    warn!(
+                                        "Received invalid playspace size: {:?}",
+                                        packet.unwrap_or(Vec2::new(2.0, 2.0))
+                                    );
+                                }
                                 ctx.events_sender
                                     .send(ServerCoreEvent::PlayspaceSync(area))
-                                    .ok();
-                            } else {
-                                warn!("Received invalid playspace size: {}", area);
-                                ctx.events_sender
-                                    .send(ServerCoreEvent::PlayspaceSync(Vec2::new(2.0, 2.0)))
                                     .ok();
                             }
                         }
@@ -1843,6 +1847,23 @@ fn connection_pipeline(
     Ok(())
 }
 
+fn resolve_playspace_sync_area(
+    packet: Option<Vec2>,
+    tracking_ref_only: bool,
+    enable_chaperone_sync: bool,
+) -> Option<(Vec2, bool)> {
+    if tracking_ref_only || !enable_chaperone_sync {
+        return None;
+    }
+
+    let area = packet.unwrap_or(Vec2::new(2.0, 2.0));
+    if area.x.is_finite() && area.y.is_finite() && area.x > 0.0 && area.y > 0.0 {
+        Some((area, true))
+    } else {
+        Some((Vec2::new(2.0, 2.0), false))
+    }
+}
+
 #[cfg(test)]
 mod direct_pin_tests {
     use super::*;
@@ -2056,5 +2077,37 @@ mod direct_pin_tests {
         );
 
         server_thread.join().unwrap();
+    }
+
+    #[test]
+    fn playspace_sync_is_gated_by_chaperone_sync_and_tracking_ref_only() {
+        assert_eq!(
+            resolve_playspace_sync_area(Some(Vec2::new(2.5, 3.0)), false, true),
+            Some((Vec2::new(2.5, 3.0), true))
+        );
+        assert_eq!(
+            resolve_playspace_sync_area(None, false, true),
+            Some((Vec2::new(2.0, 2.0), true))
+        );
+        assert_eq!(
+            resolve_playspace_sync_area(Some(Vec2::new(2.5, 3.0)), false, false),
+            None
+        );
+        assert_eq!(
+            resolve_playspace_sync_area(Some(Vec2::new(2.5, 3.0)), true, true),
+            None
+        );
+        assert_eq!(
+            resolve_playspace_sync_area(Some(Vec2::new(-2.0, -3.0)), false, true),
+            Some((Vec2::new(2.0, 2.0), false))
+        );
+        assert_eq!(
+            resolve_playspace_sync_area(Some(Vec2::new(0.0, 2.0)), false, true),
+            Some((Vec2::new(2.0, 2.0), false))
+        );
+        assert_eq!(
+            resolve_playspace_sync_area(Some(Vec2::new(f32::NAN, 2.0)), false, true),
+            Some((Vec2::new(2.0, 2.0), false))
+        );
     }
 }
