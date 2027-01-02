@@ -292,12 +292,18 @@ pub fn estimate_vsync_queue(frame_interval: Duration, render_elapsed: Duration) 
 /// to the 6DoF controller. Unthrottled 100-160 Hz SteamVR haptics flood this pipeline and drop the
 /// 6DoF controller link (`no this controller index(0)`). Coalescing to ~22 Hz preserves crisp
 /// rumble while cutting IPC/RF traffic by >85%.
+#[cfg_attr(not(target_os = "android"), allow(dead_code))]
 const HUAWEI_HAPTIC_MIN_INTERVAL: Duration = Duration::from_millis(45);
+#[cfg_attr(not(target_os = "android"), allow(dead_code))]
 const HUAWEI_HAPTIC_ERROR_BACKOFF: Duration = Duration::from_millis(300);
+#[cfg_attr(not(target_os = "android"), allow(dead_code))]
 const HUAWEI_HAPTIC_MIN_AMPLITUDE: f32 = 0.02;
+#[cfg_attr(not(target_os = "android"), allow(dead_code))]
 const HUAWEI_HAPTIC_MIN_DURATION: Duration = Duration::from_millis(20);
+#[cfg_attr(not(target_os = "android"), allow(dead_code))]
 const HUAWEI_HAPTIC_MAX_DURATION: Duration = Duration::from_millis(250);
 
+#[cfg_attr(not(target_os = "android"), allow(dead_code))]
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct HuaweiHapticCommand {
     pub duration: Duration,
@@ -305,6 +311,7 @@ pub struct HuaweiHapticCommand {
     pub amplitude: f32,
 }
 
+#[cfg_attr(not(target_os = "android"), allow(dead_code))]
 #[derive(Default)]
 struct PerHandHapticsState {
     pending: Option<HuaweiHapticCommand>,
@@ -312,11 +319,13 @@ struct PerHandHapticsState {
 }
 
 /// Coalesces and rate-limits haptic pulses independently per Huawei 6DoF controller.
+#[cfg_attr(not(target_os = "android"), allow(dead_code))]
 #[derive(Default)]
 pub struct HuaweiHapticsLimiter {
     hands: [PerHandHapticsState; 2],
 }
 
+#[cfg_attr(not(target_os = "android"), allow(dead_code))]
 impl HuaweiHapticsLimiter {
     pub fn reset(&mut self) {
         self.hands = [
