@@ -172,6 +172,16 @@ impl StatisticsManager {
         self.last_throughput_directives = stats;
     }
 
+    #[cfg(test)]
+    pub(crate) fn video_packets_total(&self) -> usize {
+        self.video_packets_total
+    }
+
+    #[cfg(test)]
+    pub(crate) fn video_bytes_total(&self) -> usize {
+        self.video_bytes_total
+    }
+
     // Called every frame. Some statistics are reported once every frame
     // Returns (network latency, game time latency)
     pub fn report_statistics(&mut self, client_stats: ClientStatistics) -> (Duration, Duration) {
