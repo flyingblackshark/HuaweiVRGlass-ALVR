@@ -515,10 +515,8 @@ fn new_clients_section(
                                     ui.label(RichText::new(&data.display_name).strong());
                                     ui.label(format!(
                                         "{hostname}: {}",
-                                        data.current_ip.map_or_else(
-                                            || "未知 IP".into(),
-                                            |ip| ip.to_string()
-                                        ),
+                                        data.current_ip
+                                            .map_or_else(|| "未知 IP".into(), |ip| ip.to_string()),
                                     ));
                                 });
                                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -631,8 +629,6 @@ fn connection_label(ui: &mut Ui, connection_state: &ConnectionState) {
         ConnectionState::Connecting => ui.colored_label(log_colors::WARNING_LIGHT, "连接中"),
         ConnectionState::Connected => ui.colored_label(theme::OK_GREEN, "已连接"),
         ConnectionState::Streaming => ui.colored_label(theme::OK_GREEN, "串流中"),
-        ConnectionState::Disconnecting => {
-            ui.colored_label(log_colors::WARNING_LIGHT, "断开中")
-        }
+        ConnectionState::Disconnecting => ui.colored_label(log_colors::WARNING_LIGHT, "断开中"),
     };
 }
