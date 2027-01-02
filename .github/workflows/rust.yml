@@ -92,6 +92,7 @@ jobs:
       - name: Install deps
         run: |
           cargo install cargo-apk
+          cargo install cargo-ndk --version 3.5.4
           rustup target add aarch64-linux-android armv7-linux-androideabi
 
         # Create folder without content to make the build succeed
@@ -103,15 +104,13 @@ jobs:
         working-directory: ./alvr/client_openxr
         run: cargo xtask build-client
 
-      - name: Check Android client (Huawei ARMv7)
+      - name: Build Android client (Huawei ARMv7)
         env:
           ANDROID_NDK_HOME: ${{ steps.setup-ndk.outputs.ndk-path }}
-          CC_armv7_linux_androideabi: ${{ steps.setup-ndk.outputs.ndk-path }}/toolchains/llvm/prebuilt/linux-x86_64/bin/armv7a-linux-androideabi26-clang
-          CXX_armv7_linux_androideabi: ${{ steps.setup-ndk.outputs.ndk-path }}/toolchains/llvm/prebuilt/linux-x86_64/bin/armv7a-linux-androideabi26-clang++
-          AR_armv7_linux_androideabi: ${{ steps.setup-ndk.outputs.ndk-path }}/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-ar
         run: |
-          cargo check -p alvr_client_openxr --target armv7-linux-androideabi
-          cargo check -p alvr_client_openxr --target armv7-linux-androideabi --no-default-features
+          cargo xtask build-client --huawei --distribution
+          test -f target/armv7-linux-androideabi/distribution-huawei/libalvr_client_openxr.so
+          test -f build/alvr_client_android/debug.keystore
 
   tests:
     if: github.event.sender.login != 'pre-commit-ci-lite[bot]'
