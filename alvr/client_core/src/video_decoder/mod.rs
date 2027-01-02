@@ -17,6 +17,7 @@ use std::{
     collections::VecDeque,
     ffi::c_void,
     sync::Arc,
+    thread::JoinHandle,
     time::{Duration, Instant},
 };
 
@@ -125,6 +126,109 @@ impl Drop for StartupFailureGuard {
     fn drop(&mut self) {
         self.notifier
             .mark_failed("Video decoder thread exited before signaling startup completion");
+    }
+}
+
+#[cfg_attr(not(target_os = "android"), allow(dead_code))]
+pub(crate) struct DecoderCleanupGuard<D, S: FnMut(&D)> {
+    decoder_sink: Arc<Mutex<Option<Arc<D>>>>,
+    decoder: Option<Arc<D>>,
+    stop_decoder: S,
+}
+
+#[cfg_attr(not(target_os = "android"), allow(dead_code))]
+impl<D, S: FnMut(&D)> DecoderCleanupGuard<D, S> {
+    pub fn new(decoder_sink: Arc<Mutex<Option<Arc<D>>>>, decoder: D, stop_decoder: S) -> Self {
+        Self {
+            decoder_sink,
+            decoder: Some(Arc::new(decoder)),
+            stop_decoder,
+        }
+    }
+
+    pub fn decoder(&self) -> &Arc<D> {
+        self.decoder.as_ref().expect("decoder still active")
+    }
+}
+
+impl<D, S: FnMut(&D)> Drop for DecoderCleanupGuard<D, S> {
+    fn drop(&mut self) {
+        // Release the sink's shared reference first so no concurrent push_frame_nal can
+        // touch the decoder while we stop and destroy it.
+        let sink_decoder = self.decoder_sink.lock().take();
+        drop(sink_decoder);
+
+        if let Some(decoder) = self.decoder.take() {
+            (self.stop_decoder)(&decoder);
+            drop(decoder);
+        }
+    }
+}
+
+#[cfg_attr(not(target_os = "android"), allow(dead_code))]
+pub(crate) enum ImageAcquireOutcome<T> {
+    Image(Duration, T),
+    PopFront,
+    ClearQueue,
+}
+
+#[cfg_attr(not(target_os = "android"), allow(dead_code))]
+pub(crate) fn handle_image_available<T>(
+    running: &RelaxedAtomic,
+    image_queue: &Mutex<VecDeque<QueuedFrame<T>>>,
+    frame_available_notifier: &Condvar,
+    available_buffering_frames: usize,
+    acquire_frame: impl FnOnce() -> ImageAcquireOutcome<T>,
+) -> bool {
+    let mut image_queue_lock = image_queue.lock();
+    if !running.value() {
+        return false;
+    }
+
+    while !image_queue_lock.is_empty() && image_queue_lock.len() >= available_buffering_frames {
+        warn!("Video frame queue overflow!");
+        image_queue_lock.pop_front();
+    }
+
+    match acquire_frame() {
+        ImageAcquireOutcome::Image(timestamp, image) => {
+            image_queue_lock.push_back(QueuedFrame {
+                timestamp,
+                image,
+                in_use: false,
+            });
+            frame_available_notifier.notify_one();
+            true
+        }
+        ImageAcquireOutcome::PopFront => {
+            image_queue_lock.pop_front();
+            false
+        }
+        ImageAcquireOutcome::ClearQueue => {
+            image_queue_lock.clear();
+            false
+        }
+    }
+}
+
+#[cfg_attr(not(target_os = "android"), allow(dead_code))]
+pub(crate) fn stop_decoder_source<T, R>(
+    image_queue: &Mutex<VecDeque<QueuedFrame<T>>>,
+    retained_frame: &mut Option<QueuedFrame<T>>,
+    running: &RelaxedAtomic,
+    frame_available_notifier: &Condvar,
+    dequeue_thread: &mut Option<JoinHandle<R>>,
+) {
+    {
+        let _lock = image_queue.lock();
+        *retained_frame = None;
+        running.set(false);
+    }
+    frame_available_notifier.notify_all();
+
+    // Destruction of decoder, buffered images and ImageReader
+    if let Some(thread) = dequeue_thread.take() {
+        let _ = thread.join();
     }
 }
 
@@ -355,5 +459,208 @@ mod tests {
         assert_eq!(frame.0, Duration::from_millis(24));
         assert_eq!(frame.1, 2);
         assert!(!frame.2);
+    }
+
+    struct DropRecorder {
+        label: &'static str,
+        events: Arc<Mutex<Vec<&'static str>>>,
+    }
+
+    impl Drop for DropRecorder {
+        fn drop(&mut self) {
+            self.events.lock().push(self.label);
+        }
+    }
+
+    #[test]
+    fn stop_decoder_source_drops_retained_frame_before_worker_teardown_and_reader_drop() {
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let queue = Arc::new(Mutex::new(VecDeque::new()));
+        let notifier = Arc::new(Condvar::new());
+        let running = Arc::new(RelaxedAtomic::new(true));
+
+        let mut retained = Some(QueuedFrame {
+            timestamp: Duration::from_millis(16),
+            image: DropRecorder {
+                label: "retained_frame_dropped",
+                events: Arc::clone(&events),
+            },
+            in_use: true,
+        });
+
+        let mut worker = Some(thread::spawn({
+            let events = Arc::clone(&events);
+            let queue = Arc::clone(&queue);
+            let running = Arc::clone(&running);
+            move || {
+                while running.value() {
+                    thread::sleep(Duration::from_millis(1));
+                }
+                events.lock().push("worker_teardown");
+                queue.lock().clear();
+                DropRecorder {
+                    label: "image_reader_dropped",
+                    events,
+                }
+            }
+        }));
+
+        stop_decoder_source(&queue, &mut retained, &running, &notifier, &mut worker);
+
+        assert!(retained.is_none());
+        assert!(worker.is_none());
+        assert!(!running.value());
+        assert_eq!(
+            *events.lock(),
+            vec![
+                "retained_frame_dropped",
+                "worker_teardown",
+                "image_reader_dropped",
+            ]
+        );
+    }
+
+    #[test]
+    fn stop_decoder_source_drops_retained_frame_before_reader_drop_on_early_worker_exit() {
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let queue = Arc::new(Mutex::new(VecDeque::new()));
+        let notifier = Arc::new(Condvar::new());
+        let running = Arc::new(RelaxedAtomic::new(true));
+
+        let mut retained = Some(QueuedFrame {
+            timestamp: Duration::from_millis(16),
+            image: DropRecorder {
+                label: "retained_frame_dropped",
+                events: Arc::clone(&events),
+            },
+            in_use: true,
+        });
+
+        // Simulate fatal runtime decoder error where the worker thread exits before
+        // VideoDecoderSource::drop runs, returning the ImageReader to outlive retained_frame.
+        let mut worker = Some(thread::spawn({
+            let events = Arc::clone(&events);
+            let queue = Arc::clone(&queue);
+            let running = Arc::clone(&running);
+            move || {
+                {
+                    let mut lock = queue.lock();
+                    running.set(false);
+                    lock.clear();
+                }
+                events.lock().push("worker_error_exit");
+                DropRecorder {
+                    label: "image_reader_dropped",
+                    events,
+                }
+            }
+        }));
+
+        while running.value() {
+            thread::sleep(Duration::from_millis(1));
+        }
+        // Give the worker thread a moment to finish returning.
+        thread::sleep(Duration::from_millis(10));
+
+        stop_decoder_source(&queue, &mut retained, &running, &notifier, &mut worker);
+
+        assert_eq!(
+            *events.lock(),
+            vec![
+                "worker_error_exit",
+                "retained_frame_dropped",
+                "image_reader_dropped",
+            ]
+        );
+    }
+
+    #[test]
+    fn late_frame_arrivals_after_shutdown_do_not_acquire_or_repopulate_queue() {
+        let queue = Mutex::new(VecDeque::<QueuedFrame<usize>>::new());
+        let notifier = Condvar::new();
+        let running = RelaxedAtomic::new(true);
+
+        assert!(handle_image_available(
+            &running,
+            &queue,
+            &notifier,
+            2,
+            || { ImageAcquireOutcome::Image(Duration::from_millis(10), 1) }
+        ));
+        assert_eq!(queue.lock().len(), 1);
+
+        {
+            let mut lock = queue.lock();
+            running.set(false);
+            lock.clear();
+        }
+
+        let mut acquire_called = false;
+        let enqueued = handle_image_available(&running, &queue, &notifier, 2, || {
+            acquire_called = true;
+            ImageAcquireOutcome::Image(Duration::from_millis(20), 2)
+        });
+
+        assert!(!enqueued);
+        assert!(!acquire_called);
+        assert!(queue.lock().is_empty());
+    }
+
+    #[test]
+    fn decoder_cleanup_guard_releases_sink_stops_and_drops_on_normal_and_error_exit() {
+        for should_fail in [false, true] {
+            let events = Arc::new(Mutex::new(Vec::new()));
+            let decoder_sink = Arc::new(Mutex::new(None::<Arc<DropRecorder>>));
+            let decoder_weak = Arc::new(Mutex::new(None::<std::sync::Weak<DropRecorder>>));
+
+            let lifecycle = || -> Result<()> {
+                let guard = DecoderCleanupGuard::new(
+                    Arc::clone(&decoder_sink),
+                    DropRecorder {
+                        label: "decoder_dropped",
+                        events: Arc::clone(&events),
+                    },
+                    {
+                        let events = Arc::clone(&events);
+                        let decoder_sink = Arc::clone(&decoder_sink);
+                        let decoder_weak = Arc::clone(&decoder_weak);
+                        move |_decoder| {
+                            assert!(decoder_sink.lock().is_none());
+                            assert_eq!(
+                                decoder_weak
+                                    .lock()
+                                    .as_ref()
+                                    .expect("weak ref recorded")
+                                    .strong_count(),
+                                1
+                            );
+                            events.lock().push("decoder_stopped");
+                        }
+                    },
+                );
+
+                *decoder_weak.lock() = Some(Arc::downgrade(guard.decoder()));
+                *decoder_sink.lock() = Some(Arc::clone(guard.decoder()));
+
+                if should_fail {
+                    return Err(anyhow!("fatal decoder error"));
+                }
+
+                Ok(())
+            };
+
+            let result = lifecycle();
+            assert_eq!(result.is_err(), should_fail);
+            assert!(decoder_sink.lock().is_none());
+            assert_eq!(
+                decoder_weak
+                    .lock()
+                    .as_ref()
+                    .expect("weak ref recorded")
+                    .strong_count(),
+                0
+            );
+            assert_eq!(*events.lock(), vec!["decoder_stopped", "decoder_dropped"]);
+        }
     }
 }
