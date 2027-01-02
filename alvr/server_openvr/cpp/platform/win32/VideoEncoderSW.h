@@ -42,8 +42,9 @@ public:
 private:
     std::shared_ptr<CD3DRender> m_d3dRender;
 
-    AVCodecContext* m_codecContext;
-    AVFrame *m_transferredFrame, *m_encoderFrame;
+    AVCodecContext* m_codecContext = nullptr;
+    AVFrame* m_transferredFrame = nullptr;
+    AVFrame* m_encoderFrame = nullptr;
     SwsContext* m_scalerContext = nullptr;
 
     ComPtr<ID3D11Texture2D> m_stagingTex;

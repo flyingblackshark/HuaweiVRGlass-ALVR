@@ -18,6 +18,10 @@ VideoEncoderSW::VideoEncoderSW(std::shared_ptr<CD3DRender> d3dRender, int width,
     , m_renderWidth(width)
     , m_renderHeight(height)
     , m_bitrateInMBits(30) {
+    if (m_codec == ALVR_CODEC_AV1) {
+        Warn("AV1 is not supported. Using HEVC instead.");
+        m_codec = ALVR_CODEC_HEVC;
+    }
     // #ifdef ALVR_DEBUG_LOG
     //     av_log_set_level(AV_LOG_DEBUG);
     //     av_log_set_callback(LibVALog);
@@ -59,25 +63,30 @@ void VideoEncoderSW::Initialize() {
     av_dict_set(&opt, "preset", "ultrafast", 0);
     av_dict_set(&opt, "tune", "zerolatency", 0);
 
-    switch (settings->m_h264Profile) {
-    case ALVR_H264_PROFILE_BASELINE:
-        m_codecContext->profile = AV_PROFILE_H264_BASELINE;
-        break;
-    case ALVR_H264_PROFILE_MAIN:
-        m_codecContext->profile = AV_PROFILE_H264_MAIN;
-        break;
-    default:
-    case ALVR_H264_PROFILE_HIGH:
-        m_codecContext->profile = AV_PROFILE_H264_HIGH;
-        break;
-    }
-    switch (settings->m_entropyCoding) {
-    case ALVR_CABAC:
-        av_dict_set(&opt, "coder", "ac", 0);
-        break;
-    case ALVR_CAVLC:
-        av_dict_set(&opt, "coder", "vlc", 0);
-        break;
+    if (codecId == AV_CODEC_ID_H264) {
+        switch (settings->m_h264Profile) {
+        case ALVR_H264_PROFILE_BASELINE:
+            m_codecContext->profile = AV_PROFILE_H264_BASELINE;
+            break;
+        case ALVR_H264_PROFILE_MAIN:
+            m_codecContext->profile = AV_PROFILE_H264_MAIN;
+            break;
+        default:
+        case ALVR_H264_PROFILE_HIGH:
+            m_codecContext->profile = AV_PROFILE_H264_HIGH;
+            break;
+        }
+        switch (settings->m_entropyCoding) {
+        case ALVR_CABAC:
+            av_dict_set(&opt, "coder", "ac", 0);
+            break;
+        case ALVR_CAVLC:
+            av_dict_set(&opt, "coder", "vlc", 0);
+            break;
+        }
+    } else if (codecId == AV_CODEC_ID_HEVC) {
+        m_codecContext->profile
+            = settings->m_use10bitEncoder ? AV_PROFILE_HEVC_MAIN_10 : AV_PROFILE_HEVC_MAIN;
     }
 
     m_codecContext->width = m_renderWidth;
@@ -101,20 +110,24 @@ void VideoEncoderSW::Initialize() {
     m_codecContext->gop_size = 0;
     m_codecContext->bit_rate = m_bitrateInMBits * 1'000'000L;
     m_codecContext->rc_buffer_size = m_codecContext->bit_rate / settings->m_refreshRate * 1.1;
-    switch (settings->m_rateControlMode) {
-    case ALVR_CBR:
-        if (settings->m_fillerData) {
-            av_dict_set(&opt, "nal-hrd", "cbr", 0);
+    if (codecId == AV_CODEC_ID_H264) {
+        switch (settings->m_rateControlMode) {
+        case ALVR_CBR:
+            if (settings->m_fillerData) {
+                av_dict_set(&opt, "nal-hrd", "cbr", 0);
+            }
+            break;
+        case ALVR_VBR:
+            av_dict_set(&opt, "nal-hrd", "vbr", 0);
+            break;
         }
-        break;
-    case ALVR_VBR:
-        av_dict_set(&opt, "nal-hrd", "vbr", 0);
-        break;
     }
     m_codecContext->rc_max_rate = m_codecContext->bit_rate;
     m_codecContext->thread_count = settings->m_swThreadCount;
 
-    if ((err = avcodec_open2(m_codecContext, codec, &opt)))
+    err = avcodec_open2(m_codecContext, codec, &opt);
+    av_dict_free(&opt);
+    if (err)
         throw MakeException("Cannot open video encoder codec: %d", err);
 
     // Config transfer/encode frames
@@ -178,9 +191,16 @@ void VideoEncoderSW::Transmit(
     // Debug("Success in mapping staging texture");
 
     AVPixelFormat inputFormat = AV_PIX_FMT_RGBA;
-    if (Settings_Instance()->m_enableHdr) {
-        inputFormat
-            = Settings_Instance()->m_use10bitEncoder ? AV_PIX_FMT_YUV420P10 : AV_PIX_FMT_YUV420P;
+    switch (m_stagingTexDesc.Format) {
+    case DXGI_FORMAT_P010:
+        inputFormat = AV_PIX_FMT_P010;
+        break;
+    case DXGI_FORMAT_NV12:
+        inputFormat = AV_PIX_FMT_NV12;
+        break;
+    default:
+        inputFormat = AV_PIX_FMT_RGBA;
+        break;
     }
 
     // Setup software scaler if not defined yet; we can only define it here as we now have the
@@ -206,11 +226,21 @@ void VideoEncoderSW::Transmit(
         Debug("Successfully initialized SWScaler.");
     }
 
-    // We got the texture, populate tansferredFrame with data
+    // We got the texture, populate transferredFrame with data
     m_transferredFrame->width = m_stagingTexDesc.Width;
     m_transferredFrame->height = m_stagingTexDesc.Height;
-    m_transferredFrame->data[0] = (uint8_t*)m_stagingTexMap.pData;
+    m_transferredFrame->data[0] = static_cast<uint8_t*>(m_stagingTexMap.pData);
     m_transferredFrame->linesize[0] = m_stagingTexMap.RowPitch;
+    if (inputFormat == AV_PIX_FMT_NV12 || inputFormat == AV_PIX_FMT_P010) {
+        m_transferredFrame->data[1] = m_transferredFrame->data[0]
+            + static_cast<size_t>(m_stagingTexMap.RowPitch) * m_stagingTexDesc.Height;
+        m_transferredFrame->linesize[1] = m_stagingTexMap.RowPitch;
+    } else {
+        m_transferredFrame->data[1] = nullptr;
+        m_transferredFrame->linesize[1] = 0;
+    }
+    m_transferredFrame->data[2] = nullptr;
+    m_transferredFrame->linesize[2] = 0;
     m_transferredFrame->format = inputFormat;
     m_transferredFrame->pts = targetTimestampNs;
 
